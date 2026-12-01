@@ -49,6 +49,112 @@ async function readLaneRows(root, sessionId) {
 }
 export const readLaneEvents = async (root, sessionId) => (await readLaneRows(root, sessionId)).events;
 
+// What a lane's saved OMP session says a person must know. Only assistant, user and tool messages and tool starts say anything about the current turn;
+// usage, activation, reminder, context-note and title rows are bookkeeping and never count. A finished tool leaves no row except its result message.
+// { kind: 'error', at, reason, retryAt? }: the last model reply ended in an error. { kind: 'ask', at }: OMP's ask tool, which waits for a person as long as it takes, has no answer.
+// { kind: 'wait', at }: a message or tool result has no model reply yet. null: anything else, including a tool that is still running (a long wait or test run is normal).
+export const NO_REPLY_MS = 300000;
+// Automatic recovery (see lane-watch.mjs): at most MAX_RECOVERIES per stall, at least RECOVER_GAP_MS apart; a stop with no retry time from the provider is tried again after STOP_WAIT_MS.
+export const MAX_RECOVERIES = 3, RECOVER_GAP_MS = 600000, STOP_WAIT_MS = 300000;
+const TAIL_START = 65536, TAIL_MAX = 4 * 1024 * 1024; // the window grows 64 KiB, 256 KiB, 1 MiB, 4 MiB
+function stopOf(message, at) {
+  if (message.stopReason !== 'error') return null;
+  const rate = message.errorStatus === 429, wait = /retry-after-ms=(\d{1,12})\b/.exec(typeof message.errorMessage === 'string' ? message.errorMessage.slice(0, 2000) : '');
+  const done = Number.isSafeInteger(message.completedAt) && message.completedAt > 0 ? message.completedAt : at;
+  return { kind: 'error', at: done, reason: rate ? 'rate_limited' : 'model_error', ...(rate && wait ? { retryAt: done + Number(wait[1]) } : {}) };
+}
+// Rows are read newest first up to the message that opened the current turn. undefined: the rows given end before that message, so more must be read.
+function sessionTurn(lines) {
+  const answered = new Set();
+  let last = null, ask = null, running = false;
+  for (let i = lines.length - 1; i >= 0; i--) {
+    let row;
+    try { row = JSON.parse(lines[i]); } catch { continue; }
+    if (row?.type === 'custom' && row.customType === 'tool_execution_start') {
+      if (answered.has(row.data?.toolCallId)) continue;
+      const startedAt = Date.parse(row.data?.startedAt ?? row.timestamp);
+      if (row.data?.toolName === 'ask' && Number.isFinite(startedAt)) ask ??= { kind: 'ask', at: startedAt }; else running = true;
+      continue;
+    }
+    if (row?.type !== 'message') continue;
+    const message = row.message, at = Date.parse(row.timestamp);
+    if (message?.role === 'toolResult') { answered.add(message.toolCallId); last ??= { kind: 'wait', at }; continue; }
+    if (message?.role !== 'assistant') last ??= { kind: 'wait', at }; // a person's (or OMP's own) message: the model has to answer it
+    return ask ?? (running ? null : last ?? (message?.role === 'assistant' ? stopOf(message, at) : null));
+  }
+  return undefined;
+}
+// Reads only the end of the file (it can be very large), in growing steps, and never follows a link.
+export async function readSessionTail(file) {
+  if (typeof file !== 'string' || !file) return null;
+  await plain(file);
+  const handle = await fs.open(file, 'r');
+  try {
+    const { size } = await handle.stat();
+    for (let length = TAIL_START; ; length *= 4) {
+      const start = Math.max(0, size - length), buffer = Buffer.alloc(size - start);
+      await handle.read(buffer, 0, buffer.length, start);
+      const lines = buffer.toString('utf8').split('\n');
+      if (start > 0) lines.shift(); // the window starts inside a row
+      const turn = sessionTurn(lines);
+      if (turn !== undefined) return turn;
+      if (start === 0 || length >= TAIL_MAX) return null;
+    }
+  } finally { await handle.close(); }
+}
+
+// What a person must be told about a lane that is running, from OMP's own state (busy: working or waiting; idle: ready for a message) and the session's newest turn.
+// stopped: idle after a model error. question: busy on a question nobody answered. silent: busy, but a message or tool result has had no reply for NO_REPLY_MS.
+// 5 minutes is the time to look, not to act: the watcher then also checks that OMP's process is alive, that no tool runs and that the session file has stopped growing (a long reply is only saved when it is finished, and one measured at 102 s was the longest of 123),
+// and only a lane that fails those checks is recovered (lane-watch.mjs).
+export function laneNotice(busy, tail, now) {
+  if (!tail) return null;
+  if (tail.kind === 'error') return busy ? null : { kind: 'stopped', since: tail.at, reason: tail.reason, ...(tail.retryAt ? { retryAt: tail.retryAt } : {}) };
+  if (!busy) return null;
+  if (tail.kind === 'ask') return { kind: 'question', since: tail.at };
+  return now - tail.at >= NO_REPLY_MS ? { kind: 'silent', since: tail.at } : null;
+}
+// Local time of day (American English, 12-hour); the date too when it is not today.
+const clockWords = (ms, now) => {
+  const at = new Date(ms), time = at.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' }).replace(/\s+/g, ' ').toLowerCase();
+  return at.toDateString() === new Date(now).toDateString() ? time : `${at.toLocaleDateString('en-US', { month: 'short', day: 'numeric' })} at ${time}`;
+};
+export function noticeWords(notice, now, lane) {
+  const named = lane && lane !== 'default';
+  if (notice.kind === 'question') return `waiting for your answer to a question (asked ${clockWords(notice.since, now)}, the lane's local time); answer or cancel it in the lane's window, because restoring the lane would ask it again`;
+  if (notice.kind === 'silent') return `not responding: no reply to a message since ${clockWords(notice.since, now)} (the lane's local time)` + (named ? `; if it does not recover by itself, close its window, then run pots lane restore ${lane}` : '');
+  if (notice.retryAt > now) return `stopped by a rate limit; try again after ${clockWords(notice.retryAt, now)} (the lane's local time)`;
+  return `stopped by ${notice.reason === 'rate_limited' ? 'a rate limit' : 'an error'}; ready to retry` + (named ? `: run pots lane retry ${lane}` : '');
+}
+// The notice for a lane that is running now, with its words (and, for a stop, whether the wait is over); null when there is nothing to tell. A session that cannot be read says nothing.
+export async function runningLaneNotice(events, sessionFile, now, lane) {
+  const last = events.filter(row => row.event === 'idle' || row.event === 'busy').at(-1);
+  if (!last) return null;
+  const notice = laneNotice(last.event === 'busy', await readSessionTail(sessionFile).catch(() => null), now);
+  return notice && { ...notice, ...(notice.kind === 'stopped' ? { ready: !(notice.retryAt > now) } : {}), text: noticeWords(notice, now, lane) };
+}
+
+// The newest automatic recovery of a lane, written by its watcher (lane-watch.mjs) next to its log; null when there is none or it cannot be read.
+// { at, action: 'continue' | 'restart', count, ok, ownerNeeded }: what was done, when, how many tries this stall has used, whether it worked, and whether the tries ran out.
+export const RECOVERY_FILE = 'lane-watch-recovery.json';
+const RECOVERY_SHOWN_MS = 24 * 3600000;
+export async function readRecovery(root, now = Date.now()) {
+  try {
+    const v = await readJson(path.join(root, 'control', RECOVERY_FILE));
+    const ok = v && Object.keys(v).sort().join() === 'action,at,count,ok,ownerNeeded,version' && v.version === 1 && ['continue', 'restart'].includes(v.action) &&
+      Number.isSafeInteger(v.at) && Number.isSafeInteger(v.count) && v.count >= 1 && typeof v.ok === 'boolean' && typeof v.ownerNeeded === 'boolean';
+    return ok && now - v.at < RECOVERY_SHOWN_MS ? v : null;
+  } catch { return null; }
+}
+export function recoveryWords(rec, now) {
+  const when = `${clockWords(rec.at, now)} (the lane's local time)`;
+  if (rec.ownerNeeded) return `automatic recovery stopped after ${rec.count} tries, the last at ${when}; the owner is needed`;
+  const what = rec.action === 'restart' ? "closed the lane's OMP process, restored it and asked it to continue" : 'asked it to continue';
+  return `last automatic recovery: ${what} at ${when}, try ${rec.count} of ${MAX_RECOVERIES}` + (rec.ok ? '' : ', but that did not work');
+}
+// A lane's state text with its newest automatic recovery, for `pots lane list`.
+export const withRecovery = (text, rec, now) => rec ? `${text} (${recoveryWords(rec, now)})` : text;
+
 // Asks the running lane to switch models and waits for OMP's own report of the running model.
 // Only `verified` is success. Every other outcome (unknown or ambiguous name, mismatch, nothing
 // observed, no reply in time) is a failure and the caller must not send a task.
@@ -91,6 +197,11 @@ export async function laneSessionRunning(store) {
   if (!Number.isSafeInteger(lock?.pid) || lock.pid < 1) return false;
   try { process.kill(lock.pid, 0); return true; } catch (error) { return error.code === 'EPERM'; }
 }
+// Any queued task, or one that is running: nothing more may be queued for the lane then.
+export async function planBusy(store) {
+  for (const id of await store.ids()) { const receipt = await store.receipt(id); if (!receipt || ['reserved', 'submitting', 'submitted', 'waiting'].includes(receipt.state)) return true; }
+  return false;
+}
 export const NOT_RUNNING_NOTE = 'queued, session not running';
 export const NOT_RUNNING_WARNING = 'Warning: this lane\'s session is not running, so nothing will pick this task up yet. Next: restore the lane with pots lane restore (the task waits for it), or cancel the task with pots cancel if you no longer want it.';
 
@@ -125,7 +236,7 @@ export async function startLaneTask({ store, model, enqueue, controllerFile, tri
   return { started: true, planId, model: result };
 }
 
-async function laneSummary({ store, lockFile }, connection) {
+async function laneSummary({ store, lockFile, launch }, connection) {
   const directory = path.join(store.config.root, 'control');
   const { events, sideEvents } = await readLaneRows(store.config.root, store.config.sessionId);
   const lastEvent = events.at(-1);
@@ -185,7 +296,12 @@ async function laneSummary({ store, lockFile }, connection) {
   const lastStart = sideEvents.filter(row => row.event === 'start_failed').at(-1);
   const lastSwitch = sideEvents.filter(row => row.event === 'model_switched').at(-1);
   const startFailed = Boolean(lastStart) && ![lastEvent, lastSwitch].some(row => row && row.time > lastStart.time);
-  const needsAttention = finishedIdle || goneUnexpectedly || stopped || modelBlocked || model.state === 'mismatch' || startFailed || unreadable.length > 0;
+  // What a person must be told about a lane that is running now (see laneNotice); it never changes the busy/idle status or how finished lanes are reported.
+  const alive = await laneSessionRunning(store);
+  const notice = alive && status !== 'gone' ? await runningLaneNotice(events, launch?.sessionFile, Date.now(), connection) : null;
+  // What the lane's watcher did by itself (see lane-watch.mjs); a record whose tries ran out only matters while the lane still has something to tell.
+  const found = alive ? await readRecovery(store.config.root) : null, recovery = found && { ...found, text: recoveryWords(found, Date.now()) }, ownerNeeded = Boolean(notice && found?.ownerNeeded);
+  const needsAttention = finishedIdle || goneUnexpectedly || stopped || Boolean(notice) || modelBlocked || model.state === 'mismatch' || startFailed || unreadable.length > 0;
   // Identity describes durable actionable facts, never observedAt/updatedAt or
   // periodic idle samples. A supervisor restart must not re-emit an old result.
   const facts = [];
@@ -202,11 +318,13 @@ async function laneSummary({ store, lockFile }, connection) {
   if (model.state === 'mismatch') facts.push(['model', lastModel.requested ?? null, lastModel.model ?? null, lastModel.seq, lastModel.time]);
   if (startFailed) facts.push(['start_failed', lastStart.seq, lastStart.time]);
   if (unreadable.length) facts.push(['unreadable', unreadable.map(row => row.id).sort()]);
+  if (notice) facts.push(['notice', notice.kind, notice.since]);
+  if (ownerNeeded) facts.push(['owner', found.at]);
   const eventId = needsAttention && UUID.test(store.config.sessionId) && facts.length
     ? crypto.createHash('sha256').update(JSON.stringify([1, store.config.sessionId, facts])).digest('hex') : null;
   return { connection, lane: store.config.sessionId, status, lastEventTime: lastEvent?.time ?? null,
-    lastPlanId, lastPlanState, queuedCount, ...(queuedCount > 0 && !await laneSessionRunning(store) ? { queuedNote: NOT_RUNNING_NOTE } : {}),
-    needsAttention, eventId, model, ...(stopped ? { stopped: true, next: connection === 'default' ? 'Stopped: a task was running and no bridge is running it any more. Next: this lane is not a named connection, so run pots install, then pots status to see its name.' : `Stopped: a task was running and no bridge is running it any more. Next: run pots lane restore ${connection} to continue it.` } : {}), ...(unreadable.length ? { unreadable } : {}) };
+    lastPlanId, lastPlanState, queuedCount, ...(queuedCount > 0 && !alive ? { queuedNote: NOT_RUNNING_NOTE } : {}),
+    needsAttention, eventId, model, ...(notice ? { notice } : {}), ...(recovery ? { recovery } : {}), ...(stopped ? { stopped: true, next: connection === 'default' ? 'Stopped: a task was running and no bridge is running it any more. Next: this lane is not a named connection, so run pots install, then pots status to see its name.' : `Stopped: a task was running and no bridge is running it any more. Next: run pots lane restore ${connection} to continue it.` } : {}), ...(unreadable.length ? { unreadable } : {}) };
 }
 // The one event id of a lane whose files cannot be read. The watchdog forgets it once the lane reads normally, so a later failure wakes the coordinator again.
 export const unreadableEventId = lane => UUID.test(lane) ? crypto.createHash('sha256').update(JSON.stringify([1, lane, [['lane-unreadable']]])).digest('hex') : null;

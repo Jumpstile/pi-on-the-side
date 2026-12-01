@@ -5,8 +5,8 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
-import { config, initialize, isStaleLock, readJson, Store, plain, unlinkRetry, QUEUE_LIMIT_MS } from './control.mjs';
-import { LANE_ERRORS, laneSessionRunning, lanesStatus, NOT_RUNNING_NOTE, NOT_RUNNING_WARNING, requireModelProven, startLaneTask, switchModel, unstartedPlans, UNSTARTED_TEXT } from './lane-status.mjs';
+import { config, initialize, isStaleLock, readJson, Store, plain, unlinkRetry, writeJson, QUEUE_LIMIT_MS } from './control.mjs';
+import { LANE_ERRORS, laneSessionRunning, lanesStatus, NOT_RUNNING_NOTE, NOT_RUNNING_WARNING, planBusy, requireModelProven, startLaneTask, switchModel, unstartedPlans, UNSTARTED_TEXT } from './lane-status.mjs';
 import { validateSavedSession } from './transcript.mjs';
 import { detectHost } from './host.mjs';
 import { CANCEL_NOTE, CHECKOUT, diagnostic, exists, FIXED, loadSetup, locateOmp, MESSAGES, nodeSupported, OWNER_ONLY,
@@ -23,10 +23,10 @@ const COMMANDS = 'Pi on the Side! commands:\n' +
   '  pots upgrade     get the newest version\n' +
   '  pots doctor      check that your assistant is woken when a lane finishes\n' +
   '  pots status      show what is installed and connected\n' +
-  '  pots lane restore <name>  continue a lane that a restart or crash stopped, or put a closed lane back and continue it (the same limits as start can be added)\n' +
+  '  pots lane restore <name>  continue a lane that a restart or crash stopped, or put a closed lane back and continue it (it keeps the limits the lane was started with; limits typed here replace them)\n' +
   '  pots lane close <name>    take a lane that is not running off the list to free a place (its saved session is not touched)\n' +
   '  pots lane close --finished  take every finished lane off the list at once (one lane always stays)\n' +
-  '  pots lane list   show each lane on the list as running or finished, and the lanes you can bring back\n' +
+  '  pots lane list   show each lane on the list as running, finished, or stopped by an error (such as a rate limit) with when to try again, what automatic recovery did, and the lanes you can bring back; tell a stopped lane to continue with pots lane retry <name>\n' +
   '  pots instructions  print the text to paste into ChatGPT\n' +
   '  pots --version   show the version\n' +
   '  pots uninstall   remove it (pots uninstall --all lists every install that Windows lists and removes them only when --confirm-offline is added)';
@@ -85,6 +85,9 @@ const NO_SUCH_TASK = 'There is no queued task with that id. Next: run pots statu
 export const QUEUE_REFUSED = { 'queue capacity reached': 'The queue for this project is full, so the task was not queued. Next: wait for queued tasks to finish or cancel some with pots cancel, then try again.',
   'invalid step': 'The task text was not accepted, so the task was not queued. Next: use 1 to 6000 characters and no control characters other than tabs and new lines, then try again.' };
 const ALREADY_CANCELLED = 'Cancelling this task was already recorded earlier, so nothing more was needed. ' + CANCEL_NOTE;
+// One fresh ID, one prompt, 24 hours (the longest a plan may wait), no continuation: finite by construction.
+const queuePrompt = (store, prompt, deps) => withController(store, deps.controllerFile, () => store.enqueue({ version: 1, id: crypto.randomUUID(), sessionId: store.config.sessionId,
+  expiresAt: deps.now() + QUEUE_LIMIT_MS, steps: [{ prompt, continueAfterEnd: false }] })).catch(e => { throw e?.constructor === Error && Object.hasOwn(QUEUE_REFUSED, e.message) ? new Error(QUEUE_REFUSED[e.message]) : e; });
 // A lane that cannot be continued, and the limits that were not understood, in plain words.
 const LANE_STILL_RUNNING = 'This lane is still running in an OMP window, so nothing was changed. Next: if the assistant says the lane is stopped, run /bridge status in that window; if the bridge is not running there, fix what it says and run /bridge enable. Otherwise let it finish or close that window, then run this command again.';
 const LANE_NOT_PROVEN = 'OMP could not say whether this lane is still running, or this OMP is too old to continue a stopped lane, so nothing was started. Next: update OMP, or start a new lane for the project.';
@@ -100,6 +103,16 @@ function laneLimits(flags) {
     given.push(flags[i]);
   }
   return flags;
+}
+// The limits a lane was started with are kept, so that a restore (by hand or by the lane's watcher) has the same ones. A lane started before they were kept has none on record.
+const LIMITS_FILE = 'lane-limits.json';
+const limitsFile = settings => path.join(settings.root, 'control', LIMITS_FILE);
+const LIMITS_NOT_SAVED = 'The limits of this lane could not be saved, so a later pots lane restore needs them typed again.';
+async function savedLimits(settings) {
+  let value;
+  try { value = await readJson(limitsFile(settings)); } catch (e) { if (e.code === 'ENOENT') return []; throw new Error(BAD_LIMITS); }
+  if (value?.version !== 1 || !Array.isArray(value.limits) || !value.limits.every(item => typeof item === 'string')) throw new Error(BAD_LIMITS);
+  return laneLimits(value.limits);
 }
 // Asks OMP which of these sessions a running OMP owns (it takes no ownership).
 const askLease = (executable, sessionId) => new Promise((resolve, reject) => execFile(executable, ['session', 'lease', '--json', '--', sessionId], { windowsHide: true, timeout: 20000, maxBuffer: 1 << 16 },
@@ -251,7 +264,9 @@ const UPDATE_FLAGS = { check: [0, ['--prerelease']], install: [1, ['--prerelease
 // Fixed text only (never paths or settings values).
 const WATCH_NOTES = { running: 'Lane watcher on: idle, busy, result-file and process-gone changes are logged locally. Zero network, zero model calls.',
   off: 'Lane watcher off.', disabled: 'Lane watcher is turned off in lane-watch.json.',
-  invalid: 'Lane watcher off: lane-watch.json is invalid. OMP starts without it.', failed: 'Lane watcher could not start. OMP starts without it.' };
+  invalid: 'Lane watcher off: lane-watch.json is invalid. OMP starts without it.', failed: 'Lane watcher could not start. OMP starts without it.',
+  recover: 'Automatic recovery on: a lane stopped by a rate limit or another model error is asked to continue once the wait is over, and a lane that stops answering is closed, restored and asked to continue (at most 3 times per stall, 10 minutes apart).',
+  noRecover: 'Automatic recovery off: this lane has no controller credential file, so stalls are only reported.' };
 // A connections folder (several lanes) or one saved-state folder (one lane).
 async function watchRows(target, deps) {
   const folder = path.resolve(target);
@@ -269,7 +284,7 @@ function launchForeground({ executable, args, cwd, env, onSpawn }) {
     for (const signal of signals) process.on(signal, ignore);
     const done = () => { for (const signal of signals) process.off(signal, ignore); };
     let child;
-    try { child = spawn(executable, args, { cwd, env, stdio: 'inherit', shell: false }); onSpawn?.(child.pid); }
+    try { child = spawn(executable, args, { cwd, env, stdio: 'inherit', shell: false }); onSpawn?.(child.pid, () => child.exitCode === null && child.kill()); }
     catch (error) { done(); reject(error); return; }
     child.once('error', error => { done(); reject(error); });
     child.once('exit', code => { done(); resolve(code ?? 1); });
@@ -299,6 +314,9 @@ const DEFAULTS = {
   modelTries: 6,
   modelRetryMs: 1000,
   modelPollMs: 250,
+  // Automatic recovery: how often to look, and how long to wait for a restored lane to start (a closed one is waited for three times as long).
+  recoverPollMs: 2000,
+  restartWaitMs: 60000,
 };
 
 // A setup folder (directory) gets full revalidation; a file is the advanced
@@ -334,11 +352,13 @@ async function freeForRestore(root, deps) {
   if (!await unlinkRetry(lockFile)) throw new Error(MESSAGES.locked);
 }
 
-async function start(target, confirm, deps, { restore = false, limits = [], relist } = {}) {
+async function start(target, confirm, deps, { restore = false, limits: given = [], relist } = {}) {
   const root = path.resolve(target);
   if (restore) { await freeForRestore(root, deps); await relist?.(); }
   const current = await checkTarget(root, deps.now);
   const { settings, launch } = current;
+  // A restore without limits of its own keeps the ones the lane was started with.
+  const limits = restore && !given.length ? await savedLimits(settings) : given;
   // Normal Start includes published stable and prerelease versions, never drafts.
   // Managed launcher only: check at start, stage on preview, and on a
   // confirmed start activate inside the lock boundary. This process has the
@@ -364,7 +384,8 @@ async function start(target, confirm, deps, { restore = false, limits = [], reli
   // bridge; the explicit --extension paths still load: the bridge's own first, then any
   // extra extensions the owner listed (extraExtensions). No settings change.
   const extra = await extraExtensions(deps).catch(() => ({ files: [], notes: ['The list of extra OMP extensions could not be used, so this lane starts without them.'] }));
-  const args = ['--no-extensions', '--extension', EXTENSION, ...extra.files.flatMap(file => ['--extension', file]), restore ? '--restore' : '--resume', launch.sessionFile, ...limits];
+  const argsFor = restoring => ['--no-extensions', '--extension', EXTENSION, ...extra.files.flatMap(file => ['--extension', file]), restoring ? '--restore' : '--resume', launch.sessionFile, ...limits];
+  const args = argsFor(restore);
   const environment = { OMP_BRIDGE_CONFIG: current.configFile };
   if (!confirm) {
     deps.stdout(JSON.stringify({ started: false, foreground: true, sessionId: settings.sessionId, sessionFile: launch.sessionFile,
@@ -384,14 +405,57 @@ async function start(target, confirm, deps, { restore = false, limits = [], reli
   if (update) deps.stderr(`Update ${update.status}${update.reason ? ` (${update.reason})` : ''}: ${update.note}`);
   if (extra.files.length) deps.stderr(`Extra OMP extensions added to this lane: ${extra.files.join(', ')}.`);
   for (const note of extra.notes) deps.stderr(note);
+  if (!restore || given.length) await writeJson(limitsFile(settings), { version: 1, limits }).catch(() => deps.stderr(LIMITS_NOT_SAVED));
   deps.stderr(restore ? "Continuing the stopped lane in this terminal. Use OMP's own controls to interrupt or exit." : "Starting OMP in this terminal. Use OMP's own controls to interrupt or exit; queue from another terminal.");
+  // Automatic recovery needs the controller credential file (the same private file `pots queue` uses); without it the watcher only reports.
+  // It is read here only when a "continue" is queued; the lane's OMP never gets it. The one process that is ever closed is the one started just below, with this lane's session file in its arguments.
+  const credential = deps.controllerFile ?? (deps.managed ? path.join(installRoot(deps), 'credentials', 'controller.json') : undefined);
+  const mayRecover = Boolean(credential) && await exists(credential);
+  const store = current.store, pause = ms => new Promise(resolve => setTimeout(resolve, ms));
+  let stopChild = null, restartWanted = false, restartDone = null, followUp = null;
+  // One "continue", queued the normal way, and only when nothing is queued or running for the lane.
+  const sendContinue = async () => {
+    if (!await laneSessionRunning(store) || await planBusy(store)) return { ok: false };
+    await requireModelProven(store);
+    await queuePrompt(store, 'continue', { ...deps, controllerFile: credential });
+    return { ok: true };
+  };
+  const continueWhenReady = async () => {
+    for (let waited = 0; waited <= deps.restartWaitMs; waited += deps.recoverPollMs) {
+      if (await laneSessionRunning(store) && !await planBusy(store)) return sendContinue();
+      await pause(deps.recoverPollMs);
+    }
+    return { ok: false };
+  };
+  const recover = !mayRecover ? undefined : async action => {
+    if (action === 'continue') return sendContinue();
+    restartWanted = true;
+    if (!stopChild?.()) { restartWanted = false; return { ok: false }; }
+    const done = new Promise(resolve => { restartDone = resolve; });
+    const result = await Promise.race([done, pause(deps.restartWaitMs * 3).then(() => ({ ok: false }))]);
+    restartWanted = false;
+    return result;
+  };
   // The lane watcher lives inside this wrapper for exactly as long as OMP runs: no extra process,
   // window or Startup entry. It can never block or fail the launch.
-  const watch = await deps.watch({ root: settings.root, sessionId: settings.sessionId, cwd: settings.cwd }).catch(() => ({ status: 'failed', setChildPid() {}, stop: async () => {} }));
+  const watch = await deps.watch({ root: settings.root, sessionId: settings.sessionId, sessionFile: launch.sessionFile, cwd: settings.cwd, recover }).catch(() => ({ status: 'failed', setChildPid() {}, stop: async () => {} }));
   deps.stderr(WATCH_NOTES[watch.status] ?? WATCH_NOTES.failed);
-  let code;
-  try { code = await deps.launch({ executable: launch.executable, args, cwd: settings.cwd, env: { ...process.env, ...environment }, onSpawn: pid => watch.setChildPid(pid) }); return code; }
-  finally { await watch.stop({ exitCode: code }).catch(() => {}); }
+  if (watch.status === 'running') deps.stderr(mayRecover ? WATCH_NOTES.recover : WATCH_NOTES.noRecover);
+  let code, restoring = restore;
+  try {
+    for (;;) {
+      code = await deps.launch({ executable: launch.executable, args: argsFor(restoring), cwd: settings.cwd, env: { ...process.env, ...environment }, onSpawn: (pid, stop) => { watch.setChildPid(pid); stopChild = stop; } });
+      stopChild = null;
+      // Only an OMP that the watcher closed because it did not answer is put back; one the owner closed, or that finished, ends the lane.
+      if (!restartWanted) return code;
+      restartWanted = false;
+      deps.stderr('The lane did not answer, so its OMP process was closed. Restoring it now (automatic recovery).');
+      try { for (let tries = 0; ; tries++) { try { await freeForRestore(root, deps); await checkTarget(root, deps.now); break; } catch (e) { if (tries >= 4) throw e; await pause(deps.recoverPollMs); } } }
+      catch { restartDone?.({ ok: false }); return code; }
+      restoring = true;
+      followUp = continueWhenReady().catch(() => ({ ok: false })).then(result => { restartDone?.(result); return result; });
+    }
+  } finally { await followUp; restartDone?.({ ok: false }); await watch.stop({ exitCode: code }).catch(() => {}); }
 }
 
 async function update(action, rest, deps) {
@@ -434,6 +498,22 @@ async function dispatch(argv, deps) {
     const { lanes, offTheList } = await laneOverview(registry);
     deps.stdout([`Lanes on the list (${lanes.length} of ${MAX_CONNECTIONS}):`, ...lanes.map(lane => `  ${lane.name}: ${lane.state}`),
       ...(offTheList.length ? ['Off the list, can be brought back with pots lane restore <lane-name>:', `  ${offTheList.join(', ')}`] : [])].join('\n'));
+    return 0;
+  }
+  // The safe retry: one "continue" task queued the normal way (same controller credential as pots queue), only for a running lane that stopped by an error and whose wait is over. Nothing is ever sent by itself.
+  if (command === 'lane' && target === 'retry' && argv.length === 3) {
+    requireNode();
+    const registry = path.join(installRoot(deps), 'connections'), name = argv[2];
+    const saved = (await exists(path.join(registry, 'connections.json'))) ? (await readConnections(registry)).connections : [];
+    const row = saved.find(item => item.name === name), loaded = row ? (await loadConnections({ connections: [row] }, deps.now)).rows[0] : undefined;
+    if (!loaded) { deps.stderr(`There is no lane called ${name.slice(0, 40)} that can be read. Next: run pots lane list to see the lane names.`); return 1; }
+    if (!await laneSessionRunning(loaded.loaded.store)) { deps.stderr(`Lane ${name} is not running, so nothing was sent. Next: run pots lane restore ${name}, then run this again if it says ready to retry.`); return 1; }
+    const notice = (await lanesStatus([loaded])).lanes[0].notice;
+    if (notice?.kind !== 'stopped' || !notice.ready) {
+      deps.stderr(notice ? `Lane ${name}: ${notice.text}. Nothing was sent.` : `Lane ${name} did not stop because of an error, so nothing was sent. Next: run pots lane list to see what it is doing.`);
+      return 1;
+    }
+    deps.stdout(`Lane ${name}: asked it to continue (task ${await queuePrompt(loaded.loaded.store, 'continue', deps)}).`);
     return 0;
   }
   if (command === 'lane' && target === 'close' && argv[2] === '--finished' && argv.length === 3) {
@@ -571,9 +651,7 @@ async function dispatch(argv, deps) {
       const laneTask = rest.length === 2 && command === 'lane-task', queueModel = rest.length === 3 && rest[1] === '--model';
       if (!(laneTask || queueModel || (rest.length === 1 && command === 'queue'))) usage();
       const store = await storeFor(target, deps.now), prompt = laneTask ? rest[1] : rest[0];
-      // One fresh ID, one prompt, 24 hours (the longest a plan may wait), no continuation: finite by construction.
-      const enqueue = () => withController(store, deps.controllerFile, () => store.enqueue({ version: 1, id: crypto.randomUUID(), sessionId: store.config.sessionId,
-        expiresAt: deps.now() + QUEUE_LIMIT_MS, steps: [{ prompt, continueAfterEnd: false }] })).catch(e => { throw e?.constructor === Error && Object.hasOwn(QUEUE_REFUSED, e.message) ? new Error(QUEUE_REFUSED[e.message]) : e; });
+      const enqueue = () => queuePrompt(store, prompt, deps);
       if (!laneTask && !queueModel) {
         await requireModelProven(store); deps.stdout(await enqueue());
         // Queued, but no running session will take it: say so, with a different exit code (3) from a plain success.

@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- A lane that stops because of a rate limit or another model error is now shown as stopped by that error (with the time to try again, in the lane's own time) instead of running or idle, also after the lane was restored. A lane that is waiting for your answer to a question is shown as waiting for it, and a lane that stops answering is reported after 5 minutes. Lanes now get going again by themselves: a stopped lane is asked to continue once the wait is over, and a lane that stops answering is closed, restored and asked to continue, up to 3 times, 10 minutes apart, before it asks for you. What was done and when shows in `pots lane list`. A question is never answered for you. `pots lane retry <name>` still asks a stopped lane to continue by hand. Restoring a lane now keeps the time and cost limits it was started with.
+
 ## v1.0.11 - 2026-11-27
 
 - Installing or upgrading no longer stops with a "too many saved OMP sessions" message just because OMP's saved-session folders hold thousands of small non-session files.

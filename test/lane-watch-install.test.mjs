@@ -103,6 +103,9 @@ test('uninstaller: removes the watcher with the install (runtime copy and per-la
   assert.ok((await readNewWatchLines([row])).lines.length >= 1);
   for (const name of Object.values(WATCH_FILES)) assert.ok(await exists(path.join(control, name)), name);
   assert.ok(await exists(path.join(control, WATCH_FILES.log + '.1')));
+  // The files automatic recovery and restore keep next to them are ours too, or they would block the removal.
+  await fs.writeFile(path.join(control, 'lane-watch-recovery.json'), JSON.stringify({ version: 1, at: 1, action: 'continue', count: 1, ok: true, ownerNeeded: false }) + '\n');
+  await fs.writeFile(path.join(control, 'lane-limits.json'), JSON.stringify({ version: 1, limits: ['--max-time', '2h'] }) + '\n');
   const record = await readJson(path.join(first.installRoot, 'uninstall-record.json'));
   assert.ok(Object.keys(record.software).some(name => name.endsWith('src/lane-watch.mjs')), 'the watcher file is recorded as owned software');
   assert.ok(await readConnections(first.connectionsFolder) && await loadConnection((await readConnections(first.connectionsFolder)).connections[0]));

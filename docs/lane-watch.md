@@ -51,6 +51,8 @@ Per lane, in that lane's private `control` folder (the same folder as `lane-even
 | `lane-watch.log` and `lane-watch.log.1` | Append-only change log, at most 64 KiB each; the older file is replaced when the newer fills up |
 | `lane-watch-state.json` | Latest state, replaced atomically |
 | `lane-watch-cursor.json` | The last log number already shown to the coordinator |
+| `lane-watch-recovery.json` | The newest automatic recovery (what was done, when, which try, whether the 3 tries are used up); removed when the lane starts again |
+| `lane-limits.json` | The time and cost limits the lane was started with, used again by `pots lane restore` |
 | `lane-watch.json` | Your optional settings (Setup writes the defaults once and never overwrites your edits) |
 
 ### Line format
@@ -76,15 +78,36 @@ Per lane, in that lane's private `control` folder (the same folder as `lane-even
 | `START` | Watcher started (informational) | `pid` (the launcher), `poll`, `idle` (milliseconds) |
 | `IDLE` | Turn ended and the lane stayed quiet for the idle time; written once per idle period. A freshly started lane also reports `IDLE` once OMP is ready and waiting for input | `pid`, `since`, `src` |
 | `BUSY` | Busy again after an `IDLE` was reported | `pid`, `src` |
+| `STOPPED` | Instead of `IDLE`: the lane is ready for a message, but the last model reply in its saved session ended in an error (a rate limit, or another provider error) and nothing came after it. It reads the saved session, so it is also said again after `pots lane restore`. The reader adds plain words after the line, for example `stopped by a rate limit; try again after 8:59 pm (the lane's local time)`, or `ready to retry: run pots lane retry <name>` once the wait is over | `pid`, `since`, `reason` (`rate_limited`, `model_error`), `retry` (when a rate limit allows another try), `src` |
+| `QUESTION` | The lane is busy because OMP's `ask` tool is waiting for a person's answer (the question was started and has no result). Said once per question. Answer or cancel it in the lane's own window: restoring the lane runs the same question again | `pid`, `since` (when it was asked) |
+| `NOTRESPONDING` | The lane is busy, but the newest thing in its saved session is a message or a tool result that no model reply has followed for 5 minutes (fixed in code). Not said while any tool is running (a long test run or wait is normal) or while a question waits. Said once per message. A lane that can recover itself then does so (see [Recovery by itself](#recovery-by-itself)); otherwise close that lane's OMP window and run `pots lane restore <name>` | `pid`, `since` (when the message or result was written) |
+| `RECOVER` | The watcher is about to recover the lane itself (written before it acts). The reader adds plain words after the line, for example `recovering by itself: asking it to continue (try 1 of 3)` | `action` (`continue`, `restart`), `count` (try number for this stall), `since` (when the stall began) |
+| `OWNERNEEDED` | The 3 tries are used up and the lane is still stalled; nothing more is done for this stall. Said once per stall | `action`, `count`, `since` |
 | `RESULT` | A group of result files is complete and has stopped changing | `prefix` (`-` for the bare names; the file-name prefix with unusual characters replaced and cut at 64 characters; it is your own file naming, so treat it as visible metadata), `files` |
 | `GONE` | The OMP process ended; always the last event of a run | `pid`, `reason` (`exit`, or `lost`), `code` (exit code, when known) |
 | `EXPIRED` | A queued task never started because its time ran out while the lane stayed busy (it is not retried). Tell the person: "A queued task was not started because the lane stayed busy until its time limit ran out. Queue it again when the lane is free." | `plan` (the task id) |
-| `ERROR` | The watcher could not read events or scan the result folder; once per episode | `reason` (`read`, `scan`) |
+| `ERROR` | The watcher could not read events or scan the result folder (once per episode), or an automatic recovery did not work (once per try) | `reason` (`read`, `scan`, `recover`) |
 | `STOP` | Watcher stopped (informational) | `pid` |
 
 `reason=lost` means the launcher window was killed without a clean exit. The coordinator-side reader notices the dead watcher and appends that one line itself, exactly once.
 
 A short turn that starts and ends between two checks is reported as `BUSY` then `IDLE`. A turn end followed by new work inside the idle time is never reported at all.
+
+### Recovery by itself
+
+A lane keeps working without anyone typing `pots lane restore` or `pots lane retry`. After 5 minutes without a reply the watcher looks: OMP's process is alive, no tool is running, no question waits, and the saved session has not grown for 5 minutes. A lane that passes those checks is left alone. Otherwise:
+
+| Situation | What is done |
+| --- | --- |
+| Stopped by a rate limit or another model error | Waits until the time the provider gave (or 5 minutes when none was given), then queues one `continue` the normal way |
+| Not responding | Closes that lane's OMP process (only the one this lane started), does what `pots lane restore` does, then queues one `continue` |
+| Waiting for an answer to a question | Nothing. The question is only shown. OMP can answer a waiting question by itself after a timeout, but it uses the answers the model preselected, which is a guess, and a restore asks the same question again |
+
+Rules for every action: at most 3 tries per stall, at least 10 minutes apart; the count starts again only after the lane shows real work (a reply or a running tool); after the third try the lane is shown as needing the owner. Nothing is done for a lane that finished normally, that the owner closed (the lane ends with its window), or that runs without the watcher. Nothing is queued while a task is already queued or running for the lane, and no recovery happens when the lane has no controller credential file (it says so when it starts). Each try is one `RECOVER` line, and `pots lane list` and the status tools (`recovery`) show what was done and when.
+
+The lane's own window does the work: it already runs the watcher and OMP, so no extra program is started. It reads the same private controller credential file that `pots queue` uses only when it queues the `continue`; OMP never gets it.
+
+A restore keeps the `--max-time` and cost limits the lane was started with. Limits typed with `pots lane restore` replace them.
 
 ### Result files
 
@@ -125,7 +148,7 @@ One command, printing only new lines, then nothing:
 
 The exact command for your PC is in the `setup-auto` result (JSON) as `laneWatch.coordinatorCommand`; `pots install` does not print it. It looks like `& '<node>' '<install folder>\runtime\current\bridge.mjs' watch-lines '<install folder>\connections'`, and accepts a connections folder (all lanes) or one saved-state folder. Output is only the new lines, as `<connection name> <log line>`, oldest first, at most 100 per call; if more can be fetched, at most 100 lines are printed, in log order (a lane whose place could not be saved keeps its lines for the next call), then the line `More lines are waiting. Run this again.`, and the rest follow on the next call, so nothing is skipped. `START` and `STOP` are never printed. Each call marks what it printed as shown; `--peek` prints without marking (and ends with `Only the first 100 new lines are shown. Run it without --peek to move past them.` when there are more). Nothing new prints nothing, so a scheduled check costs almost no tokens. A lane that cannot be read this time is named on a line of its own: `<lane> could not be read.` when its log cannot be opened, or `<lane> could not save its place, so the lines not shown here will come again next time.` when its place cannot be saved; the other lanes are still shown, and the named lane's lines that were not shown come on a later call, none skipped and none shown twice.
 
-`watch-state <folder>` prints each lane's latest state as JSON (`not_seen_yet`, `busy`, `ending`, `idle`, `gone`, or `none` when no watcher ever ran; a state file an older version wrote as `unknown` reads as `not_seen_yet`).
+`watch-state <folder>` prints each lane's latest state as JSON (`not_seen_yet`, `busy`, `ending`, `idle`, `stopped_by_error`, `waiting_for_answer`, `not_responding`, `gone`, or `none` when no watcher ever ran; a state file an older version wrote as `unknown` reads as `not_seen_yet`).
 
 For assistants that use the local MCP adapter there is the matching tool `bridge_lane_watch_lines` (no arguments; every registered lane). It returns `{"lines":[...]}`, at most 100 lines per call; an empty list means stop. When more lines can be fetched it also returns `"more": true`: call it again right away until `more` is gone, because a later `GONE`, `RESULT` or `ERROR` line may be in the next batch. A lane named in `unreadable` never keeps `more` on, because calling again cannot help it. When a lane cannot be read this time it also returns `unreadable`, a list of `{"lane":...,"problem":...}`; the problem says either that the lane's log could not be read, or that its place could not be saved so the lines not shown here were held back and will come again. The other lanes' lines are still in `lines`, and the named lane's lines that were not shown come on a later call. It marks lines as shown, so it is not marked read-only, and your client may ask for approval the first time. Allow it, so the reminder can run unattended. The adapter is local stdio only: it does not make a cloud scheduled task reach this PC. A scheduled prompt can use the tool or the command only in a client that actually keeps that local route (a client session with the local connection open, or a local command-line assistant); otherwise it cannot call either.
 
@@ -137,7 +160,7 @@ Short and mechanical, so the cheap model run does nothing when nothing happened:
 
 > Pi on the Side check: call `bridge_lane_watch_lines`. No lines: say nothing and stop. Lines: follow the coordinator protocol.
 
-If the assistant can run local commands, replace the tool name with the command above. When there are IDLE, RESULT, GONE or EXPIRED lines it then calls `bridge_lanes_status` and continues the normal [wake-up protocol](coordinator-wakeups.md). BUSY lines are informational. An EXPIRED line means a queued task was not started because its time ran out: tell the user and say it has to be queued again. An ERROR line means the watcher could not read its files: it is not a result, so check that lane locally.
+If the assistant can run local commands, replace the tool name with the command above. When there are IDLE, STOPPED, QUESTION, NOTRESPONDING, RESULT, GONE or EXPIRED lines it then calls `bridge_lanes_status` and continues the normal [wake-up protocol](coordinator-wakeups.md). STOPPED, QUESTION and NOTRESPONDING lines are lanes that need a person, not finished lanes: `bridge_lanes_status` shows the same thing as `notice` (`kind` is `stopped`, `question` or `silent`, with `text`) and sets `needsAttention`, while `status` stays `idle` or `busy`. Tell the owner what `notice.text` says; do not retry, requeue or close the lane yourself. BUSY lines are informational. An EXPIRED line means a queued task was not started because its time ran out: tell the user and say it has to be queued again. An ERROR line means the watcher could not read its files: it is not a result, so check that lane locally.
 
 Setup writes this guidance into the generated coordinator instruction files, with per-client wording.
 

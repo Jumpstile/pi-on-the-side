@@ -57,7 +57,7 @@ test('every listed extension is added with --extension after the bridge extensio
   assert.deepEqual(preview.args.slice(0, 7), ['--no-extensions', '--extension', OWN, '--extension', memory, '--extension', other]);
   const restored = await w.run(['lane', 'restore', 'alpha']);
   assert.equal(restored.code, 0, restored.err);
-  assert.deepEqual(restored.calls[0].args, ['--no-extensions', '--extension', OWN, '--extension', memory, '--extension', other, '--restore', w.session]);
+  assert.deepEqual(restored.calls[0].args, ['--no-extensions', '--extension', OWN, '--extension', memory, '--extension', other, '--restore', w.session, '--max-cost', '5']);
 });
 
 test('a missing file, a list that cannot be read, a wrong shape, a relative path or a repeat never stops the lane or removes the bridge extension', async t => {
