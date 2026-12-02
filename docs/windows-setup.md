@@ -14,7 +14,7 @@ The short guide is [Start here](release-quickstart.md). Everything here is done 
 
 ## What the install changes
 
-- It needs Node.js 22 or newer and OMP already installed. It downloads neither: if one is missing it says which to install. An OMP that is not on `PATH` is still found when an earlier install already recorded it.
+- It needs Node.js 22 or newer and OMP already installed. It does not install either: if one is missing it says which to install. An OMP that is not on `PATH` is still found when an earlier install already recorded it.
 - The managed install records its own per-user **Apps > Installed apps** entry in HKCU; it does not add machine-wide registry settings, PATH entries, services, firewall rules or provider accounts. Windows lists the app there as "Pi on the Side!" with the Pi on the Side logo, and there is only one entry; upgrading keeps it that way. The logo is the file `pots.ico` inside the install folder, so uninstalling removes it with everything else.
 - Any recognized existing OMP installation is kept as it is, whatever its version; it is never replaced or downgraded. Required bridge capabilities are checked when loaded.
 
@@ -38,6 +38,7 @@ What no program can do is reported in the result of `pots install` and in `pots 
 - **ChatGPT custom instructions** are an account setting. `pots instructions` prints the text and says which file holds it; paste it once under ChatGPT Settings > Personalization > Custom instructions.
 - For an app that was not installed when `pots install` ran, install it and run `pots install` again.
 - **Claude Desktop** loads its connections only when it starts; the install never closes a chat app, so open it again yourself once.
+- **Its own Node:** `pots install` and `pots upgrade` download Node from nodejs.org (the newest release of the same major version that runs Pi on the Side, checked against the SHA-256 list published beside it) into `<install folder>\node\node-<version>\node.exe`, and point the Claude Desktop entry, the lane launchers and the wake-up files at it, so a Node update from Windows Installer cannot close the running bridge. Before `pots start` and an automatic lane restore, Pi on the Side looks for a newer release at most once an hour (it first waits up to 3 minutes for a running Windows Installer; offline is skipped silently) and, if there is one, downloads it first. When the entry changed, restart Claude, or switch Pi on the Side off and on in Claude, to use the new one. If the download cannot be made or checked, nothing changes and the entry keeps the Node it had; a first install with no network keeps the Node that is on your PC and says so. The `pots` command and the Installed apps uninstall command still run on the Node on your PC, so uninstall can remove the download. `pots uninstall` removes only the folders Pi on the Side made.
 
 ### Wake-ups: set up by the install, checked by `pots doctor`
 

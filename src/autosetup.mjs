@@ -17,6 +17,7 @@ import { configureAssistants, windowsTasks } from './clients.mjs';
 import { resumeOptions, installCoordinatorResume, autoResumeOptions, applyResumeTask, logProblem, selfTest, wakeupsOffFile, wakeupsOnFile, WAKEUPS_ON_AGAIN, WAKEUPS_FORGOTTEN } from './coordinator-resume-setup.mjs';
 import { ensureWatchSettings, validateWatchSettings } from './lane-watch.mjs';
 import { modelRolesStatus } from './model-setup.mjs';
+import { ownNode, refreshCopy } from './node-runtime.mjs';
 
 const NO_FREE_FOLDER = 'Setup could not find a free folder for its files: every folder name it tries is already used by another folder or program. Nothing was changed.';
 const SETUP_BUSY = 'Setup (another pots install) or the assistant connection is already working on this install, so nothing was changed. Next: wait a minute, then run pots install again.';
@@ -653,6 +654,11 @@ async function installOnce(options, deps) {
     for (const signal of Object.keys(STOPS)) process.on(signal, onStop);
     try {
     const runtime = await installRuntime(root, backup, deps.startCheck, deps.updateIo), credentialFile = path.join(root, 'credentials/controller.json');
+    // The bridge, the launchers and the wake-up watchdog run on Pi on the Side's own copy of Node. Any problem keeps the Node already in use.
+    const priorNode = (await readJson(path.join(root, 'uninstall-record.json'), 1048576).catch(() => ({}))).nodeExecutable;
+    const own = deps.ownNode ? await deps.ownNode({ root, permissions, env: deps.env, say: text => (deps.stderr ?? console.error)(text) }) : { exe: null, notes: [] };
+    const systemNode = own.system ?? deps.nodeExecutable;
+    if (own.exe) deps = { ...deps, nodeExecutable: own.exe };
     const credentialCreated = !await exists(credentialFile);
     if (credentialCreated) { await createCredential(credentialFile); await permissions.protect(credentialFile, false); }
     else { await plain(credentialFile); await permissions.verify(credentialFile); }
@@ -708,7 +714,7 @@ async function installOnce(options, deps) {
     { home: deps.home, env: deps.env, which: deps.which ?? (async exe => locateExecutable(exe, deps.env)), run: deps.runClient ?? runClient, now: deps.now ?? Date.now });
     undo.push(() => assistants.undo()); uncovered = false;
     const shimTrack = trackFiles(); await shimTrack.before([commandFile(deps)]); undo.push(() => shimTrack.restore());
-    let command; try { command = await installCommand(deps, runtime.launcher); } finally { await shimTrack.after(); }
+    let command; try { command = await installCommand({ ...deps, nodeExecutable: systemNode }, runtime.launcher); } finally { await shimTrack.after(); }
     halt();
     const resumeFiles = await trackResume(root);
     undo.push(() => resumeFiles.restore());
@@ -746,7 +752,7 @@ async function installOnce(options, deps) {
       // the old files stay untouched, and only the uninstall list is not brought up to date.
       const upgrading = await exists(path.join(root, 'uninstall-record.json'));
       try {
-        try { await deps.registerUninstall(root, { nodeExecutable: deps.nodeExecutable, coordinatorInstructions, coordinatorResume: resume, added }); }
+        try { await deps.registerUninstall(root, { nodeExecutable: deps.nodeExecutable, uninstallNode: systemNode, coordinatorInstructions, coordinatorResume: resume, added }); }
         catch (e) { if (!upgrading || e?.constructor !== Error || e.message !== 'uninstall refused: unverified install file') throw e; recordLeft = true; }
         if (assistants.claudeCode && !(await trackClaudeCode(root, assistants.claudeCode.exe, claudeIntegration({ home: deps.home, env: deps.env }))).tracked) claudeUntracked = true;
         if (assistants.owned?.length || command.sha256) await trackAssistants(root, [...(assistants.owned ?? []), ...(command.sha256 ? [{ kind: 'pots-command', file: command.file, sha256: command.sha256 }] : [])]);
@@ -781,6 +787,8 @@ async function installOnce(options, deps) {
     if (wakeProblem) { result.wakeProblem = wakeProblem; result.summary.push(wakeProblem); }
     if (olderFolder) result.olderFolder = olderFolder;
     if (claudeUntracked) result.summary.push('Claude Code is connected, but its settings file (.claude.json) could not be read to check that entry, so pots uninstall will leave it. Next: when you uninstall, also run: claude mcp remove omp-session-bridge --scope user');
+    result.summary.push(...own.notes);
+    if (own.exe && priorNode && own.exe !== priorNode) result.summary.push('The Claude entry for Pi on the Side changed. Restart Claude, or switch Pi on the Side off and on in Claude, to use the new one.');
     if (recordLeft) result.summary.push('Your assistants were connected. Some old files from an earlier version could not be checked, so Setup left them as they are and the uninstall list was not updated. Details: an older install file did not match its record (uninstall refused: unverified install file).');
     result.backupFolder = backup.folder ?? null;
     return result;
@@ -917,7 +925,7 @@ export function resultDetails(result) {
 }
 
 export const autoDefaults = { platform: process.platform, env: process.env, home: os.homedir(),
-  nodeExecutable: process.execPath, permissions: windowsPermissions(), openSessions: async () => (await windowsProcesses()).length, registerUninstall:registerInstallation,
+  nodeExecutable: process.execPath, ownNode: args => ownNode(args), refreshNode: (root, say) => refreshCopy({ root, say }), permissions: windowsPermissions(), openSessions: async () => (await windowsProcesses()).length, registerUninstall:registerInstallation,
   processes: uninstallDefaults.processes, registry: windowsRegistry(), tasks: windowsTasks(),
   selfTest: result => selfTest({ root: result.installRoot, tasks: windowsTasks(), env: process.env, watch: { pollMs: result.laneWatch.pollSeconds * 1000, idleMs: result.laneWatch.idleSeconds * 1000 },
     stopText: result.upgrade ? resultMessage(result) + ' The install is complete; only the wake-up test was stopped. Next: run pots doctor to run it again.' : 'The wake-up test was stopped. Nothing was changed.' }),

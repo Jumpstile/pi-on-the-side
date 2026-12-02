@@ -352,8 +352,20 @@ async function freeForRestore(root, deps) {
   if (!await unlinkRetry(lockFile)) throw new Error(MESSAGES.locked);
 }
 
+// Before Pi on the Side starts a lane it looks for a newer Node of the same major version (at most once an hour; offline is skipped silently).
+// A newer one is downloaded and checked first; then the install repeats itself to move the assistant entries to it. Any failure goes on with the current copy.
+async function refreshNode(deps) {
+  if (!deps.managed || !deps.refreshNode) return;
+  let fresh = false;
+  try { fresh = await deps.refreshNode(installRoot(deps), deps.stderr); } catch { return; }
+  if (!fresh) return;
+  const again = await deps.reinstall(deps.managed);
+  deps.stderr(again.ok ? (again.text || 'Done.') : `Refreshing it failed, so this start goes on with the current copy. Next: run pots install.${again.text ? ' ' + again.text : ''}`);
+}
+
 async function start(target, confirm, deps, { restore = false, limits: given = [], relist } = {}) {
   const root = path.resolve(target);
+  if (confirm) await refreshNode(deps);
   if (restore) { await freeForRestore(root, deps); await relist?.(); }
   const current = await checkTarget(root, deps.now);
   const { settings, launch } = current;
@@ -450,7 +462,7 @@ async function start(target, confirm, deps, { restore = false, limits: given = [
       if (!restartWanted) return code;
       restartWanted = false;
       deps.stderr('The lane did not answer, so its OMP process was closed. Restoring it now (automatic recovery).');
-      try { for (let tries = 0; ; tries++) { try { await freeForRestore(root, deps); await checkTarget(root, deps.now); break; } catch (e) { if (tries >= 4) throw e; await pause(deps.recoverPollMs); } } }
+      try { await refreshNode(deps); for (let tries = 0; ; tries++) { try { await freeForRestore(root, deps); await checkTarget(root, deps.now); break; } catch (e) { if (tries >= 4) throw e; await pause(deps.recoverPollMs); } } }
       catch { restartDone?.({ ok: false }); return code; }
       restoring = true;
       followUp = continueWhenReady().catch(() => ({ ok: false })).then(result => { restartDone?.(result); return result; });
