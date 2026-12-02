@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v1.0.13 - 2026-12-02
 
 - Pi on the Side now downloads its own Node from nodejs.org (same major version, checked against the published SHA-256) and runs its bridge on it, looking for a newer release at most once an hour, so a Node update on the PC no longer stops the Claude connection. After the first install or upgrade with this change, restart Claude (or switch Pi on the Side off and on in Claude) once.
 
