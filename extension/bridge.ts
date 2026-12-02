@@ -1,4 +1,4 @@
-import { COMMAND_HOLD_MS, config, isModelSelector, proveModel, readJson, same, Store, Supervisor, writeJson, LocalTrace, LaneEvents } from '../src/control.mjs';
+import { askFinish, askPublish, askWait, COMMAND_HOLD_MS, config, isModelSelector, proveModel, readJson, same, Store, Supervisor, writeJson, LocalTrace, LaneEvents } from '../src/control.mjs';
 import type { ExtensionAPI, ExtensionContext } from '@mariozechner/pi-coding-agent';
 import { validateSavedSession, fence, reconcileAdmission, captureNativeAdmission, invokeNativeAdmission,
   observeNativeAdmission, reconcileNativeAdmission, commitNativeAdmission, nativeAssistantStamp, nativeCompactionEnd } from '../src/transcript.mjs';
@@ -361,7 +361,7 @@ export function createBridge(detect: () => Promise<string | null>, testHooks?: {
   const snapshot = (phase: string) => {
     if (!bound) return Promise.resolve();
     const flag = (read: () => boolean) => { try { const value = read(); return typeof value === 'boolean' ? value : null; } catch { return null; } };
-    const record = { version: 1, bridgeVersion: '1.0.13', pid: process.pid, parentPid: process.ppid,
+    const record = { version: 1, bridgeVersion: '1.0.14', pid: process.pid, parentPid: process.ppid,
       processUptimeMs: processUptimeMs(), observedAt: Date.now(), phase, timerPresent: timer !== undefined, tickCount, lastTickAt,
       lastTickFinishedAt, idle: flag(() => sessionContext.isIdle()),
       pendingMessages: flag(() => sessionContext.hasPendingMessages()),
@@ -433,6 +433,38 @@ export function createBridge(detect: () => Promise<string | null>, testHooks?: {
   };
 
   const notify = (ctx: any, text: string, type: 'info' | 'warning' = 'info') => ctx.ui.notify(text, type);
+
+  // The lane's own `ask` tool, shadowed so its open question is visible to the coordinator and answerable through the
+  // bridge. The native dialog still runs (the user may answer it); whichever answer comes first is used, the other is closed.
+  const ask = pi.zod;
+  if (ask && typeof pi.registerTool === 'function') pi.registerTool({
+    name: 'ask', label: 'Ask',
+    description: 'Ask the user to fill in one HTML <form> and return the submitted form data. Plain semantic HTML: <input type="radio|checkbox|text|number|...">, <select>, <textarea>, <p> and <pre> for context, <fieldset>/<legend> for groups, and a <booldeck> of <card name="..."> for yes/no questions. Every control needs a name; radio and checkbox groups get a free-text "Other" answer automatically. Ask only when the choice really matters. The answer may come from the user or from the directing assistant through the Pi on the Side bridge.',
+    parameters: ask.object({ html: ask.string().describe('One HTML <form>.') }),
+    async execute(_id: string, params: any, signal: AbortSignal | undefined, _update: unknown, ctx: any) {
+      const native = ctx.invokeTool;
+      if (typeof native !== 'function') throw new Error('The ask tool is not available in this session.');
+      const root = bound?.root;
+      let id: string | undefined;
+      if (root) try { id = await askPublish(root, params.html); } catch { id = undefined; }
+      if (!root || !id) return native(params, { signal });
+      const own = new AbortController(), stop = () => own.abort();
+      signal?.addEventListener('abort', stop, { once: true });
+      const human = native(params, { signal: own.signal }).then((result: any) => ({ result }), (error: any) => ({ error }));
+      const bridged = askWait(root, id, own.signal).then(answer => answer ? { answer } : new Promise<never>(() => {}));
+      const first: any = await Promise.race([human, bridged]);
+      own.abort(); signal?.removeEventListener('abort', stop);
+      if (first.answer) {
+        await Promise.race([human, new Promise(resolve => setTimeout(resolve, 2000))]); // never let a dialog that ignores the abort hold the answer back
+        const text = 'User answers:\n' + JSON.stringify(first.answer, null, 2);
+        await askFinish(root, id, 'answered_by_bridge', text).catch(() => {});
+        return { content: [{ type: 'text', text }], details: {} };
+      }
+      await askFinish(root, id, first.error ? 'cancelled' : 'answered_by_user').catch(() => {});
+      if (first.error) throw first.error;
+      return first.result;
+    },
+  });
 
   // The last lane edge the watcher read may be `busy`. Once the bridge stops (disabled or faulted) nothing samples the lane any more,
   // so a closing `idle` edge says the bridge no longer holds the lane; otherwise the watcher would report `busy` until OMP exits.

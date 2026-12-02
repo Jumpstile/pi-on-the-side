@@ -26,7 +26,7 @@ const PLAN = 'aaaaaaaa-1111-4111-8111-111111111111';
 const PLAN2 = 'bbbbbbbb-2222-4222-8222-222222222222';
 const INIT = Object.freeze({ protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'fixture', version: '0' } });
 const SECRET = 'S3NT1N3L-private-prompt';
-const TOOLS = ['bridge_status', 'bridge_lanes_status', 'bridge_lane_watch_lines', 'bridge_coordinator_heartbeat', 'bridge_enqueue', 'bridge_receipt', 'bridge_cancel'];
+const TOOLS = ['bridge_status', 'bridge_lanes_status', 'bridge_lane_watch_lines', 'bridge_coordinator_heartbeat', 'bridge_enqueue', 'bridge_receipt', 'bridge_cancel', 'bridge_ask_read', 'bridge_ask_answer'];
 
 async function fixture(t) {
   const base = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'omp bridge mcp ')));

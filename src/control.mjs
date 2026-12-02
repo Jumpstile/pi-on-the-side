@@ -1070,3 +1070,72 @@ export async function acquireLock(file, options) {
     }
   }
 }
+
+// A lane's open question (the `ask` tool) as files in control/: the lane writes ask-pending.json, the coordinator
+// writes ask-answer.json through the MCP tool, and the lane writes ask-receipt.json once it has used an answer.
+export const ASK_ERRORS = ['no question is waiting', 'question id does not match', 'invalid answer', 'question already answered'];
+const askFile = (root, kind) => path.join(root, 'control', `ask-${kind}.json`);
+const readOrNull = file => readJson(file).catch(error => { if (error.code === 'ENOENT') return null; throw error; });
+// Named controls of an HTML form, for the coordinator to read and answer by name.
+export function askFields(html) {
+  const fields = new Map(), attr = (tag, key) => new RegExp('\\b' + key + '\\s*=\\s*["\']([^"\']*)["\']', 'i').exec(tag)?.[1];
+  for (const [tag, kind] of String(html).matchAll(/<(input|select|textarea|card)\b[^>]*>/gi).map(m => [m[0], m[1].toLowerCase()])) {
+    const name = attr(tag, 'name'), type = kind === 'input' ? (attr(tag, 'type') ?? 'text').toLowerCase() : kind === 'card' ? 'yes/no' : kind;
+    if (!name || type === 'hidden') continue;
+    const row = fields.get(name) ?? fields.set(name, { name, type, options: [] }).get(name);
+    if (['radio', 'checkbox'].includes(type) && attr(tag, 'value') !== undefined) row.options.push(attr(tag, 'value'));
+  }
+  for (const [, name, body] of String(html).matchAll(/<select\b[^>]*\bname\s*=\s*["']([^"']+)["'][^>]*>([\s\S]*?)<\/select>/gi)) {
+    for (const option of body.matchAll(/<option\b[^>]*>/gi)) { const value = attr(option[0], 'value'); if (value !== undefined) fields.get(name)?.options.push(value); }
+  }
+  return [...fields.values()];
+}
+const alive = pid => { try { process.kill(pid, 0); return true; } catch (error) { return error.code === 'EPERM'; } };
+// The question waiting now; a left-over file of a lane that is gone is not a question.
+async function askPending(root) {
+  const row = await readOrNull(askFile(root, 'pending'));
+  return row && UUID.test(row.id) && alive(row.pid) ? row : null;
+}
+export async function askPublish(root, html) {
+  const id = crypto.randomUUID();
+  await unlinkRetry(askFile(root, 'answer'));
+  await writeJson(askFile(root, 'pending'), { version: 1, id, time: Date.now(), pid: process.pid, html, fields: askFields(html) });
+  return id;
+}
+// Lane side: resolves with the coordinator's answer for this question, or undefined once the signal aborts.
+export async function askWait(root, id, signal, delayMs = 500) {
+  while (!signal.aborted) {
+    try { const row = await readOrNull(askFile(root, 'answer')); if (row?.id === id) return row.answer; } catch { /* retried */ }
+    await new Promise(resolve => { const timer = setTimeout(resolve, delayMs); signal.addEventListener('abort', () => { clearTimeout(timer); resolve(); }, { once: true }); });
+  }
+}
+// Lane side: the receipt is written first, so a reader never sees the question gone without its outcome.
+export async function askFinish(root, id, state, delivered) {
+  await writeJson(askFile(root, 'receipt'), { version: 1, id, state, time: Date.now(), ...(delivered ? { delivered } : {}) });
+  await unlinkRetry(askFile(root, 'pending'));
+  await unlinkRetry(askFile(root, 'answer'));
+}
+export async function askRead(root) {
+  const pending = await askPending(root), receipt = await readOrNull(askFile(root, 'receipt'));
+  return { pending: pending && { id: pending.id, asked: new Date(pending.time).toISOString(), html: pending.html, fields: pending.fields }, receipt };
+}
+// Coordinator side: queue one answer, keyed by control name, for the waiting question.
+export async function askAnswer(root, id, answer) {
+  const pending = await askPending(root);
+  if (!pending) fail('no question is waiting');
+  if (pending.id !== id) fail('question id does not match');
+  const names = new Set(pending.fields.map(field => field.name));
+  const scalar = value => ['string', 'number', 'boolean'].includes(typeof value);
+  if (!answer || typeof answer !== 'object' || Array.isArray(answer) || !Object.keys(answer).length || JSON.stringify(answer).length > 16384 ||
+      !Object.entries(answer).every(([name, value]) => names.has(name) && (scalar(value) || (Array.isArray(value) && value.every(item => typeof item === 'string'))))) fail('invalid answer');
+  try { await writeJson(askFile(root, 'answer'), { version: 1, id, time: Date.now(), answer }, true); }
+  catch (error) { if (error.code === 'EEXIST') fail('question already answered'); throw error; }
+}
+// Waits for the lane's receipt of this question (the lane checks for an answer twice a second).
+export async function askReceipt(root, id, waitMs) {
+  for (const end = Date.now() + waitMs; ; await new Promise(resolve => setTimeout(resolve, 250))) {
+    const receipt = await readOrNull(askFile(root, 'receipt')).catch(() => null);
+    if (receipt?.id === id) return receipt;
+    if (Date.now() >= end) return null;
+  }
+}

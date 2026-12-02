@@ -15,6 +15,8 @@ import { applyUpdate, checkUpdate, installUpdate, MESSAGES as UPDATE_MESSAGES, n
 import { autoSetup, autoDefaults, discoverSessions, inside, resultDetails, resultMessage, NOTHING_LEFT, AUTO_ERRORS, INSTALL_STOPPED } from './autosetup.mjs';
 import { startLaneWatch, readNewWatchLines, readWatchStates, WATCH_DEFAULTS, WATCH_ERRORS } from './lane-watch.mjs';
 import { resumeHealth, healthText, logProblem, WAKEUPS_ON_AGAIN } from './coordinator-resume-setup.mjs';
+import { claudeProcesses } from './live.mjs';
+import { SERVER_NAME } from './clients.mjs';
 import { execFile } from 'node:child_process';
 
 // What bare `pots` prints, and the top of the usage text for a command that is not known.
@@ -158,6 +160,33 @@ async function upgrade(flags, deps) {
   if (flags.includes('--details')) deps.stdout(`\nWhat happened\n  Status: ${result.status}\n  Before: ${result.previous ?? result.current}\n  Latest published: ${result.latest ?? 'unknown'}\n  Install folder: ${root}`);
   return SUCCESS.has(result.status) && finished ? 0 : 1;
 }
+// The Claude app starts the Pi on the Side tools itself and only while it is open, so after a restart they are missing until someone opens it.
+const CLAUDE_CLOSED = 'The Claude app is not running, so Claude has no Pi on the Side tools. Open the Claude app.';
+const readRecord = root => readJson(path.join(root, 'uninstall-record.json'), 1048576).catch(() => ({}));
+// True when Pi on the Side is set up in the Claude app: by its own entry in the app's settings file (the install records it) or by the .mcpb
+// extension. The app keeps its extensions in "Claude Extensions" in its data folder: %APPDATA%\Claude, or for the Store version
+// %LOCALAPPDATA%\Claude-Data\claude_<id>. As in the uninstall audit, ours is the one whose manifest is named like the package.
+async function claudeAppSetUp(record, env) {
+  if ((record.assistants ?? []).some(row => row.kind === 'claude-desktop')) return true;
+  const store = env.LOCALAPPDATA ? path.join(env.LOCALAPPDATA, 'Claude-Data') : null;
+  const folders = [...(env.APPDATA ? [path.join(env.APPDATA, 'Claude')] : []), ...(store ? (await fs.readdir(store).catch(() => [])).map(name => path.join(store, name)) : [])];
+  for (const folder of folders) {
+    const extensions = path.join(folder, 'Claude Extensions');
+    for (const name of await fs.readdir(extensions).catch(() => [])) {
+      if ((await fs.readFile(path.join(extensions, name, 'manifest.json'), 'utf8').then(JSON.parse).catch(() => null))?.name === SERVER_NAME) return true;
+    }
+  }
+  return false;
+}
+// The plain sentence when the Claude app is set up but not running, otherwise null. Claude Code is also called claude.exe, so the copy the
+// install found, and anything in the native installer's folder (.local in the user folder: bin and share\claude\versions), does not count.
+// A copy whose file is not known counts as running, and a process list that cannot be read says nothing (never a guess).
+async function claudeAppNote(record, deps) {
+  if (!await claudeAppSetUp(record, deps.env)) return null;
+  const running = await deps.claudeProcesses().catch(() => null), lower = file => path.resolve(file).toLowerCase();
+  const code = typeof record.claudeCode?.exe === 'string' ? lower(record.claudeCode.exe) : null, native = lower(path.join(deps.home, '.local')) + path.sep;
+  return Array.isArray(running) && running.every(row => typeof row?.executable === 'string' && (lower(row.executable) === code || lower(row.executable).startsWith(native))) ? CLAUDE_CLOSED : null;
+}
 async function status(flags, deps) {
   const root = installRoot(deps), pointer = await readJson(path.join(deps.managed, 'current.json')), registry = path.join(root, 'connections');
   const saved = (await exists(path.join(registry, 'connections.json'))) ? (await readConnections(registry)).connections : [];
@@ -165,7 +194,7 @@ async function status(flags, deps) {
   const agent = deps.env.PI_CODING_AGENT_DIR || path.join(deps.home, '.omp/agent');
   // Every saved session in the default folders that install would connect (a project folder inside the install folder is never connected), plus every connection (a session saved elsewhere, e.g. with --session-dir, is still counted).
   const found = new Set([...(await discoverSessions([path.join(agent, 'sessions'), path.join(agent, 'custom-session-files')]).catch(() => [])).filter(row => !inside(root, row.cwd)).map(row => row.sessionId), ...connected.map(row => row.binding.sessionId)]).size;
-  const record = await readJson(path.join(root, 'uninstall-record.json'), 1048576).catch(() => ({}));
+  const record = await readRecord(root);
   const NAMES = { 'claude-desktop': 'Claude Desktop', codex: 'Codex', 'claude-skill': 'Claude skill' };
   const assistants = [...(record.claudeCode ? ['Claude Code'] : []), ...(record.assistants ?? []).filter(row => NAMES[row.kind]).map(row => NAMES[row.kind])];
   const open = await (deps.openSessions?.() ?? 0).catch(() => 0);
@@ -175,7 +204,10 @@ async function status(flags, deps) {
   const health = deps.tasks ? await resumeHealth({ root, tasks: deps.tasks, env: deps.env }).catch(() => [{ ok: false, text: 'It could not be checked.' }]) : [], wake = health.filter(row => !row.ok), wakeOff = health.some(row => row.key === 'off'), wakeOld = health.find(row => row.key === 'off-old' || row.key === 'cloud-only');
   const unstarted = await unstartedPlans(loadedRows, deps.now()), unstartedText = unstarted.length ? ` ${UNSTARTED_TEXT} (${unstarted.map(row => row.id).join(', ')})` : '';
   const stopped = (await lanesStatus(loadedRows).catch(() => ({ lanes: [] }))).lanes.filter(row => row.stopped);
-  deps.stdout(`Pi on the Side ${pointer.current} is installed in ${root}. ${connected.length} of ${found} saved OMP sessions are connected${capped ? ` (${MAX_CONNECTIONS} is the most it connects at once, so the rest are left out)` : ''}.${gone}${unstartedText} Assistants set up: ${assistants.length ? assistants.join(', ') : 'none'}.${deps.tasks ? (wake.length ? ` Wake-ups: NOT WORKING. ${wake[0].text} Run pots doctor for the whole list.` : wakeOld ? ` ${wakeOld.text}` : wakeOff ? ` Wake-ups: off by your choice.${health.some(row => row.text.endsWith(WAKEUPS_ON_AGAIN)) ? ' ' + WAKEUPS_ON_AGAIN : ''}` : ' Wake-ups: working.') : ''} ${stopped.length ? stopped.map(row => `${row.connection}: ${row.next}`).join(' ') : lost.length ? 'Next: run pots install to remove the connections that cannot be used.' : folderRows.length ? 'Next: fix the folder or link named above, then run pots status again.' : missing ? 'Next: run pots install to connect the rest. If the number stays the same, pots install --details says which project was skipped and why.' : capped ? `Nothing else to do for the ${MAX_CONNECTIONS} that are connected.` : NOTHING_LEFT}`);
+  const claudeNote = await claudeAppNote(record, deps);
+  // While the Claude app is closed the person has something to do, so the "nothing else to do" endings are left out.
+  const next = stopped.length ? stopped.map(row => `${row.connection}: ${row.next}`).join(' ') : lost.length ? 'Next: run pots install to remove the connections that cannot be used.' : folderRows.length ? 'Next: fix the folder or link named above, then run pots status again.' : missing ? 'Next: run pots install to connect the rest. If the number stays the same, pots install --details says which project was skipped and why.' : claudeNote ? '' : capped ? `Nothing else to do for the ${MAX_CONNECTIONS} that are connected.` : NOTHING_LEFT;
+  deps.stdout(`Pi on the Side ${pointer.current} is installed in ${root}. ${connected.length} of ${found} saved OMP sessions are connected${capped ? ` (${MAX_CONNECTIONS} is the most it connects at once, so the rest are left out)` : ''}.${gone}${unstartedText} Assistants set up: ${assistants.length ? assistants.join(', ') : 'none'}.${deps.tasks ? (wake.length ? ` Wake-ups: NOT WORKING. ${wake[0].text} Run pots doctor for the whole list.` : wakeOld ? ` ${wakeOld.text}` : wakeOff ? ` Wake-ups: off by your choice.${health.some(row => row.text.endsWith(WAKEUPS_ON_AGAIN)) ? ' ' + WAKEUPS_ON_AGAIN : ''}` : ' Wake-ups: working.') : ''}${claudeNote ? ' ' + claudeNote : ''}${next ? ' ' + next : ''}`);
   if (flags.includes('--details')) {
     deps.stdout(['', 'Version', `  Now: ${pointer.current}`, `  Before: ${pointer.previous ?? 'none kept'}`, '', 'Where', `  Install folder: ${root}`, `  Program folder: ${path.join(deps.managed, 'versions', pointer.current)}`,
       `  Assistant folder: ${registry}`, '', `Connected sessions (${open} OMP window(s) open now)`, ...connected.map(row => `  ${row.name}: ${row.binding.cwd}`)].join('\n'));
@@ -207,7 +239,9 @@ async function instructions(deps) {
 // `pots doctor`: every part of the wake-up path in plain words, then the throwaway-lane self-test. Exit 1 when anything is not working.
 async function doctor(deps) {
   const root = installRoot(deps), rows = await resumeHealth({ root, tasks: deps.tasks, env: deps.env });
-  deps.stdout(healthText(rows).join('\n'));
+  // The Claude app being closed is listed with the other rows but never changes the exit code, which follows the wake-up path as before.
+  const claudeNote = await claudeAppNote(await readRecord(root), deps);
+  deps.stdout(healthText([...rows, ...(claudeNote ? [{ ok: false, text: claudeNote }] : [])]).join('\n'));
   if (rows.some(row => row.key === 'off' || row.key === 'off-old' || row.key === 'cloud-only')) return rows.every(row => row.ok) ? 0 : 1; // switched off on purpose: nothing to test
   const result = await deps.selfTest({ installRoot: root, laneWatch: { pollSeconds: WATCH_DEFAULTS.pollMs / 1000, idleSeconds: WATCH_DEFAULTS.idleMs / 1000 } });
   deps.stdout(result.text);
@@ -301,6 +335,8 @@ const DEFAULTS = {
   watch: startLaneWatch,
   lease: askLease,
   now: Date.now,
+  // The copies of claude.exe running now (the Claude app, and Claude Code, which has the same name).
+  claudeProcesses: () => claudeProcesses(),
   nodeVersion: process.versions.node,
   gh: (args, limits) => runGh(args, limits),
   io: fs,

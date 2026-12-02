@@ -1,7 +1,7 @@
 import path from 'node:path';
 import { withController, controllerStatus, CONTROLLER_ERRORS } from './controller.mjs';
 import { NAME, CONNECTION_ERRORS, readConnections, loadConnections } from './connections.mjs';
-import { MODEL_SELECTOR, isModelSelector, plan, QUEUE_LIMIT_MS, readJson, TERMINAL, UUID } from './control.mjs';
+import { ASK_ERRORS, askAnswer, askRead, askReceipt, MODEL_SELECTOR, isModelSelector, plan, QUEUE_LIMIT_MS, readJson, TERMINAL, UUID } from './control.mjs';
 import { CANCEL_NOTE, diagnostic, exists, FIXED, loadSetup, MESSAGES } from './setup.mjs';
 import { isOmpVersion } from './host.mjs';
 import { lanesStatus, LANE_ERRORS, requireModelProven, startLaneTask } from './lane-status.mjs';
@@ -15,14 +15,14 @@ import { readNewWatchLines, WATCH_ERRORS } from './lane-watch.mjs';
 // here listens on a network or starts OMP. A local controller capability file
 // is read only at the write boundary; it is never exposed as a tool argument.
 const PROTOCOL_VERSION = '2025-06-18';
-const SERVER_INFO = Object.freeze({ name: 'omp-session-bridge', version: '1.0.13' });
+const SERVER_INFO = Object.freeze({ name: 'omp-session-bridge', version: '1.0.14' });
 const MAX_FRAME = 64 * 1024;
 const MAX_PENDING = 16;
 const MAX_RETAINED = MAX_PENDING * MAX_FRAME;
 const INSTRUCTIONS = 'Pi on the Side! lets your AI assistant control multiple OMP sessions over a local connection. Designed across OMP versions; compatibility problems are bugs to fix, though not every release has been tested. Choose a project, send an approved task, check progress and cancel before OMP accepts it. Work may continue during a temporary assistant disconnection only while OMP and its provider remain available. Receipts are observations, not proof; work that did not complete is never replayed automatically.';
 const ENDED = 'That task already ended, so there is nothing to cancel.';
 const NOT_FOUND = 'That task could not be found to cancel.';
-const ALLOWED = new Set([...FIXED, ...CONNECTION_ERRORS, ...CONTROLLER_ERRORS, ...LANE_ERRORS, ...WATCH_ERRORS, 'invalid coordinator heartbeat', 'unknown plan id', ENDED, NOT_FOUND, 'plan id already used for different content', 'receipt not recognized', 'plan not recognized']);
+const ALLOWED = new Set([...FIXED, ...CONNECTION_ERRORS, ...CONTROLLER_ERRORS, ...LANE_ERRORS, ...WATCH_ERRORS, ...ASK_ERRORS, 'invalid coordinator heartbeat', 'unknown plan id', ENDED, NOT_FOUND, 'plan id already used for different content', 'receipt not recognized', 'plan not recognized']);
 const fail = message => { throw new Error(message); };
 
 const ID = { type: 'string', pattern: UUID.source, description: 'Lowercase UUID of the plan.' };
@@ -52,8 +52,15 @@ export const TOOLS = Object.freeze([
   { name: 'bridge_cancel', title: 'Cancel future work',
     description: "Cancel future bridge steps before they start. This cannot stop work OMP has accepted; use OMP's own controls for that.",
     inputSchema: closed({ id: ID }, ['id']), annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false } },
+  { name: 'bridge_ask_read', title: 'Read a lane question',
+    description: 'Read the question an OMP lane is waiting on (its Ask box): the id, the form HTML and the named controls with their options. "pending" is null when the lane asks nothing. "receipt" is the lane\'s record of the last question it finished and who answered it.',
+    inputSchema: closed(), annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false } },
+  { name: 'bridge_ask_answer', title: 'Answer a lane question',
+    description: 'Answer the question the lane is waiting on, by control name: a choice is its option value (or your own text), a checkbox group is a list of strings, a text field is a string, a yes/no card is true or false. The lane continues with exactly this answer and the reply carries its receipt. Requires the existing controller capability.',
+    inputSchema: closed({ id: ID, answer: { type: 'object', description: 'Control name mapped to its answer, for example {"color":"blue","notes":"free text"}.', additionalProperties: { oneOf: [{ type: 'string' }, { type: 'number' }, { type: 'boolean' }, { type: 'array', items: { type: 'string' } }] } } }, ['id', 'answer']),
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false } },
 ]);
-const SIGNATURES = new Map([['bridge_status', ''], ['bridge_lanes_status', ''], ['bridge_lane_watch_lines', ''], ['bridge_coordinator_heartbeat', ''], ['bridge_enqueue', ['id,prompt', 'id,model,prompt']], ['bridge_receipt', 'id'], ['bridge_cancel', 'id']]);
+const SIGNATURES = new Map([['bridge_status', ''], ['bridge_lanes_status', ''], ['bridge_lane_watch_lines', ''], ['bridge_coordinator_heartbeat', ''], ['bridge_enqueue', ['id,prompt', 'id,model,prompt']], ['bridge_receipt', 'id'], ['bridge_cancel', 'id'], ['bridge_ask_read', ''], ['bridge_ask_answer', 'answer,id']]);
 const single = (id, sessionId, prompt, expiresAt) => ({ version: 1, id, sessionId, expiresAt, steps: [{ prompt, continueAfterEnd: false }] });
 
 // Schema enforcement happens before any state access; prompt rules are the core's.
@@ -222,6 +229,8 @@ const OPERATIONS = {
     catch (e) { if (e.code !== 'EEXIST' || !await store.cancelled(id)) throw e; alreadyRequested = true; }
     return { id, cancelRequested: true, alreadyRequested, note: CANCEL_NOTE };
   },
+  async bridge_ask_read({ store }) { return askRead(store.config.root); },
+  async bridge_ask_answer({ store }, { id, answer }) { await askAnswer(store.config.root, id, answer); },
 };
 
 const reply = (id, result) => ({ jsonrpc: '2.0', id, result });
@@ -256,6 +265,11 @@ export function createServer({ stateRoot, controllerFile, now = Date.now, modelT
         enqueue: async () => { queued = await withController(loaded.store, controllerFile, () => OPERATIONS.bridge_enqueue(loaded, { id: args.id, prompt: args.prompt }, now)); return args.id; } });
       if (!started.started) fail('model switch not verified; task not sent');
       return { ...queued, model: { requested: started.model.requested, resolved: started.model.resolved ?? null, actual: started.model.actual ?? null, state: 'verified' } };
+    }
+    if (name === 'bridge_ask_answer') {
+      await withController(loaded.store, controllerFile, () => OPERATIONS[name](loaded, args, now));
+      const receipt = await askReceipt(loaded.store.config.root, args.id, modelTiming.askWaitMs ?? 3000);
+      return { id: args.id, answerQueued: true, receipt, note: receipt ? 'The lane used the answer.' : 'No receipt yet: read bridge_ask_read again shortly. A lane that is not running never uses the answer.' };
     }
     if (name === 'bridge_enqueue' || name === 'bridge_cancel' || name === 'bridge_coordinator_heartbeat') {
       return withController(loaded.store, controllerFile, () => OPERATIONS[name](loaded, args, now));

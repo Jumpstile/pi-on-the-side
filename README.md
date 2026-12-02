@@ -171,7 +171,7 @@ What the lists show: `pots status` and `bridge_lanes_status` read only the plans
 
 ### Assistant adapter
 
-A local stdio MCP adapter with seven tools (status, enqueue, receipt, cancel-future, `bridge_lanes_status`, `bridge_lane_watch_lines`, and `bridge_coordinator_heartbeat`) is configured by Setup for Claude Code and the ChatGPT desktop app / Codex, and can be packaged privately for Claude Desktop. See [desktop adapter](docs/desktop.md). Remote Desktop Commander is an optional remote-assistant tool only; this local bridge does not need it.
+A local stdio MCP adapter with nine tools (status, enqueue, receipt, cancel-future, `bridge_lanes_status`, `bridge_lane_watch_lines`, and `bridge_coordinator_heartbeat`) is configured by Setup for Claude Code and the ChatGPT desktop app / Codex, and can be packaged privately for Claude Desktop. See [desktop adapter](docs/desktop.md). Remote Desktop Commander is an optional remote-assistant tool only; this local bridge does not need it.
 
 ### Updates and removal
 

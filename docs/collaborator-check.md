@@ -4,14 +4,14 @@ Pi on the Side! lets your AI assistant control multiple OMP sessions through a l
 
 Features include connecting saved projects, keeping named connections separate, checking progress and receipts, cancelling future bridge work, pausing or resuming new dispatch, reviewing uncertain outcomes without automatic replay, verified updates with rollback, and recoverable removal. Queued work may continue through a temporary assistant-connection interruption only while OMP and its provider remain available; receipts are observations, not proof of success.
 
-Use the **v1.0.13 release**. Confirm its tag commit and the update bundle and MCPB checksums against the digests GitHub shows for that release's files before testing. The withdrawn v0.2.0 draft is not an accepted install. This checklist does not authorize outreach or model invocation by itself.
+Use the **v1.0.14 release**. Confirm its tag commit and the update bundle and MCPB checksums against the digests GitHub shows for that release's files before testing. The withdrawn v0.2.0 draft is not an accepted install. This checklist does not authorize outreach or model invocation by itself.
 
-1. Confirm the candidate checksum. Follow [Start here](https://github.com/Jumpstile/pi-on-the-side/blob/v1.0.13/docs/release-quickstart.md) on
+1. Confirm the candidate checksum. Follow [Start here](https://github.com/Jumpstile/pi-on-the-side/blob/v1.0.14/docs/release-quickstart.md) on
    a disposable local project. Setup connects every saved session it finds, so
    use a disposable account or sessions. Keep one directing assistant. Keep
    existing owner workflows and models untouched.
 2. Let Setup connect Claude Code by itself (it registers the server and the
-   Claude skill) or, for Claude Desktop, open the `.mcpb` file from the release with Claude Desktop (the install itself already connects Claude Desktop through its settings file, so this is only the manual way). Expect seven bridge tools, including
+   Claude skill) or, for Claude Desktop, open the `.mcpb` file from the release with Claude Desktop (the install itself already connects Claude Desktop through its settings file, so this is only the manual way). Expect nine bridge tools, including
    `bridge_lanes_status`, `bridge_lane_watch_lines` and `bridge_coordinator_heartbeat`. Ask for status of
    the **exact connection name** shown in the `pots install --details` output; verify its project/session in
    OMP. Never choose a project by window title.

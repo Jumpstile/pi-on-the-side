@@ -1,5 +1,10 @@
 # Changelog
 
+## v1.0.14 - 2026-12-02
+
+- The directing assistant can now read and answer a lane's open question (its Ask box) with `bridge_ask_read` and `bridge_ask_answer`, so no lane has to wait for a person at the window. The lane's receipt shows what it received and who answered.
+- `pots status` and `pots doctor` now say plainly when the Claude app is not running, so Claude has no Pi on the Side tools, and tell you to open it. Before, the tools were simply missing after the PC restarted.
+
 ## v1.0.13 - 2026-12-02
 
 - Pi on the Side now downloads its own Node from nodejs.org (same major version, checked against the published SHA-256) and runs its bridge on it, looking for a newer release at most once an hour, so a Node update on the PC no longer stops the Claude connection. After the first install or upgrade with this change, restart Claude (or switch Pi on the Side off and on in Claude) once.
