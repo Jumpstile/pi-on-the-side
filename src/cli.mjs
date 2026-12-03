@@ -1,12 +1,12 @@
 import {uninstall,UNINSTALL_ERRORS,REVIEW,reviewText} from './uninstall.mjs';
 import { registerConnection, closeConnection, closeFinishedConnections, laneOverview, savedLaneState, readConnections, loadConnections, CONNECTION_ERRORS, MAX_CONNECTIONS } from './connections.mjs';
-import { createCredential, acquireController, handoffController, withController, CONTROLLER_ERRORS } from './controller.mjs';
+import { createCredential, acquireController, handoffController, withController, withoutControllerSecret, controllerText, CONTROLLER_ERRORS } from './controller.mjs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
-import { config, initialize, isStaleLock, readJson, Store, plain, unlinkRetry, writeJson, QUEUE_LIMIT_MS } from './control.mjs';
-import { LANE_ERRORS, laneSessionRunning, lanesStatus, NOT_RUNNING_NOTE, NOT_RUNNING_WARNING, planBusy, requireModelProven, startLaneTask, switchModel, unstartedPlans, UNSTARTED_TEXT } from './lane-status.mjs';
+import { config, initialize, isStaleLock, planStepText, readJson, Store, plain, unlinkRetry, writeJson, QUEUE_LIMIT_MS } from './control.mjs';
+import { hasSavedUserTurn, LANE_ERRORS, laneSessionRunning, lanesStatus, NOT_RUNNING_NOTE, NOT_RUNNING_WARNING, planBusy, requireModelProven, startLaneTask, switchModel, unstartedPlans, UNSTARTED_TEXT } from './lane-status.mjs';
 import { validateSavedSession } from './transcript.mjs';
 import { detectHost } from './host.mjs';
 import { CANCEL_NOTE, CHECKOUT, diagnostic, exists, FIXED, loadSetup, locateOmp, MESSAGES, nodeSupported, OWNER_ONLY,
@@ -15,8 +15,10 @@ import { applyUpdate, checkUpdate, installUpdate, MESSAGES as UPDATE_MESSAGES, n
 import { autoSetup, autoDefaults, discoverSessions, inside, resultDetails, resultMessage, NOTHING_LEFT, AUTO_ERRORS, INSTALL_STOPPED } from './autosetup.mjs';
 import { startLaneWatch, readNewWatchLines, readWatchStates, WATCH_DEFAULTS, WATCH_ERRORS } from './lane-watch.mjs';
 import { resumeHealth, healthText, logProblem, WAKEUPS_ON_AGAIN } from './coordinator-resume-setup.mjs';
-import { claudeProcesses } from './live.mjs';
-import { SERVER_NAME } from './clients.mjs';
+import { appProcesses, laneChildCpu, runningClaudeDataDirs, stopLaneTree } from './live.mjs';
+import { clientLines, CHATGPT_INSTRUCTIONS_CHANGED } from './client-state.mjs';
+import { COMMAND_IN_TASK, isFinishedView, say } from './commands.mjs';
+import { cancelTicket, proveTyping, sendCommand, statusLine, waitForTicket } from './lane-command.mjs';
 import { execFile } from 'node:child_process';
 
 // What bare `pots` prints, and the top of the usage text for a command that is not known.
@@ -29,6 +31,7 @@ const COMMANDS = 'Pi on the Side! commands:\n' +
   '  pots lane close <name>    take a lane that is not running off the list to free a place (its saved session is not touched)\n' +
   '  pots lane close --finished  take every finished lane off the list at once (one lane always stays)\n' +
   '  pots lane list   show each lane on the list as running, finished, or stopped by an error (such as a rate limit) with when to try again, what automatic recovery did, and the lanes you can bring back; tell a stopped lane to continue with pots lane retry <name>\n' +
+  '  pots lane command <name> "<command>"  send an OMP command such as "/compact" to a lane; it is saved at once and runs in order (--wait shows the result); pots lane command-status <name> [<id>], command-cancel <name> <id> and command-typing <name> on|off|prove --other-model <model> go with it\n' +
   '  pots instructions  print the text to paste into ChatGPT\n' +
   '  pots --version   show the version\n' +
   '  pots uninstall   remove it (pots uninstall --all lists every install that Windows lists and removes them only when --confirm-offline is added)';
@@ -87,15 +90,15 @@ const NO_SUCH_TASK = 'There is no queued task with that id. Next: run pots statu
 export const QUEUE_REFUSED = { 'queue capacity reached': 'The queue for this project is full, so the task was not queued. Next: wait for queued tasks to finish or cancel some with pots cancel, then try again.',
   'invalid step': 'The task text was not accepted, so the task was not queued. Next: use 1 to 6000 characters and no control characters other than tabs and new lines, then try again.' };
 const ALREADY_CANCELLED = 'Cancelling this task was already recorded earlier, so nothing more was needed. ' + CANCEL_NOTE;
-// One fresh ID, one prompt, 24 hours (the longest a plan may wait), no continuation: finite by construction.
-const queuePrompt = (store, prompt, deps) => withController(store, deps.controllerFile, () => store.enqueue({ version: 1, id: crypto.randomUUID(), sessionId: store.config.sessionId,
-  expiresAt: deps.now() + QUEUE_LIMIT_MS, steps: [{ prompt, continueAfterEnd: false }] })).catch(e => { throw e?.constructor === Error && Object.hasOwn(QUEUE_REFUSED, e.message) ? new Error(QUEUE_REFUSED[e.message]) : e; });
+// One fresh ID, one prompt, no continuation.
+const queuePrompt = (store, prompt, deps, expiresInMs = QUEUE_LIMIT_MS) => withController(store, controllerFileOf(deps), () => store.enqueue({ version: 1, id: crypto.randomUUID(), sessionId: store.config.sessionId,
+  expiresAt: deps.now() + expiresInMs, steps: [{ prompt, continueAfterEnd: false }] })).catch(e => { throw e?.constructor === Error && Object.hasOwn(QUEUE_REFUSED, e.message) ? new Error(QUEUE_REFUSED[e.message]) : e; });
 // A lane that cannot be continued, and the limits that were not understood, in plain words.
 const LANE_STILL_RUNNING = 'This lane is still running in an OMP window, so nothing was changed. Next: if the assistant says the lane is stopped, run /bridge status in that window; if the bridge is not running there, fix what it says and run /bridge enable. Otherwise let it finish or close that window, then run this command again.';
 const LANE_NOT_PROVEN = 'OMP could not say whether this lane is still running, or this OMP is too old to continue a stopped lane, so nothing was started. Next: update OMP, or start a new lane for the project.';
 const LANE_NO_SESSION = 'This lane\'s saved OMP session could not be found or read, so it cannot be continued. Next: start a new lane for the project.';
 const BAD_LIMITS = 'The limits were not understood, so nothing was started. Use --warn-cost <dollars>, --max-cost <dollars> and --max-time <time such as 30m or 2h>, each at most once.';
-const PLAIN = new Set([NOT_INSTALLED, BOTH_WAKEUP_FLAGS, OFF_WITH_RESUME, NO_SUCH_TASK, LANE_STILL_RUNNING, LANE_NOT_PROVEN, LANE_NO_SESSION, BAD_LIMITS, ...Object.values(QUEUE_REFUSED)]);
+const PLAIN = new Set([NOT_INSTALLED, BOTH_WAKEUP_FLAGS, OFF_WITH_RESUME, NO_SUCH_TASK, LANE_STILL_RUNNING, LANE_NOT_PROVEN, LANE_NO_SESSION, BAD_LIMITS, COMMAND_IN_TASK, ...Object.values(QUEUE_REFUSED)]);
 // Optional limits go to OMP as they are; none is set unless the person asks.
 const LIMIT_FLAGS = { '--warn-cost': /^\d+(\.\d+)?$/, '--max-cost': /^\d+(\.\d+)?$/, '--max-time': /^\d+[smh]?$/ };
 function laneLimits(flags) {
@@ -117,7 +120,7 @@ async function savedLimits(settings) {
   return laneLimits(value.limits);
 }
 // Asks OMP which of these sessions a running OMP owns (it takes no ownership).
-const askLease = (executable, sessionId) => new Promise((resolve, reject) => execFile(executable, ['session', 'lease', '--json', '--', sessionId], { windowsHide: true, timeout: 20000, maxBuffer: 1 << 16 },
+const askLease = (executable, sessionId) => new Promise((resolve, reject) => execFile(executable, ['session', 'lease', '--json', '--', sessionId], { windowsHide: true, timeout: 20000, maxBuffer: 1 << 16, env: withoutControllerSecret(process.env) },
   (error, stdout) => { try { const value = JSON.parse(stdout); if (error || !Array.isArray(value.held) || !Array.isArray(value.unknown)) throw error ?? new Error('lease'); resolve(value); } catch (e) { reject(e); } }));
 
 // The exact text the terminal shows for a failure of `pots install`. A bare internal sentence means nothing to a person:
@@ -133,6 +136,9 @@ export function shownText(error) {
 
 // `pots` is bridge.mjs run from the fixed launcher, so the install folder is two levels above it.
 const installRoot = deps => { if (!deps.managed) throw new Error(NOT_INSTALLED); return path.dirname(path.dirname(path.resolve(deps.managed))); };
+// The one place the controller credential file is found: OMP_BRIDGE_CONTROLLER if set, otherwise a managed install's own credentials\controller.json.
+// A command run inside a lane must not pick up the controller file, even if both settings are present.
+const controllerFileOf = deps => deps.env?.OMP_BRIDGE_CONFIG ? undefined : deps.controllerFile ?? (deps.managed ? path.join(installRoot(deps), 'credentials', 'controller.json') : undefined);
 const packageVersion = async () => (await readJson(path.join(CHECKOUT, 'package.json'))).version;
 // What `pots upgrade` says when it could not upgrade: the plain note, then the one thing the person can do (or that there is none).
 const UPGRADE_NEXT = { 'gh-missing': 'Next: install the GitHub CLI (gh), then run pots upgrade again.', 'auth-missing': 'Next: run gh auth login, then run pots upgrade again.',
@@ -143,6 +149,8 @@ const recoverPointer = managed => `Next: in ${managed}, check that current.json 
 const deferredNext = (reason, managed) => reason === REASONS.changed ? 'Next: run pots upgrade again.' : reason === REASONS.kept ? recoverPointer(managed) : 'Next: wait until the other upgrade has finished, then run pots upgrade again.';
 async function upgrade(flags, deps) {
   const root = installRoot(deps), open = await (deps.openSessions?.() ?? 0).catch(() => 1);
+  // The pasted ChatGPT text is not readable by Pi on the Side, so a changed text is told once, from the file's own before and after.
+  const instructionsFile = path.join(root, 'coordinator-instructions', 'chatgpt-custom-instructions.txt'), instructionsBefore = await fs.readFile(instructionsFile, 'utf8').catch(() => null);
   // The same rule as managed Start and the updater: the newest published release, prereleases included.
   const result = await applyUpdate(undefined, { gh: deps.gh, managed: deps.managed, prerelease: true, confirm: true, io: deps.io, now: deps.now, probe: deps.startCheck ?? startCheck });
   let sentence, finished = true;
@@ -157,35 +165,19 @@ async function upgrade(flags, deps) {
     else { sentence += ` Finishing the setup failed, so some parts may be out of date. Next: run pots install.${again.text ? ' ' + again.text : ''}`; finished = false; }
   } else if (SUCCESS.has(result.status)) sentence += ` ${NOTHING_LEFT}`;
   deps.stdout(sentence);
+  if (['activated', 'up-to-date'].includes(result.status)) {
+    const lines = (await appLines(deps, root)).map(row => row.text), instructionsAfter = await fs.readFile(instructionsFile, 'utf8').catch(() => null);
+    if (instructionsBefore !== null && instructionsAfter !== null && instructionsBefore !== instructionsAfter) lines.push(CHATGPT_INSTRUCTIONS_CHANGED);
+    if (lines.length) deps.stdout(lines.join('\n'));
+  }
   if (flags.includes('--details')) deps.stdout(`\nWhat happened\n  Status: ${result.status}\n  Before: ${result.previous ?? result.current}\n  Latest published: ${result.latest ?? 'unknown'}\n  Install folder: ${root}`);
   return SUCCESS.has(result.status) && finished ? 0 : 1;
 }
-// The Claude app starts the Pi on the Side tools itself and only while it is open, so after a restart they are missing until someone opens it.
-const CLAUDE_CLOSED = 'The Claude app is not running, so Claude has no Pi on the Side tools. Open the Claude app.';
 const readRecord = root => readJson(path.join(root, 'uninstall-record.json'), 1048576).catch(() => ({}));
-// True when Pi on the Side is set up in the Claude app: by its own entry in the app's settings file (the install records it) or by the .mcpb
-// extension. The app keeps its extensions in "Claude Extensions" in its data folder: %APPDATA%\Claude, or for the Store version
-// %LOCALAPPDATA%\Claude-Data\claude_<id>. As in the uninstall audit, ours is the one whose manifest is named like the package.
-async function claudeAppSetUp(record, env) {
-  if ((record.assistants ?? []).some(row => row.kind === 'claude-desktop')) return true;
-  const store = env.LOCALAPPDATA ? path.join(env.LOCALAPPDATA, 'Claude-Data') : null;
-  const folders = [...(env.APPDATA ? [path.join(env.APPDATA, 'Claude')] : []), ...(store ? (await fs.readdir(store).catch(() => [])).map(name => path.join(store, name)) : [])];
-  for (const folder of folders) {
-    const extensions = path.join(folder, 'Claude Extensions');
-    for (const name of await fs.readdir(extensions).catch(() => [])) {
-      if ((await fs.readFile(path.join(extensions, name, 'manifest.json'), 'utf8').then(JSON.parse).catch(() => null))?.name === SERVER_NAME) return true;
-    }
-  }
-  return false;
-}
-// The plain sentence when the Claude app is set up but not running, otherwise null. Claude Code is also called claude.exe, so the copy the
-// install found, and anything in the native installer's folder (.local in the user folder: bin and share\claude\versions), does not count.
-// A copy whose file is not known counts as running, and a process list that cannot be read says nothing (never a guess).
-async function claudeAppNote(record, deps) {
-  if (!await claudeAppSetUp(record, deps.env)) return null;
-  const running = await deps.claudeProcesses().catch(() => null), lower = file => path.resolve(file).toLowerCase();
-  const code = typeof record.claudeCode?.exe === 'string' ? lower(record.claudeCode.exe) : null, native = lower(path.join(deps.home, '.local')) + path.sep;
-  return Array.isArray(running) && running.every(row => typeof row?.executable === 'string' && (lower(row.executable) === code || lower(row.executable).startsWith(native))) ? CLAUDE_CLOSED : null;
+// One line per assistant app that is set up, in plain words: up to date, needs a restart, old copy, or not connected (see client-state.mjs).
+async function appLines(deps, root, record) {
+  const pointer = await readJson(path.join(deps.managed, 'current.json')).catch(() => ({}));
+  return clientLines({ deps, root, version: pointer.current ?? 'unknown', record: record ?? await readRecord(root) });
 }
 async function status(flags, deps) {
   const root = installRoot(deps), pointer = await readJson(path.join(deps.managed, 'current.json')), registry = path.join(root, 'connections');
@@ -204,10 +196,11 @@ async function status(flags, deps) {
   const health = deps.tasks ? await resumeHealth({ root, tasks: deps.tasks, env: deps.env }).catch(() => [{ ok: false, text: 'It could not be checked.' }]) : [], wake = health.filter(row => !row.ok), wakeOff = health.some(row => row.key === 'off'), wakeOld = health.find(row => row.key === 'off-old' || row.key === 'cloud-only');
   const unstarted = await unstartedPlans(loadedRows, deps.now()), unstartedText = unstarted.length ? ` ${UNSTARTED_TEXT} (${unstarted.map(row => row.id).join(', ')})` : '';
   const stopped = (await lanesStatus(loadedRows).catch(() => ({ lanes: [] }))).lanes.filter(row => row.stopped);
-  const claudeNote = await claudeAppNote(record, deps);
-  // While the Claude app is closed the person has something to do, so the "nothing else to do" endings are left out.
-  const next = stopped.length ? stopped.map(row => `${row.connection}: ${row.next}`).join(' ') : lost.length ? 'Next: run pots install to remove the connections that cannot be used.' : folderRows.length ? 'Next: fix the folder or link named above, then run pots status again.' : missing ? 'Next: run pots install to connect the rest. If the number stays the same, pots install --details says which project was skipped and why.' : claudeNote ? '' : capped ? `Nothing else to do for the ${MAX_CONNECTIONS} that are connected.` : NOTHING_LEFT;
-  deps.stdout(`Pi on the Side ${pointer.current} is installed in ${root}. ${connected.length} of ${found} saved OMP sessions are connected${capped ? ` (${MAX_CONNECTIONS} is the most it connects at once, so the rest are left out)` : ''}.${gone}${unstartedText} Assistants set up: ${assistants.length ? assistants.join(', ') : 'none'}.${deps.tasks ? (wake.length ? ` Wake-ups: NOT WORKING. ${wake[0].text} Run pots doctor for the whole list.` : wakeOld ? ` ${wakeOld.text}` : wakeOff ? ` Wake-ups: off by your choice.${health.some(row => row.text.endsWith(WAKEUPS_ON_AGAIN)) ? ' ' + WAKEUPS_ON_AGAIN : ''}` : ' Wake-ups: working.') : ''}${claudeNote ? ' ' + claudeNote : ''}${next ? ' ' + next : ''}`);
+  const lines = await appLines(deps, root, record);
+  // A closed Claude app is only a note for the next time it is opened, so it does not stop the "nothing else to do" endings; a restart note or a problem does.
+  const next = stopped.length ? stopped.map(row => `${row.connection}: ${row.next}`).join(' ') : lost.length ? 'Next: run pots install to remove the connections that cannot be used.' : folderRows.length ? 'Next: fix the folder or link named above, then run pots status again.' : missing ? 'Next: run pots install to connect the rest. If the number stays the same, pots install --details says which project was skipped and why.' : lines.some(row => row.action) ? '' : capped ? `Nothing else to do for the ${MAX_CONNECTIONS} that are connected.` : NOTHING_LEFT;
+  deps.stdout(`Pi on the Side ${pointer.current} is installed in ${root}. ${connected.length} of ${found} saved OMP sessions are connected${capped ? ` (${MAX_CONNECTIONS} is the most it connects at once, so the rest are left out)` : ''}.${gone}${unstartedText} Assistants set up: ${assistants.length ? assistants.join(', ') : 'none'}.${deps.tasks ? (wake.length ? ` Wake-ups: NOT WORKING. ${wake[0].text} Run pots doctor for the whole list.` : wakeOld ? ` ${wakeOld.text}` : wakeOff ? ` Wake-ups: off by your choice.${health.some(row => row.text.endsWith(WAKEUPS_ON_AGAIN)) ? ' ' + WAKEUPS_ON_AGAIN : ''}` : ' Wake-ups: working.') : ''}${next ? ' ' + next : ''}`);
+  if (lines.length) deps.stdout(lines.map(row => row.text).join('\n'));
   if (flags.includes('--details')) {
     deps.stdout(['', 'Version', `  Now: ${pointer.current}`, `  Before: ${pointer.previous ?? 'none kept'}`, '', 'Where', `  Install folder: ${root}`, `  Program folder: ${path.join(deps.managed, 'versions', pointer.current)}`,
       `  Assistant folder: ${registry}`, '', `Connected sessions (${open} OMP window(s) open now)`, ...connected.map(row => `  ${row.name}: ${row.binding.cwd}`)].join('\n'));
@@ -239,14 +232,15 @@ async function instructions(deps) {
 // `pots doctor`: every part of the wake-up path in plain words, then the throwaway-lane self-test. Exit 1 when anything is not working.
 async function doctor(deps) {
   const root = installRoot(deps), rows = await resumeHealth({ root, tasks: deps.tasks, env: deps.env });
-  // The Claude app being closed is listed with the other rows but never changes the exit code, which follows the wake-up path as before.
-  const claudeNote = await claudeAppNote(await readRecord(root), deps);
-  deps.stdout(healthText([...rows, ...(claudeNote ? [{ ok: false, text: claudeNote }] : [])]).join('\n'));
-  if (rows.some(row => row.key === 'off' || row.key === 'off-old' || row.key === 'cloud-only')) return rows.every(row => row.ok) ? 0 : 1; // switched off on purpose: nothing to test
+  // The assistant apps are listed with the wake-up rows. An old copy or a missing connection is a problem; a restart note is not (it never changes the exit code).
+  const lines = await appLines(deps, root);
+  deps.stdout(healthText([...rows, ...lines.map(row => ({ ok: !row.action, text: row.text + (row.why ? ` Why: ${row.why}.` : '') }))]).join('\n'));
+  const problem = lines.some(row => row.problem);
+  if (rows.some(row => row.key === 'off' || row.key === 'off-old' || row.key === 'cloud-only')) return rows.every(row => row.ok) && !problem ? 0 : 1; // switched off on purpose: nothing to test
   const result = await deps.selfTest({ installRoot: root, laneWatch: { pollSeconds: WATCH_DEFAULTS.pollMs / 1000, idleSeconds: WATCH_DEFAULTS.idleMs / 1000 } });
   deps.stdout(result.text);
   if (!result.pass) await logProblem(root, result.text, deps.now);
-  return result.pass ? 0 : 1;
+  return result.pass && !problem ? 0 : 1;
 }
 // One plain sentence and one next step for every reason uninstall can stop. The raw reason and the items only appear with --details.
 const WHY = {
@@ -318,7 +312,11 @@ function launchForeground({ executable, args, cwd, env, onSpawn }) {
     for (const signal of signals) process.on(signal, ignore);
     const done = () => { for (const signal of signals) process.off(signal, ignore); };
     let child;
-    try { child = spawn(executable, args, { cwd, env, stdio: 'inherit', shell: false }); onSpawn?.(child.pid, () => child.exitCode === null && child.kill()); }
+    try {
+      child = spawn(executable, args, { cwd, env, stdio: 'inherit', shell: false });
+      const current = () => child.exitCode === null && child.signalCode === null;
+      onSpawn?.(child.pid, () => current() && stopLaneTree(child.pid, current));
+    }
     catch (error) { done(); reject(error); return; }
     child.once('error', error => { done(); reject(error); });
     child.once('exit', code => { done(); resolve(code ?? 1); });
@@ -335,8 +333,9 @@ const DEFAULTS = {
   watch: startLaneWatch,
   lease: askLease,
   now: Date.now,
-  // The copies of claude.exe running now (the Claude app, and Claude Code, which has the same name).
-  claudeProcesses: () => claudeProcesses(),
+  // The assistant apps running now (read-only), and the folders a running Claude app keeps its data in.
+  appProcesses: () => appProcesses(),
+  claudeDataDirs: () => runningClaudeDataDirs(process.env),
   nodeVersion: process.versions.node,
   gh: (args, limits) => runGh(args, limits),
   io: fs,
@@ -350,9 +349,11 @@ const DEFAULTS = {
   modelTries: 6,
   modelRetryMs: 1000,
   modelPollMs: 250,
-  // Automatic recovery: how often to look, and how long to wait for a restored lane to start (a closed one is waited for three times as long).
+  // How long the typing check waits for each step, and how often it looks (the defaults are in lane-command.mjs).
+  proofTiming: {},
   recoverPollMs: 2000,
   restartWaitMs: 60000,
+  continueWaitMs: 60000,
 };
 
 // A setup folder (directory) gets full revalidation; a file is the advanced
@@ -414,7 +415,7 @@ async function start(target, confirm, deps, { restore = false, limits: given = [
   // A failed or deferred update keeps and launches the current version.
   let update;
   if (deps.managed && !restore) {
-    try { update = await applyUpdate(root, { gh: deps.gh, managed: deps.managed, prerelease: true, confirm, io: deps.io, now: deps.now }); }
+    try { update = await applyUpdate(root, { gh: deps.gh, managed: deps.managed, prerelease: true, confirm, io: deps.io, now: deps.now, probe: deps.startCheck ?? startCheck }); }
     catch { update = { status: 'failed' }; }
     update = { ...update, note: noteOf(update) };
     if (update.status === 'activated') {
@@ -457,53 +458,107 @@ async function start(target, confirm, deps, { restore = false, limits: given = [
   deps.stderr(restore ? "Continuing the stopped lane in this terminal. Use OMP's own controls to interrupt or exit." : "Starting OMP in this terminal. Use OMP's own controls to interrupt or exit; queue from another terminal.");
   // Automatic recovery needs the controller credential file (the same private file `pots queue` uses); without it the watcher only reports.
   // It is read here only when a "continue" is queued; the lane's OMP never gets it. The one process that is ever closed is the one started just below, with this lane's session file in its arguments.
-  const credential = deps.controllerFile ?? (deps.managed ? path.join(installRoot(deps), 'credentials', 'controller.json') : undefined);
+  const credential = controllerFileOf(deps);
   const mayRecover = Boolean(credential) && await exists(credential);
   const store = current.store, pause = ms => new Promise(resolve => setTimeout(resolve, ms));
-  let stopChild = null, restartWanted = false, restartDone = null, followUp = null;
-  // One "continue", queued the normal way, and only when nothing is queued or running for the lane.
-  const sendContinue = async () => {
-    if (!await laneSessionRunning(store) || await planBusy(store)) return { ok: false };
-    await requireModelProven(store);
-    await queuePrompt(store, 'continue', { ...deps, controllerFile: credential });
-    return { ok: true };
+  let stopChild = null, pendingRestart = null, followUp = null;
+  const cancelledRecoveryIds = new Set();
+  const recoveryHold = async () => {
+    const model = await store.modelHold().catch(() => ({ state: 'unreadable' }));
+    if (model?.state === 'pending' || await store.commandHold().catch(() => true)) return { ok: false, held: true };
+    return model ? { ok: false } : null;
   };
-  const continueWhenReady = async () => {
-    for (let waited = 0; waited <= deps.restartWaitMs; waited += deps.recoverPollMs) {
-      if (await laneSessionRunning(store) && !await planBusy(store)) return sendContinue();
-      await pause(deps.recoverPollMs);
+  const sendContinue = async (pid, active = () => true) => {
+    if (!active() || !await laneSessionRunning(store, pid) || await planBusy(store, cancelledRecoveryIds)) return { ok: false };
+    const hold = await recoveryHold();
+    if (hold || !active()) return hold ?? { ok: false };
+    const prompt = 'continue', verify = pid !== undefined;
+    const queuedAt = Date.now();
+    const id = await queuePrompt(store, prompt, { ...deps, controllerFile: credential }, verify ? deps.continueWaitMs : undefined);
+    if (!verify) return { ok: true };
+    const text = planStepText(id, 0, prompt), deadline = performance.now() + deps.continueWaitMs;
+    while (active()) {
+      if (await hasSavedUserTurn(launch.sessionFile, text, queuedAt).catch(() => false)) return { ok: true };
+      const left = deadline - performance.now();
+      if (left <= 0) break;
+      await pause(Math.min(left, deps.recoverPollMs));
+    }
+    // Retire only this launcher's own task. An active receipt still blocks another queue attempt.
+    await withController(store, credential, () => store.abort(id));
+    cancelledRecoveryIds.add(id);
+    return { ok: false };
+  };
+  const continueWhenReady = async (pid, active) => {
+    const deadline = performance.now() + deps.restartWaitMs;
+    while (active()) {
+      if (await laneSessionRunning(store, pid) && !await planBusy(store, cancelledRecoveryIds)) {
+        const result = await sendContinue(pid, active);
+        if (!result.held) return result;
+      }
+      const left = deadline - performance.now();
+      if (left <= 0) break;
+      await pause(Math.min(left, deps.recoverPollMs));
     }
     return { ok: false };
   };
   const recover = !mayRecover ? undefined : async action => {
     if (action === 'continue') return sendContinue();
-    restartWanted = true;
-    if (!stopChild?.()) { restartWanted = false; return { ok: false }; }
-    const done = new Promise(resolve => { restartDone = resolve; });
-    const result = await Promise.race([done, pause(deps.restartWaitMs * 3).then(() => ({ ok: false }))]);
-    restartWanted = false;
-    return result;
+    const stop = stopChild;
+    if (!stop) return { ok: false };
+    const hold = await recoveryHold();
+    if (hold || stop !== stopChild) return hold ?? { ok: false };
+    const attempt = { active: true };
+    const done = new Promise(resolve => { attempt.resolve = resolve; });
+    const timer = setTimeout(() => attempt.resolve({ ok: false }), deps.restartWaitMs);
+    attempt.exited = () => clearTimeout(timer);
+    pendingRestart = attempt;
+    try {
+      attempt.stopped = Promise.resolve(stop()).catch(() => false);
+      return await attempt.stopped ? await done : { ok: false };
+    } finally {
+      attempt.exited();
+      attempt.active = false;
+      if (pendingRestart === attempt) pendingRestart = null;
+    }
   };
   // The lane watcher lives inside this wrapper for exactly as long as OMP runs: no extra process,
   // window or Startup entry. It can never block or fail the launch.
-  const watch = await deps.watch({ root: settings.root, sessionId: settings.sessionId, sessionFile: launch.sessionFile, cwd: settings.cwd, recover }).catch(() => ({ status: 'failed', setChildPid() {}, stop: async () => {} }));
+  const watch = await deps.watch({ root: settings.root, sessionId: settings.sessionId, sessionFile: launch.sessionFile, cwd: settings.cwd, recover, sampleCpu: laneChildCpu }).catch(() => ({ status: 'failed', setChildPid() {}, stop: async () => {} }));
   deps.stderr(WATCH_NOTES[watch.status] ?? WATCH_NOTES.failed);
   if (watch.status === 'running') deps.stderr(mayRecover ? WATCH_NOTES.recover : WATCH_NOTES.noRecover);
-  let code, restoring = restore;
+  let code, attempt = null;
   try {
     for (;;) {
-      code = await deps.launch({ executable: launch.executable, args: argsFor(restoring), cwd: settings.cwd, env: { ...process.env, ...environment }, onSpawn: (pid, stop) => { watch.setChildPid(pid); stopChild = stop; } });
+      code = await deps.launch({ executable: launch.executable, args: attempt ? argsFor(true) : args, cwd: settings.cwd,
+        env: { ...withoutControllerSecret(process.env), ...environment }, onSpawn: (pid, stop) => {
+          watch.setChildPid(pid, Boolean(attempt)); stopChild = stop;
+          if (attempt && Number.isSafeInteger(pid)) {
+            const currentAttempt = attempt;
+            followUp = continueWhenReady(pid, () => currentAttempt.active).catch(() => ({ ok: false })).then(currentAttempt.resolve);
+          }
+        } });
       stopChild = null;
-      // Only an OMP that the watcher closed because it did not answer is put back; one the owner closed, or that finished, ends the lane.
-      if (!restartWanted) return code;
-      restartWanted = false;
+      if (attempt) { attempt.active = false; await followUp; attempt.resolve({ ok: false }); }
+      // Only the child the watcher asked to close is put back.
+      attempt = pendingRestart;
+      pendingRestart = null;
+      if (!attempt?.active) return code;
+      if (!await attempt.stopped || !attempt.active) {
+        deps.stderr('Could not confirm that the lane and its tools closed. The lane was not restored.');
+        return code;
+      }
+      attempt.exited();
       deps.stderr('The lane did not answer, so its OMP process was closed. Restoring it now (automatic recovery).');
-      try { await refreshNode(deps); for (let tries = 0; ; tries++) { try { await freeForRestore(root, deps); await checkTarget(root, deps.now); break; } catch (e) { if (tries >= 4) throw e; await pause(deps.recoverPollMs); } } }
-      catch { restartDone?.({ ok: false }); return code; }
-      restoring = true;
-      followUp = continueWhenReady().catch(() => ({ ok: false })).then(result => { restartDone?.(result); return result; });
+      try { for (let tries = 0; ; tries++) { try { await freeForRestore(root, deps); await checkTarget(root, deps.now); break; } catch (e) { if (tries >= 4 || !attempt.active) throw e; await pause(deps.recoverPollMs); } } }
+      catch { return code; }
+      if (!attempt.active) return code;
     }
-  } finally { await followUp; restartDone?.({ ok: false }); await watch.stop({ exitCode: code }).catch(() => {}); }
+  } finally {
+    if (attempt) attempt.active = false;
+    await followUp;
+    attempt?.resolve({ ok: false }); pendingRestart?.resolve({ ok: false });
+    await watch.stop({ exitCode: code }).catch(() => {});
+  }
 }
 
 async function update(action, rest, deps) {
@@ -524,6 +579,14 @@ async function update(action, rest, deps) {
   else result = await rollbackUpdate(args[0], options);
   deps.stdout(JSON.stringify({ ...result, note: noteOf(result) }, null, 2));
   return SUCCESS.has(result.status) ? 0 : 1;
+}
+
+// A lane on the list, loaded, by its name; undefined when there is no lane of that name or it cannot be read.
+async function findLane(name, deps) {
+  const registry = path.join(installRoot(deps), 'connections');
+  const saved = (await exists(path.join(registry, 'connections.json'))) ? (await readConnections(registry)).connections : [];
+  const row = saved.find(item => item.name === name);
+  return row ? (await loadConnections({ connections: [row] }, deps.now)).rows[0] : undefined;
 }
 
 async function dispatch(argv, deps) {
@@ -551,9 +614,7 @@ async function dispatch(argv, deps) {
   // The safe retry: one "continue" task queued the normal way (same controller credential as pots queue), only for a running lane that stopped by an error and whose wait is over. Nothing is ever sent by itself.
   if (command === 'lane' && target === 'retry' && argv.length === 3) {
     requireNode();
-    const registry = path.join(installRoot(deps), 'connections'), name = argv[2];
-    const saved = (await exists(path.join(registry, 'connections.json'))) ? (await readConnections(registry)).connections : [];
-    const row = saved.find(item => item.name === name), loaded = row ? (await loadConnections({ connections: [row] }, deps.now)).rows[0] : undefined;
+    const name = argv[2], loaded = await findLane(name, deps);
     if (!loaded) { deps.stderr(`There is no lane called ${name.slice(0, 40)} that can be read. Next: run pots lane list to see the lane names.`); return 1; }
     if (!await laneSessionRunning(loaded.loaded.store)) { deps.stderr(`Lane ${name} is not running, so nothing was sent. Next: run pots lane restore ${name}, then run this again if it says ready to retry.`); return 1; }
     const notice = (await lanesStatus([loaded])).lanes[0].notice;
@@ -561,7 +622,65 @@ async function dispatch(argv, deps) {
       deps.stderr(notice ? `Lane ${name}: ${notice.text}. Nothing was sent.` : `Lane ${name} did not stop because of an error, so nothing was sent. Next: run pots lane list to see what it is doing.`);
       return 1;
     }
+    await requireModelProven(loaded.loaded.store);
     deps.stdout(`Lane ${name}: asked it to continue (task ${await queuePrompt(loaded.loaded.store, 'continue', deps)}).`);
+    return 0;
+  }
+  // An OMP command ("/compact" and so on) for a lane: saved at once as a ticket, run in order by the lane, never sent to the model as text.
+  if (command === 'lane' && ['command', 'command-status', 'command-cancel', 'command-typing'].includes(target)) {
+    requireNode();
+    const name = rest[0] ?? '', options = rest.slice(1);
+    const shapes = { command: options.length === 1 || (options.length === 2 && options[1] === '--wait'), 'command-status': options.length <= 1, 'command-cancel': options.length === 1,
+      'command-typing': (options.length === 1 && ['on', 'off'].includes(options[0])) || (options[0] === 'prove' && (options.length === 1 || (options.length === 3 && options[1] === '--other-model'))) };
+    if (!name || !shapes[target]) { deps.stderr(`Use: pots lane ${target} <lane name> ${{ command: '"<command>" [--wait]', 'command-status': '[<command id>]', 'command-cancel': '<command id>', 'command-typing': 'on | off | prove --other-model <model name>' }[target]}`); return 2; }
+    const loaded = await findLane(name, deps);
+    if (!loaded) { deps.stderr(say('no-lane', { lane: name.slice(0, 40) })); return 1; }
+    const store = loaded.loaded.store, controllerFile = controllerFileOf(deps);
+    if (target === 'command') {
+      const sent = await sendCommand(store, options[0], { controllerFile });
+      if (!sent.sent) { deps.stderr(say(sent.key, { cmd: sent.cmd, lane: name })); return sent.key === 'queue-full' ? 1 : 2; }
+      deps.stdout(`${say(sent.busy ? 'saved-busy' : 'saved', { cmd: sent.cmd, lane: name })}\nCommand id: ${sent.id}`);
+      if (options[1] !== '--wait') return 0;
+      const row = await waitForTicket(store, sent.id, { waitMs: deps.modelWaitMs, pollMs: deps.modelPollMs });
+      if (row) deps.stdout(statusLine(row, name));
+      return row && ['failed', 'refused', 'timed out', 'cancelled'].includes(row.status) ? 1 : 0;
+    }
+    if (target === 'command-status') {
+      const rows = await store.commandList();
+      if (options[0] === undefined) {
+        const shown = [...rows.filter(row => !isFinishedView(row.status)), ...rows.filter(row => isFinishedView(row.status)).sort((a, b) => a.updatedAt - b.updatedAt).slice(-5)];
+        deps.stdout(shown.length ? shown.map(row => statusLine(row, name)).join('\n') : `Lane ${name} has no commands.`);
+        return 0;
+      }
+      const row = rows.find(item => item.id === options[0]);
+      if (!row) { deps.stderr(say('no-command', { lane: name })); return 1; }
+      deps.stdout(`${statusLine(row, name)}\nDetails: state=${row.state}${row.observation ? `; ${row.observation}` : ''}`);
+      return 0;
+    }
+    if (target === 'command-cancel') {
+      const result = await cancelTicket(store, options[0], controllerFile);
+      if (!result.found) { deps.stderr(say('no-command', { lane: name })); return 1; }
+      if (result.cancelled) { deps.stdout(say('cancelled')); return 0; }
+      deps.stderr(say('cancel-too-late', { cmd: result.row?.command ?? '' }));
+      return 1;
+    }
+    // command-typing: typing commands into the lane window is off until the check below has passed for this OMP version.
+    const version = await deps.detect(loaded.loaded.launch.executable), proofFile = path.join(installRoot(deps), 'typed-commands-proof.json');
+    const record = await store.typedCommands(), setTyping = (enabled, reason) => withController(store, controllerFile, () => store.setTypedCommands(enabled, version ?? record.ompVersion ?? '', reason));
+    if (options[0] === 'off') { await setTyping(false, 'owner'); deps.stdout(`Typing is off for lane ${name}.`); return 0; }
+    const proof = await readJson(proofFile).catch(() => null), proven = Boolean(version) && proof?.version === 1 && proof.ompVersion === version &&
+      ['guard', 'model', 'compact', 'clear'].every(step => Array.isArray(proof.steps) && proof.steps.includes(step));
+    if (options[0] === 'on') {
+      if (!proven) { deps.stderr(`Typing stays off: the check has not passed for this OMP version. Next: run pots lane command-typing ${name} prove --other-model <model name> on a scratch lane.`); return 1; }
+      await setTyping(true, 'owner');
+      deps.stdout(`Typing is on for lane ${name}. It switches itself off if OMP is updated or a command is not taken.`);
+      return 0;
+    }
+    if (!version) { deps.stderr('This lane\'s OMP could not be identified, so the check was not run. Next: check that OMP starts, then run it again.'); return 1; }
+    const result = await proveTyping({ store, controllerFile, otherModel: options[2], version, queueTask: prompt => queuePrompt(store, prompt, deps), ...deps.proofTiming });
+    if (!result.ok) { deps.stderr(`The typing check did not pass. ${result.text}`); return 1; }
+    await writeJson(proofFile, { version: 1, ompVersion: version, at: deps.now(), steps: result.steps });
+    deps.stdout(`The typing check passed for ${version}. The check did not change whether typing is on. Next: run pots lane command-typing ${name} on to switch it on for a lane.`);
     return 0;
   }
   if (command === 'lane' && target === 'close' && argv[2] === '--finished' && argv.length === 3) {
@@ -673,7 +792,7 @@ async function dispatch(argv, deps) {
     case 'command': {
       if (rest.length < 2) usage();
       const store = await storeFor(target, deps.now), id = rest[0], commandText = rest.slice(1).join(' ');
-      deps.stdout(await withController(store, deps.controllerFile, () => store.requestCommand(id, commandText)));
+      deps.stdout(await withController(store, controllerFileOf(deps), () => store.requestCommand(id, commandText)));
       return 0;
     }
     case 'command-status': {
@@ -685,7 +804,7 @@ async function dispatch(argv, deps) {
     case 'command-cancel': {
       arity(1);
       const store = await storeFor(target, deps.now);
-      deps.stdout(JSON.stringify(await withController(store, deps.controllerFile, () => store.cancelCommand(rest[0])), null, 2));
+      deps.stdout(JSON.stringify(await withController(store, controllerFileOf(deps), () => store.cancelCommand(rest[0])), null, 2));
       return 0;
     }
     case 'model': {
@@ -708,7 +827,7 @@ async function dispatch(argv, deps) {
       }
       // With a model the task is queued only after OMP has proven the switch (retried up to modelTries times);
       // any other outcome queues nothing.
-      const started = await startLaneTask({ store, model: laneTask ? rest[0] : rest[2], enqueue, controllerFile: deps.controllerFile,
+      const started = await startLaneTask({ store, model: laneTask ? rest[0] : rest[2], enqueue, controllerFile: controllerFileOf(deps),
         tries: deps.modelTries, retryDelayMs: deps.modelRetryMs, modelWaitMs: deps.modelWaitMs, modelPollMs: deps.modelPollMs });
       if (laneTask) {
         if (!started.started) throw new Error(started.model.state === 'invalid' ? 'invalid model id' : 'model switch not verified; task not sent');
@@ -738,7 +857,7 @@ async function dispatch(argv, deps) {
       arity(1);
       const store = await storeFor(target, deps.now);
       // A mistyped id (no such plan) and a second cancel (already recorded) are said so in plain words; the controller check still comes first.
-      const done = await withController(store, deps.controllerFile, () => store.abort(rest[0]).then(() => false, async e => {
+      const done = await withController(store, controllerFileOf(deps), () => store.abort(rest[0]).then(() => false, async e => {
         if (e.code === 'ENOENT' || e.message === 'invalid record identity') throw new Error(NO_SUCH_TASK);
         if (e.code === 'EEXIST' && await store.cancelled(rest[0])) return true;
         throw e;
@@ -757,7 +876,7 @@ async function dispatch(argv, deps) {
       const store = new Store(config(await readJson(path.resolve(target))), deps.now);
       await store.ready();
       const input = await readJson(path.resolve(rest[0]));
-      deps.stdout(await withController(store, deps.controllerFile, () => store.enqueue(input)));
+      deps.stdout(await withController(store, controllerFileOf(deps), () => store.enqueue(input)));
       if (!await laneSessionRunning(store)) { deps.stderr(NOT_RUNNING_WARNING); return 3; }
       return 0;
     }
@@ -782,6 +901,6 @@ export async function main(argv, overrides = {}) {
   try { return await dispatch(argv, deps); }
   catch (error) {
     if (error?.constructor === Error && error.message === INSTALL_STOPPED) return 1;
-    const text = diagnostic(error, new Set([...ALLOWED, ...PLAIN])); deps.stderr(argv[0] === 'install' ? shownText(error) : argv[0] === 'uninstall' && text === REVIEW ? reviewText('pots uninstall') : text); return 1;
+    const text = controllerText(diagnostic(error, new Set([...ALLOWED, ...PLAIN]))); deps.stderr(argv[0] === 'install' ? shownText(error) : argv[0] === 'uninstall' && text === REVIEW ? reviewText('pots uninstall') : text); return 1;
   }
 }

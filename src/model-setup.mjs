@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process';
+import { withoutControllerSecret } from './controller.mjs';
 
 const MODEL_ROLES = ['default', 'advisor', 'slow'];
 const record = value => value && typeof value === 'object' && !Array.isArray(value);
@@ -6,7 +7,7 @@ const selector = value => typeof value === 'string' && /^[a-zA-Z0-9_.:/+@-]{1,24
 
 // Only the named noncredential setting crosses this boundary. Never enumerate keys/tokens or invoke a test prompt.
 const runModelCommand = (exe, args, cwd) => new Promise((resolve, reject) =>
-  execFile(exe, args, { cwd, shell: false, windowsHide: true, timeout: 20000, maxBuffer: 2097152 },
+  execFile(exe, args, { cwd, shell: false, windowsHide: true, timeout: 20000, maxBuffer: 2097152, env: withoutControllerSecret(process.env) },
     (error, stdout, stderr) => error || stderr.trim() ? reject(Error('OMP settings are unavailable')) : resolve(stdout)));
 
 function rolesFrom(text) {

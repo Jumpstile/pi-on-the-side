@@ -73,11 +73,11 @@ Running OMP sessions load `versions/<version>/extension/bridge.ts` and keep thos
 
 Managed `start` checks for updates when you run it; there is no daemon, timer, service or scheduled task:
 
-- `start` (preview) checks published stable releases and prereleases and stages a newer verified version. It reports `update` in the preview and activates nothing.
+- `start` (preview) checks published stable releases and prereleases and stages a newer version only if it passes its start check. It reports `update` in the preview and activates nothing.
 - `start --confirm-offline` activates a staged or newly verified version, then exits **without launching OMP**: the running process already has the old code loaded. Rerun the same command to launch the new version.
 - A failed check (`gh-missing`, `auth-missing`, `unavailable`, ...) or a `deferred` apply prints a one-line status and launches the current version.
 
-**Claude Desktop extension (MCPB).** Claude Desktop manages installed extensions. The updater cannot replace an installed `.mcpb` and does not claim to. The `.mcpb` contains no update code, and its tools give no update authority. Updating the desktop adapter means installing the newer private package through Claude Desktop's own install prompt (open the new `.mcpb` file with Claude Desktop), after owner approval.
+**Claude Desktop.** `pots upgrade` needs nothing from you for the Claude app except a full restart of it (right-click its icon by the clock, choose Quit, then open it again): its settings entry runs `runtime\current\bridge.mjs`, so each start loads the newest version. At the end `pots upgrade` prints one line per app that is set up (Claude, ChatGPT, Codex), saying whether it is up to date, still runs the old version, or is not connected; `pots status` and `pots doctor` print the same lines. They only read: they never close or restart an app. **The old `.mcpb` extension is the exception.** Claude Desktop manages installed extensions, the updater cannot replace one and does not claim to, and it never updates (it carries no update code). If one is still turned on, the lines say so: turn it off once in Claude under Settings > Extensions (the name shown there is the one in the extension's own manifest). Pi on the Side never edits Claude's extension files. When the ChatGPT instructions text changes in a version, `pots upgrade` also says to run `pots instructions` and paste it again.
 
 ## What apply and rollback do
 
@@ -141,7 +141,7 @@ When an upgrade stops, Setup shows one of these plain messages: the same version
 
 `update migrate` (preview, then `--confirm-offline`) applies the newest verified release to an existing managed install folder you name. It follows the same lock rules and verification as `update apply`, never edits the old version folders and starts no OMP. Updaters from v0.2.11 and earlier cannot apply a bundle with a changed file list by themselves, which is why `pots install` does the upgrade instead of them.
 
-If you use the Claude Desktop extension, open the new `.mcpb` file with Claude Desktop; it shows its own install prompt, and the configuration fields stay the same. Do not edit version folders or `current.json` by hand to force an upgrade.
+If you still use the Claude Desktop extension, turn it off once in Claude under Settings > Extensions: `pots install` connects Claude Desktop through its settings file, which follows every upgrade, and the `.mcpb` never does. Do not edit version folders or `current.json` by hand to force an upgrade.
 
 ### Older copies are left alone
 

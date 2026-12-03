@@ -1,5 +1,22 @@
 # Changelog
 
+## 1.0.15
+
+- `pots queue`, `pots cancel`, `pots abort` and `pots lane retry` now use the install's own controller credential automatically (`OMP_BRIDGE_CONTROLLER` still overrides it), and the credential errors now say what is missing and the next step.
+- Claude, ChatGPT and Codex now pick up a new Pi on the Side after `pots upgrade` without anything to install, drag or click: quit the app fully and open it again. `pots install` now connects the Claude app in the folder it really uses (the Microsoft Store version keeps its data in a different place, so it was never connected before), and `pots upgrade`, `pots status` and `pots doctor` print one plain line per app: up to date, still running the old version (quit it and open it again), or not connected. If an old Claude extension copy of Pi on the Side is still turned on, they say so and tell you to turn it off once in Claude under Settings, then Extensions; it never updates by itself. When the Claude app is closed, `pots status` and `pots doctor` no longer tell you to open it: they show an informational line that Claude will use the new version the next time you open it, and doctor does not count it as a problem. A changed ChatGPT instructions text is now mentioned at the end of `pots upgrade`.
+- You can now send an OMP command such as `/compact`, `/effort high` or `/model <name>` to a lane with `pots lane command <lane-name> "<command>"`, or with the new `bridge_command` tool. The command is saved at once even while the lane is busy, runs in the order sent, and shows waiting, running, done, refused, failed, cancelled or timed out with a short reason (`pots lane command-status`). `/compact`, `/handoff` and `/clear` always wait for the current task to end. Only a fixed list of commands is accepted; plain text is never run as a command or sent to the model.
+- `/model <name>` accepts every form OMP's model list understands, and `--session` makes it a change for this session only. Commands that need OMP's keyboard input are off until `pots lane command-typing <lane-name> prove --other-model <model>` has passed on a scratch lane, and are switched on for one lane at a time with `pots lane command-typing <lane-name> on`.
+- A task that starts with an OMP command (for example `/compact`) is now refused as a task, with a pointer to the command forms, so a command is never sent to the model as words.
+- A lane's OMP no longer receives the path of the private controller credential file, even when you set `OMP_BRIDGE_CONTROLLER` in the same window before starting the lane.
+- `pots lane list` and `bridge_lanes_status` show the command a lane is running or has waiting. The lane watcher no longer counts a waiting command as a failed recovery try and does not restart a lane while it works on a command.
+- The lane watcher gives long tool calls more time without waiting forever on a stuck lane.
+- After an automatic restore, the watcher checks that the lane received the message to continue. If the lane still does not respond, it retries and then says when the owner is needed.
+- The one-line install runs the downloaded setup as one script. Starting a lane keeps the current version if the new version cannot start.
+- Pi on the Side leaves existing Node folders alone when downloading a newer Node.
+- `pots lane retry` sends nothing while a model change is unconfirmed. The lane list no longer says an automatic recovery took steps it could not confirm.
+- The Claude Desktop extension opens its tools instead of stopping when it loads the lane status tools.
+- The uninstall command opened from Windows Settings can run after a fresh install or upgrade.
+
 ## v1.0.14 - 2026-12-02
 
 - The directing assistant can now read and answer a lane's open question (its Ask box) with `bridge_ask_read` and `bridge_ask_answer`, so no lane has to wait for a person at the window. The lane's receipt shows what it received and who answered.

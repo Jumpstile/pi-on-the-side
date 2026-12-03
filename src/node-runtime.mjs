@@ -7,7 +7,7 @@ import { compareVersions } from './update.mjs';
 // Pi on the Side runs its bridge on its own Node (node/node-<version>/node.exe in the install folder), downloaded from nodejs.org,
 // so a Node update by Windows Installer has no running file of ours to close. It stays on the major version that runs Pi on the
 // Side, takes the newest release of it, and checks the download against the SHA-256 list published beside it. A file is never
-// overwritten: a newer Node goes into a new folder, and the old folder stays until it is no longer the newest or the one before it.
+// overwritten: a newer Node goes into a new folder, and old folders are left alone.
 
 export const NODE_FOLDER = 'node';
 export const CHECK_FILE = 'checked.txt';
@@ -53,15 +53,6 @@ async function newestCopy(root, version) {
   return null;
 }
 
-// Only the two newest copy folders are kept. The one before the newest stays because a program that has not been restarted
-// may still be told to start from it; a delete that fails (a copy is running) is left for the next time.
-async function pruneCopies(root, keep) {
-  const base = path.join(root, NODE_FOLDER);
-  let names; try { names = await fs.readdir(base); } catch { return; }
-  const old = names.map(name => FOLDER.exec(name)).filter(Boolean).sort((a, b) => compareVersions(b[1], a[1])).map(match => match[0]).filter(name => name !== keep);
-  for (const name of old.slice(1)) await fs.rm(path.join(base, name), { recursive: true, force: true }).catch(() => {});
-}
-
 async function get(fetcher, url, ms) {
   const response = await fetcher(url, { signal: AbortSignal.timeout(ms) });
   if (!response.ok) throw new Error(`${url}: ${response.status}`);
@@ -75,16 +66,15 @@ async function newestRelease(fetcher, major) {
   return found.sort((a, b) => compareVersions(b, a))[0] ?? null;
 }
 
-// Downloads node.exe of one release into its own new folder and checks it against SHASUMS256.txt. Throws on any problem.
-async function download(fetcher, wanted, arch, target, version) {
+// Downloads and verifies Node before any executable is written.
+async function download(fetcher, wanted, arch) {
   const name = `${arch === 'arm64' ? 'win-arm64' : 'win-x64'}/node.exe`;
   const sums = await (await get(fetcher, `${DIST}/v${wanted}/SHASUMS256.txt`, LOOKUP_MS)).text();
   const line = sums.split(/\r?\n/).map(row => /^([0-9a-f]{64})\s+\*?(\S+)$/i.exec(row.trim())).find(match => match?.[2] === name);
   if (!line) throw new Error('no checksum line');
   const bytes = Buffer.from(await (await get(fetcher, `${DIST}/v${wanted}/${name}`, DOWNLOAD_MS)).arrayBuffer());
   if (crypto.createHash('sha256').update(bytes).digest('hex') !== line[1].toLowerCase()) throw new Error('checksum mismatch');
-  await fs.writeFile(target, bytes, { flag: 'wx' });
-  if (await version(target) !== wanted) throw new Error('version check failed');
+  return bytes;
 }
 
 // Makes sure the install folder holds a verified download of the newest Node of the major version that runs Pi on the Side, and
@@ -114,21 +104,28 @@ export async function ownNode({ root, source = process.execPath, permissions, ve
     if (!existing) notes.push('Pi on the Side could not look up Node on nodejs.org, so the connection keeps using the Node that is on this PC. Next: run pots install again when this PC is online.');
     return kept(notes);
   }
-  if (existing && compareVersions(existing.version, wanted) >= 0) { await pruneCopies(root, path.basename(path.dirname(existing.exe))); return { ...kept(notes), version: existing.version, changed: false }; }
+  if (existing && compareVersions(existing.version, wanted) >= 0) return { ...kept(notes), version: existing.version, changed: false };
   const folder = path.join(base, 'node-' + wanted), target = path.join(folder, exeName);
+  let made = false, bytes;
   try {
     await fs.mkdir(base, { recursive: true }); await permissions?.protect(base, true);
-    // A folder of this name that is still here did not pass the check above (a cut-off download), so nothing in it can be running.
-    await fs.rm(folder, { recursive: true, force: true });
-    await fs.mkdir(folder); await permissions?.protect(folder, true);
-    await download(fetcher, wanted, arch, target, version);
-  } catch {
-    await fs.rm(folder, { recursive: true, force: true }).catch(() => {});
+    await fs.mkdir(folder); made = true;
+    await permissions?.protect(folder, true);
+    bytes = await download(fetcher, wanted, arch);
+    await fs.writeFile(target, bytes, { flag: 'wx' });
+    if (await version(target) !== wanted) throw new Error('version check failed');
+  } catch (error) {
+    if (made) {
+      if (error.code !== 'EEXIST' && bytes && await fs.readFile(target).then(data => data.equals(bytes), () => false)) await fs.unlink(target).catch(() => {});
+      await fs.rmdir(folder).catch(() => {});
+    } else if (error.code === 'EEXIST') {
+      notes.push(`Node ${wanted} was not downloaded because its folder already exists. Pi on the Side left that folder alone and kept using its current Node. Next: move the folder "${folder}" somewhere safe, then run pots install again${existing ? ' in an hour' : ''}.`);
+      return kept(notes);
+    }
     notes.push(`Pi on the Side could not download or check Node ${wanted} from nodejs.org, so ${existing ? 'it keeps the Node it already had' : 'the connection keeps using the Node that is on this PC'}. Next: run pots install again.`);
     return kept(notes);
   }
   if (!existing) await fs.writeFile(stamp, String(now())).catch(() => {});
-  await pruneCopies(root, 'node-' + wanted);
   notes.push(`Pi on the Side now runs on its own Node ${wanted}, downloaded from nodejs.org, so a later Node update on this PC cannot close it.`);
   return { exe: target, version: wanted, system, changed: true, notes };
 }

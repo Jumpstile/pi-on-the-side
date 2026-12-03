@@ -2,6 +2,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import os from 'node:os';
+import { COMMAND_EXPIRY_MS, COMMAND_HOLD_MS, COMMAND_IN_TASK, FINISHED_KEPT_MS, INFLIGHT_MS, MAX_OPEN_COMMANDS, isFinishedView, isReason, parseCommand, startsWithCommand, ticketView } from './commands.mjs';
 
 export const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
 const MAX_BYTES = 64 * 1024;
@@ -72,6 +73,7 @@ export function config(value) {
 // The longest a plan may be valid, and the time a normally queued task is given. The wait behind a long-running task counts, so it is the longest the format allows (minus a minute of margin).
 const MAX_PLAN_MS = 86400000;
 export const QUEUE_LIMIT_MS = MAX_PLAN_MS - 60000;
+export const planStepText = (id, step, prompt) => `[OMP bridge ${id} step ${step}]\n${prompt}`;
 export function plan(value, now = Date.now()) {
   if (!value || Object.keys(value).sort().join() !== 'expiresAt,id,sessionId,steps,version' || value.version !== 1 ||
       !UUID.test(value.id) || !UUID.test(value.sessionId) || !Number.isSafeInteger(value.expiresAt) ||
@@ -200,10 +202,10 @@ export async function initialize(root) {
   }
 }
 
-// A /model request nobody answers within this long stops holding plans and is never sent. A command lock is held for one
-// read and one write; one older than the second limit was left by a crash.
-export const COMMAND_HOLD_MS = 5 * 60 * 1000;
+// A command lock is held for one read and one write; one older than the second limit was left by a crash.
 const COMMAND_LOCK_MS = 60 * 1000;
+// A finished ticket never changes again, so once seen finished it is not read again by the scans that run every 2 seconds.
+const FINISHED_TICKETS = new Set();
 export class Store {
   constructor(settings, now = Date.now) { this.config = config(settings); this.now = now; }
   file(kind, id) {
@@ -218,6 +220,8 @@ export class Store {
     await this.ready();
     const value = plan(input, this.now());
     if (value.sessionId !== this.config.sessionId) fail('wrong session');
+    // Text for the model must never be an OMP command: sent as a task it would only be read as words (see commands.mjs).
+    if (value.steps.some(step => startsWithCommand(step.prompt))) fail(COMMAND_IN_TASK);
     // Only plans that never ran are written: a receipt means this ID was used (even if its plan was retired) and must never be queued again.
     const used = () => fail('plan id already used');
     if (await this.receipt(value.id)) used();
@@ -285,11 +289,31 @@ export class Store {
     if (!UUID.test(id)) fail('invalid record identity');
     return path.join(this.config.root, 'control', `command-${id}${receipt ? '.receipt' : ''}.json`);
   }
-  async requestCommand(id, command) {
+  // A command is saved as a ticket (request file, then its first receipt) at once, whatever the lane is doing. Every caller holds the
+  // controller lock (withController), so the order number cannot be handed out twice.
+  async requestCommand(id, command, proofId) {
     await this.ready();
-    if (!UUID.test(id) || typeof command !== 'string' || command.length > 4096 ||
-        !/^\/[a-z][a-z0-9-]*(?:\s+[^\r\n\0]+)?$/.test(command)) fail('invalid command request');
-    const request = { version: 1, id, sessionId: this.config.sessionId, command, createdAt: this.now() };
+    const parsed = parseCommand(command);
+    if (!UUID.test(id) || !parsed.ok) fail('invalid command request');
+    const now = this.now();
+    // Finished tickets are kept for a week, then removed with their receipt and any lock a crash left. Only this folder's own command
+    // files go. Looking at every finished ticket is only needed once there are more files than a full line of waiting commands.
+    // A model change that was not proven keeps holding queued tasks until a later one is proven, so it stays until then.
+    if ((await this.commandIds()).length > MAX_OPEN_COMMANDS) {
+      const finished = (await this.commandTickets({ finished: true })).filter(({ receipt }) => receipt && !['queued', 'dispatching'].includes(receipt.state));
+      const proven = Math.max(0, ...finished.filter(({ receipt }) => receipt.state === 'verified' && receipt.requested !== undefined).map(({ receipt }) => receipt.updatedAt));
+      for (const { id: old, receipt } of finished) {
+        const holds = receipt.requested !== undefined && !['verified', 'cancelled', 'expired'].includes(receipt.state) && receipt.updatedAt >= proven;
+        if (now - receipt.updatedAt >= FINISHED_KEPT_MS && !holds) {
+          await unlinkRetry(this.commandFile(old)); await unlinkRetry(this.commandFile(old, true)); await unlinkRetry(this.commandLock(old));
+          FINISHED_TICKETS.delete(this.config.root + '|' + old);
+        }
+      }
+    }
+    const open = await this.commandTickets();
+    if (open.filter(({ request, receipt }) => !isFinishedView(ticketView({ request, receipt, now }).status)).length >= MAX_OPEN_COMMANDS) fail('command queue full');
+    const request = { version: 2, id, sessionId: this.config.sessionId, command, createdAt: now, seq: 1 + Math.max(0, ...open.map(ticket => ticket.request.seq)),
+      expiresAt: now + (parsed.entry.holds === 'model' ? COMMAND_HOLD_MS : COMMAND_EXPIRY_MS), ...(proofId ? { proofId } : {}) };
     await writeJson(this.commandFile(id), request, true);
     await writeJson(this.commandFile(id, true), { version: 1, id, sessionId: this.config.sessionId, state: 'queued', updatedAt: this.now() }, true);
     return id;
@@ -300,10 +324,72 @@ export class Store {
       .map(name => name.match(/^command-([a-f0-9-]{36})\.json$/)?.[1])
       .filter(id => id && UUID.test(id)).sort();
   }
+  // Version 1 tickets (no order number, a fixed 5-minute wait) are still read: they sort before every numbered ticket.
   async commandRequest(id) {
     const request = await readJson(this.commandFile(id));
-    if (request.version !== 1 || request.id !== id || request.sessionId !== this.config.sessionId) fail('command identity mismatch');
-    return request;
+    if (![1, 2].includes(request.version) || request.id !== id || request.sessionId !== this.config.sessionId || !Number.isSafeInteger(request.createdAt) ||
+        (request.version === 2 && (!Number.isSafeInteger(request.seq) || request.seq < 1 || !Number.isSafeInteger(request.expiresAt)))) fail('command identity mismatch');
+    return request.version === 1 ? { ...request, seq: 0, expiresAt: request.createdAt + COMMAND_HOLD_MS } : request;
+  }
+  // The tickets that are not finished (and, when asked, the finished ones too, or only those that changed within `sinceMs`) with their
+  // request and receipt, in the order sent. A ticket whose files cannot be read is left out: it cannot be run, and a model request
+  // among them still holds (modelHold).
+  async commandTickets({ finished = false, sinceMs } = {}) {
+    const found = [];
+    for (const id of await this.commandIds()) {
+      const key = this.config.root + '|' + id;
+      if (!finished && FINISHED_TICKETS.has(key)) continue;
+      if (finished && sinceMs !== undefined && FINISHED_TICKETS.has(key) && this.now() - await fs.stat(this.commandFile(id, true)).then(stat => stat.mtimeMs, () => 0) > sinceMs) continue;
+      let receipt;
+      try { receipt = await this.commandReceipt(id); } catch { continue; }
+      if (receipt && !['queued', 'dispatching'].includes(receipt.state)) { FINISHED_TICKETS.add(key); if (!finished) continue; }
+      let request;
+      try { request = await this.commandRequest(id); } catch { continue; }
+      found.push({ id, request, receipt });
+    }
+    return found.sort((a, b) => a.request.seq - b.request.seq || a.request.createdAt - b.request.createdAt || (a.id < b.id ? -1 : 1));
+  }
+  // Every ticket as a person reads it: its words (status and reason) and whether an earlier ticket is still ahead of it.
+  async commandList({ sinceMs } = {}) {
+    const now = this.now(), rows = [];
+    let head = false;
+    for (const { id, request, receipt } of await this.commandTickets({ finished: true, sinceMs })) {
+      const view = ticketView({ request, receipt, now, ahead: head });
+      if (!isFinishedView(view.status)) head = true;
+      rows.push({ id, command: parseCommand(request.command).cmd, state: receipt?.state ?? 'queued', observation: receipt?.observation, updatedAt: receipt?.updatedAt ?? request.createdAt, ...view });
+    }
+    return rows;
+  }
+  // A ticket whose command changes the conversation holds queued tasks back until it ends (a model change is held by modelHold). New tasks are still accepted.
+  async commandHold() {
+    const now = this.now();
+    for (const { id, request, receipt } of await this.commandTickets()) {
+      const parsed = parseCommand(request.command);
+      if (parsed.ok && parsed.entry.holds === 'plans' && !isFinishedView(ticketView({ request, receipt, now }).status)) return { id, command: parsed.cmd };
+    }
+    return null;
+  }
+  // Typing commands into the lane window is off unless this file says on for the OMP version the lane runs (see docs/controllers.md).
+  // A switch-on made only for the typing check ("proving") carries an end time; past it, or without one, it reads as off.
+  typedFile() { return path.join(this.config.root, 'control', 'typed-commands.json'); }
+  async typedCommands() {
+    try {
+      const row = await readJson(this.typedFile());
+      if (row?.version !== 1 || typeof row.enabled !== 'boolean' || typeof row.ompVersion !== 'string') return { version: 1, enabled: false };
+      return row.reason === 'proving' && !(row.until > this.now()) ? { ...row, enabled: false } : row;
+    } catch { return { version: 1, enabled: false }; }
+  }
+  async setTypedCommands(enabled, ompVersion, reason, until, proofId) {
+    await this.ready();
+    await writeJson(this.typedFile(), { version: 1, enabled, ompVersion, changedAt: this.now(), reason, ...(until ? { until } : {}), ...(proofId ? { proofId } : {}) });
+  }
+  // While the typing proof runs, the lane puts a short draft in its input box so the proof can see the guard hold.
+  proofDraftFile() { return path.join(this.config.root, 'control', 'typed-proof-draft.json'); }
+  async proofDraft() {
+    try { return (await readJson(this.proofDraftFile())).until > this.now(); } catch { return false; }
+  }
+  async setProofDraft(on) {
+    if (on) await writeJson(this.proofDraftFile(), { version: 1, until: this.now() + 60000 }); else await unlinkRetry(this.proofDraftFile());
   }
   async commandReceipt(id) {
     for (let attempt = 0; attempt < 3; attempt++) {
@@ -323,16 +409,15 @@ export class Store {
     if (!UUID.test(id)) fail('invalid record identity');
     return path.join(this.config.root, 'control', `command-${id}.lock`);
   }
-  // `details` carries only OMP-reported model selectors: what the caller asked
-  // for, what OMP resolved it to, and what OMP says is running afterwards.
-  async updateCommandReceipt(id, state, observation, details = {}) {
-    if (!['dispatching', 'verified', 'mismatch', 'returned-unverified', 'unsupported', 'failed', 'cancelled'].includes(state)) fail('invalid command receipt');
+  // Changes one receipt under its lock. `change(prior)` returns the next receipt or null to leave it. A writer that finds the lock
+  // held gets the unchanged receipt back. The lock is held for a read and a write; one much older than that was left by a crash and
+  // would freeze this record for good.
+  async editCommandReceipt(id, change) {
     let lock;
     for (let again = true; !lock; again = false) {
       try { lock = await fs.open(this.commandLock(id), 'wx', 0o600); }
       catch (error) {
         if (error.code !== 'EEXIST') throw error;
-        // The lock is held for a read and a write. One much older than that was left by a crash and would freeze this record for good.
         const old = again && await fs.lstat(this.commandLock(id)).then(stat => Date.now() - stat.mtimeMs > COMMAND_LOCK_MS, () => false);
         if (!old) return this.commandReceipt(id);
         await unlinkRetry(this.commandLock(id));
@@ -340,20 +425,42 @@ export class Store {
     }
     try {
       const prior = await this.commandReceipt(id);
-      const allowed = prior?.state === 'queued'
-        ? ['dispatching', 'unsupported', 'cancelled'].includes(state)
-        : prior?.state === 'dispatching' && ['verified', 'mismatch', 'returned-unverified', 'unsupported', 'failed'].includes(state);
-      if (!prior || !allowed) return prior;
-      const models = {};
-      for (const key of ['requested', 'resolved', 'actual']) if (isModelSelector(details?.[key])) models[key] = details[key];
-      const next = { version: 1, id, sessionId: this.config.sessionId, state, updatedAt: this.now(),
-        ...(observation ? { observation } : {}), ...models };
+      const next = prior && change(prior);
+      if (!next) return prior;
       await writeJson(this.commandFile(id, true), next);
       return next;
     } finally {
       await lock.close();
       await unlinkRetry(this.commandLock(id));
     }
+  }
+  // `details`: the model selectors OMP reported (what the caller asked for, what OMP resolved it to, what OMP says is running afterwards;
+  // `requested: null` marks a model command that names no model), a `reason` (a key of SAY in commands.mjs, never OMP text) and the `route`.
+  async updateCommandReceipt(id, state, observation, details = {}) {
+    if (!['dispatching', 'verified', 'mismatch', 'returned-unverified', 'unsupported', 'failed', 'cancelled', 'expired'].includes(state)) fail('invalid command receipt');
+    let admitted = false;
+    const result = await this.editCommandReceipt(id, prior => {
+      const allowed = prior.state === 'queued'
+        ? ['dispatching', 'unsupported', 'cancelled', 'expired'].includes(state)
+        : prior.state === 'dispatching' && ['verified', 'mismatch', 'returned-unverified', 'unsupported', 'failed'].includes(state);
+      if (!allowed) return null;
+      admitted = state === 'dispatching';
+      const models = {};
+      for (const key of ['requested', 'resolved', 'actual']) if (isModelSelector(details?.[key])) models[key] = details[key];
+      if (details?.requested === null) models.requested = null;
+      const route = ['mapped', 'typed'].includes(details?.route) ? details.route : prior.route;
+      const seenAt = state === 'dispatching' ? prior.seenAt ?? this.now() : prior.seenAt;
+      return { version: 1, id, sessionId: this.config.sessionId, state, updatedAt: this.now(),
+        ...(observation ? { observation } : {}), ...models, ...(isReason(details?.reason) ? { reason: details.reason } : {}),
+        ...(route ? { route } : {}), ...(seenAt ? { seenAt } : {}) };
+    });
+    // An existing dispatching receipt belongs to an earlier caller, not this admission attempt.
+    return state === 'dispatching' && !admitted && result?.state === 'dispatching' ? null : result;
+  }
+  // The lane has seen a waiting ticket (its first time stops the 5-minute unseen limit) and says what it waits for. Never changes the state.
+  async markCommandSeen(id, reason) {
+    return this.editCommandReceipt(id, prior => prior.state === 'queued' && isReason(reason) && !(prior.seenAt && prior.reason === reason)
+      ? { ...prior, seenAt: prior.seenAt ?? this.now(), reason } : null);
   }
   // A request saved without its first receipt (the second write was cut off) is cancelled by giving it the receipt it lacks.
   async cancelCommand(id) {
@@ -389,19 +496,20 @@ export class Store {
       let receipt;
       try { receipt = await this.commandReceipt(id); }
       catch { receipt = { id, state: 'failed', requested: null, updatedAt: await fileTime(this.commandFile(id, true)) }; }
-      if (receipt?.state === 'cancelled') continue;
+      if (['cancelled', 'expired'].includes(receipt?.state)) continue;
       if (!receipt || ['queued', 'dispatching'].includes(receipt.state)) {
         let request;
         try { request = await this.commandRequest(id); }
         catch { request = null; }
-        const model = request === null ? undefined : /^\/model(?:\s+(\S+))?\s*$/.exec(request.command);
-        if (request !== null && !model) continue; // another command: never holds
-        receipt = { id, state: 'pending', requested: isModelSelector(model?.[1]) ? model[1] : null,
+        const parsed = request === null ? null : parseCommand(request.command);
+        if (request !== null && !(parsed.ok && parsed.entry.holds === 'model')) continue; // another command: never holds
+        receipt = { id, state: 'pending', requested: isModelSelector(parsed?.model) ? parsed.model : null,
+          dispatching: receipt?.state === 'dispatching',
           updatedAt: receipt?.updatedAt ?? (request?.createdAt ?? await fileTime(this.commandFile(id))) };
       } else if (receipt.requested !== null && receipt.requested !== undefined && !isModelSelector(receipt.requested)) continue;
       else if (receipt.requested === undefined) continue; // a receipt for another command
       if (receipt.state === 'pending') {
-        if (this.now() - receipt.updatedAt > COMMAND_HOLD_MS) continue; // never answered in time: it stops holding (and the adapter never sends it, see processCommand)
+        if (receipt.dispatching !== true && this.now() - receipt.updatedAt > COMMAND_HOLD_MS) continue;
         if (!pending || receipt.updatedAt >= pending.updatedAt) pending = receipt;
       }
       else if (!latest || receipt.updatedAt >= latest.updatedAt) latest = receipt;
@@ -416,11 +524,27 @@ export class Store {
       if (receipt?.state === 'dispatching') {
         // Keep which model was asked for, so an interrupted switch still holds queued plans until a later switch is proven (see modelHold).
         let asked;
-        try { asked = /^\/model(?:\s+(\S+))?\s*$/.exec((await this.commandRequest(id)).command)?.[1]; } catch { asked = undefined; }
-        await this.updateCommandReceipt(id, 'failed', 'adapter restarted after dispatch admission', isModelSelector(asked) ? { requested: asked } : {});
+        try { const parsed = parseCommand((await this.commandRequest(id)).command); asked = parsed.ok && parsed.entry.holds === 'model' ? parsed.model ?? null : undefined; } catch { asked = undefined; }
+        await this.updateCommandReceipt(id, 'failed', 'adapter restarted after dispatch admission', { reason: 'restarted', ...(asked === undefined ? {} : { requested: asked }) });
       }
     }
   }
+}
+// True while the lane is working on a command it has accepted (a compaction, say). The lane's watcher reads only files: a recent receipt
+// in the state `dispatching`. One older than INFLIGHT_MS was left by a lane that is gone, and does not count.
+export async function commandRunning(root, sessionId, now = Date.now()) {
+  const directory = path.join(root, 'control');
+  for (const name of await fs.readdir(directory)) {
+    const id = name.match(/^command-([a-f0-9-]{36})\.receipt\.json$/)?.[1];
+    if (!id || !UUID.test(id)) continue;
+    try {
+      const file = path.join(directory, name);
+      if (now - (await fs.stat(file)).mtimeMs >= INFLIGHT_MS) continue;
+      const row = await readJson(file);
+      if (row.state === 'dispatching' && row.id === id && row.sessionId === sessionId) return true;
+    } catch { /* A receipt being replaced just now is read on the next look. */ }
+  }
+  return false;
 }
 
 const SETTLE_MS = 5000; // A plan that did not complete (failed or malformed) holds queued plans this long, then releases them. Never replayed.
@@ -497,6 +621,10 @@ export class Supervisor {
     let held = true;
     try { held = Boolean(await this.store.modelHold()); } catch { held = true; }
     if (held) { this.trace('gate', {reason:'model-switch-unproven'}); return; }
+    // A command that changes the conversation (a compaction, say) goes first: queued tasks wait for it, but new tasks are still accepted.
+    let commandHeld = true;
+    try { commandHeld = Boolean(await this.store.commandHold()); } catch { commandHeld = true; }
+    if (commandHeld) { this.trace('gate', {reason:'command-pending'}); return; }
     const queue = await readRetry(() => this.store.ids());
     for (const id of queue) {
       const head = await readRetry(() => this.store.receipt(id));
@@ -543,7 +671,7 @@ export class Supervisor {
     row.state = 'submitting'; row.updatedAt = this.store.now();
     row.outcomes.push({ step, submission: 'not_seen', terminalObservation: 'not_seen' });
     await this.store.save(row);
-    const text = `[OMP bridge ${row.id} step ${step}]\n${value.steps[step].prompt}`;
+    const text = planStepText(row.id, step, value.steps[step].prompt);
     this.active.submittedText = text; this.active.submittedStep = step;
     try { this.active.fence = await bounded(() => this.adapter.fence(text), 2500, 'fence timeout'); }
     catch { return this.finish('failed', 'admission_fence_unavailable'); }
@@ -840,7 +968,7 @@ export class Supervisor {
 const TRACE_EVENTS = new Set(['connection_bound','session_start','supervisor_open','heartbeat','gate','reserved','dispatch_call','dispatch_returned','task_terminal','supervisor_close','error','admission_failure','run_correlation']);
 const TRACE_CODES = new Set(['EPERM','EACCES','EBUSY','ENOENT','EIO','FILE_CHANGED','other']);
 const TRACE_STATES = new Set(['reserved','submitting','submitted','waiting','completed','failed','aborted','expired','malformed']);
-const TRACE_REASONS = new Set(['native-busy-or-pending','settle-wait','current-active','cancelled_before_submission','expired_before_submission','execution_may_continue','invalid_plan','plan_identity_mismatch','admission_fence_unavailable','session_changed_before_submission','context_changed_before_submission','submission_exception','overlapping_or_unexpected_run','start_event_missing','end_not_matched_to_message','cancel_check_failed','future_steps_cancelled_execution_may_continue','message_not_confirmed_in_transcript','all_planned_submissions_ended_success_unverified','continuation_not_authorized','supervisor_shutdown','model-switch-unproven','malformed_end']);
+const TRACE_REASONS = new Set(['native-busy-or-pending','settle-wait','current-active','cancelled_before_submission','expired_before_submission','execution_may_continue','invalid_plan','plan_identity_mismatch','admission_fence_unavailable','session_changed_before_submission','context_changed_before_submission','submission_exception','overlapping_or_unexpected_run','start_event_missing','end_not_matched_to_message','cancel_check_failed','future_steps_cancelled_execution_may_continue','message_not_confirmed_in_transcript','all_planned_submissions_ended_success_unverified','continuation_not_authorized','supervisor_shutdown','model-switch-unproven','command-pending','malformed_end']);
 const TRACE_ADMISSION_FAILURES = new Set(['invalid_proof','file_identity_mismatch','file_truncated','fence_changed','malformed_json','branch_switch','ambiguous_compaction','user_count','user_content_shape','user_text_mismatch','probe_error','transcript_changed','append_integrity_mismatch','admission_aborted','admission_checkpoint_failed','admission_proof_persist_failed','native_snapshot_invalid','native_duplicate_id','native_parent_invalid','native_leaf_mismatch','native_branch_mismatch','native_header_invalid','native_owner_changed','native_continuation_conflict','native_prefix_changed','native_anchor_missing','native_boundary','native_user_count','native_user_mismatch','native_user_identity_changed','native_event_order','native_compaction_unconfirmed','native_endpoint_mismatch']);
 const TRACE_CORRELATION_PHASES = new Set(['agent_start','message_end','agent_end','supervisor_start','supervisor_end','admission_start','admission_result']);
 const TRACE_CONTINUATIONS = new Set(['false','true','unreadable']);

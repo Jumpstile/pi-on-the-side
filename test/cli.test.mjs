@@ -7,6 +7,7 @@ import { execFile } from 'node:child_process';
 import { initialize, writeJson } from '../src/control.mjs';
 const FIXTURE_HOST = 'omp/1.2.3';
 import { main, QUEUE_REFUSED } from '../src/cli.mjs';
+import { controllerText } from '../src/controller.mjs';
 
 // Child-process harness: needs process creation (no network, synthetic files).
 const cli = path.resolve(import.meta.dirname, '../bin/bridge.mjs');
@@ -92,7 +93,7 @@ test('queue, status and cancel work on a setup folder through the real CLI witho
   assert.equal((await run('controller-acquire', f.state, credential)).code, 0);
   const env = { ...process.env, OMP_BRIDGE_CONTROLLER: credential };
   const unauthenticated = await run('command', f.state, '00000000-0000-4000-8000-000000000098', '/model openai-codex/gpt-6-luna');
-  clean(unauthenticated, 'controller credential required');
+  clean(unauthenticated, controllerText('controller credential required'));
   const commandId = '00000000-0000-4000-8000-000000000099';
   const command = await runWith(env, 'command', f.state, commandId, '/model', 'openai-codex/gpt-6-luna');
   assert.equal(command.code, 0, command.output);

@@ -7,7 +7,7 @@ Pi on the Side! lets your AI assistant (Claude or ChatGPT) send work to your Oh 
 Open PowerShell and paste this one line:
 
 ```powershell
-gh release download (gh api --hostname github.com 'repos/Jumpstile/pi-on-the-side/releases?per_page=1' --jq '.[0].tag_name') -R github.com/Jumpstile/pi-on-the-side -p install.ps1 -O - | iex
+& { $tag = gh api --hostname github.com 'repos/Jumpstile/pi-on-the-side/releases?per_page=100' --jq 'map(select(.draft == false))[0].tag_name // empty'; if ($LASTEXITCODE -eq 0 -and $tag) { $setup = gh release download $tag -R github.com/Jumpstile/pi-on-the-side -p install.ps1 -O - | Out-String; if ($LASTEXITCODE -eq 0 -and $setup) { Invoke-Expression $setup } } }
 ```
 
 It downloads the newest release, checks its checksum, installs it and sets up everything the product needs: your assistants (Claude Code, Claude Desktop and Codex, whichever are on this PC), a small scheduled task that starts Claude Code or Codex when a lane finishes, and the `pots` command. It prints one sentence that says what happened and what to do next; when wake-ups are on it also runs a self-test and adds PASS or FAIL for them. You need Node.js 22 or newer, OMP and the GitHub CLI (`gh`) logged in (`gh auth login`); the line downloads none of them, and says which one is missing. For automatic wake-ups, Claude Code or Codex should be installed too. There is nothing to pick and nothing to answer.
@@ -17,7 +17,7 @@ It downloads the newest release, checks its checksum, installs it and sets up ev
 After the install, `pots` is a real command, like `omp`:
 
 - `pots install` - install again or repair, and connect saved OMP sessions that are not connected yet.
-- `pots upgrade` - get the newest version, then finish its setup for you (connections, the wake-up watchdog and, when wake-ups are on, the self-test). It never waits for you: if an OMP session is open it says "Upgraded to X. A session is open, so the new version starts with the next session." If anything fails it keeps the version you have.
+- `pots upgrade` - get the newest version, then finish its setup for you (connections, the wake-up watchdog and, when wake-ups are on, the self-test). An open lane stays on the version it started with. If the new version cannot start, the upgrade keeps the old one. If finishing setup fails after the switch, the new version stays active and `pots upgrade` tells you to run `pots install` again.
 - `pots doctor` - checks in plain words that an assistant is woken when a lane finishes, and times a test. Anything that is not working is named, with the next step.
 - `pots status` - the version, where it is installed, how many sessions are connected, which assistants are set up and whether wake-ups work (`pots status --details` says more).
 - `pots lane list` - shows every lane as running or finished, and the lanes you can bring back.
@@ -44,4 +44,4 @@ Type `pots` alone to see this list.
 
 - Windows has the tested path. The installer only changes files it made itself.
 - The one program path never changes between versions: `<install folder>\runtime\current\bridge.mjs`. The `pots` command is a one-line `pots.cmd` in the WindowsApps folder that runs it.
-- More help: [troubleshooting](https://github.com/Jumpstile/pi-on-the-side/blob/v1.0.14/docs/windows-setup.md#troubleshooting).
+- More help: [troubleshooting](windows-setup.md#troubleshooting).

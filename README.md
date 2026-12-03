@@ -31,7 +31,7 @@ Pi on the Side is designed to work across OMP versions. Compatibility problems a
 ## Install
 
 ```powershell
-gh release download (gh api --hostname github.com 'repos/Jumpstile/pi-on-the-side/releases?per_page=1' --jq '.[0].tag_name') -R github.com/Jumpstile/pi-on-the-side -p install.ps1 -O - | iex
+& { $tag = gh api --hostname github.com 'repos/Jumpstile/pi-on-the-side/releases?per_page=100' --jq 'map(select(.draft == false))[0].tag_name // empty'; if ($LASTEXITCODE -eq 0 -and $tag) { $setup = gh release download $tag -R github.com/Jumpstile/pi-on-the-side -p install.ps1 -O - | Out-String; if ($LASTEXITCODE -eq 0 -and $setup) { Invoke-Expression $setup } } }
 ```
 
 It finds the newest release (the same one `pots upgrade` uses), checks its sha256, installs it and sets up everything the product needs: your saved sessions, Claude Code, Claude Desktop and Codex connections, the scheduled wake-up watchdog and the `pots` command. It prints one result: what happened, then a real next step or "Nothing else to do." When wake-ups are on, it also runs a wake-up self-test and adds its PASS or FAIL. You need Node.js 22+, OMP and the GitHub CLI (`gh`), logged in; the line downloads none of them.
@@ -171,7 +171,7 @@ What the lists show: `pots status` and `bridge_lanes_status` read only the plans
 
 ### Assistant adapter
 
-A local stdio MCP adapter with nine tools (status, enqueue, receipt, cancel-future, `bridge_lanes_status`, `bridge_lane_watch_lines`, and `bridge_coordinator_heartbeat`) is configured by Setup for Claude Code and the ChatGPT desktop app / Codex, and can be packaged privately for Claude Desktop. See [desktop adapter](docs/desktop.md). Remote Desktop Commander is an optional remote-assistant tool only; this local bridge does not need it.
+A local stdio MCP adapter with ten tools (status, enqueue, receipt, cancel-future, `bridge_lanes_status`, `bridge_lane_watch_lines`, and `bridge_coordinator_heartbeat`) is configured by Setup for Claude Code and the ChatGPT desktop app / Codex, and can be packaged privately for Claude Desktop. See [desktop adapter](docs/desktop.md). Remote Desktop Commander is an optional remote-assistant tool only; this local bridge does not need it.
 
 ### Updates and removal
 

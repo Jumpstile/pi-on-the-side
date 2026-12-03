@@ -1,4 +1,4 @@
-import {windowsPermissions,registerInstallation,trackClaudeCode,claudeIntegration,trackAssistants,windowsRegistry,uninstallDefaults,REVIEW} from './uninstall.mjs';
+import {windowsPermissions,registerInstallation,trackClaudeCode,claudeIntegration,trackAssistants,windowsRegistry,uninstallDefaults,REVIEW,HELPER_FILES} from './uninstall.mjs';
 export {windowsPermissions} from './uninstall.mjs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
@@ -711,7 +711,7 @@ async function installOnce(options, deps) {
     const assistants = await configureAssistants({ clients: chosenClients, installRoot: root, nodeExecutable: deps.nodeExecutable, mcpLauncher: runtime.launcher,
       mcpArguments: ['mcp'], connectionsFolder, credentialFile, backup,
       coordinatorInstructions: { claude: claudeFile ? await fs.readFile(claudeFile, 'utf8') : '' } },
-    { home: deps.home, env: deps.env, which: deps.which ?? (async exe => locateExecutable(exe, deps.env)), run: deps.runClient ?? runClient, now: deps.now ?? Date.now });
+    { home: deps.home, env: deps.env, which: deps.which ?? (async exe => locateExecutable(exe, deps.env)), run: deps.runClient ?? runClient, now: deps.now ?? Date.now, claudeDataDirs: deps.claudeDataDirs });
     undo.push(() => assistants.undo()); uncovered = false;
     const shimTrack = trackFiles(); await shimTrack.before([commandFile(deps)]); undo.push(() => shimTrack.restore());
     let command; try { command = await installCommand({ ...deps, nodeExecutable: systemNode }, runtime.launcher); } finally { await shimTrack.after(); }
@@ -733,7 +733,7 @@ async function installOnce(options, deps) {
     halt();
     if (deps.registerUninstall) {
       // The uninstall record is rolled back with the files it describes, so a retry after a failure finds them in agreement.
-      const recordFile = trackFiles(); await recordFile.before(['uninstall-record.json', 'uninstall.mjs', 'clients.mjs', 'control.mjs'].map(name => path.join(root, name))); undo.push(() => recordFile.restore());
+      const recordFile = trackFiles(); await recordFile.before(['uninstall-record.json', ...HELPER_FILES].map(name => path.join(root, name))); undo.push(() => recordFile.restore());
       // The files of this run (its launchers, replaced or not, and the runtime's launcher and pointer), with their hashes:
       // the only changed or unlisted files an existing record may take over.
       const added = {};

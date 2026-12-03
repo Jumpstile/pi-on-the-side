@@ -1,9 +1,9 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import {acquireLock,isStaleLock,plain,readJson,unlinkRetry,writeJson,same} from './control.mjs';
+import {acquireLock,isStaleLock,plain,readJson,Store,unlinkRetry,writeJson,same} from './control.mjs';
 import {loadSetup,exists,CHECKOUT} from './setup.mjs';
 import {CONTROLLER_RECORD_NOT_FILE} from './controller.mjs';
-import {readLaneEvents,readRecovery,runningLaneNotice,withRecovery} from './lane-status.mjs';
+import {commandClause,commandSummary,readLaneEvents,readRecovery,runningLaneNotice,withRecovery} from './lane-status.mjs';
 export const NAME=/^[a-z][a-z0-9-]{0,31}$/;
 const NOT_EMPTY='That connections folder already holds other files, so nothing was changed. Next: choose a new or empty folder for the connections, then run the command again.';
 export const CONNECTION_ERRORS=['invalid connections registry','duplicate connection name or session','unknown connection','explicit connection required','connections changed; restart the adapter','connections registration busy',NOT_EMPTY];
@@ -172,8 +172,11 @@ export async function laneOverview(rootArg){
  for(const row of registry.connections){
   const s=await laneState(row,now);
   // A running lane that stopped on a model error, waits for an answer to a question, or has a message nobody answered says so instead of "running".
-  const notice=s.running?await runningLaneNotice(await readLaneEvents(row.root,row.binding.sessionId).catch(()=>[]),row.binding.sessionFile,now,row.name):null;
-  lanes.push({name:row.name,state:s.running?withRecovery(notice?notice.text:'running',await readRecovery(row.root,now),now):s.quiet?'finished':'stopped less than 2 hours ago'});
+  const notice=s.running?await runningLaneNotice(await readLaneEvents(row.root,row.binding.sessionId).catch(()=>[]),row.binding.sessionFile,now,row.name,row.root):null;
+  let clause='';
+  try{clause=commandClause(await commandSummary(new Store({sessionId:row.binding.sessionId,cwd:row.binding.cwd,root:row.root})));}catch{/* a lane whose command files cannot be read says nothing about commands here */}
+  const base=s.running?withRecovery(notice?notice.text:'running',await readRecovery(row.root,now),now):s.quiet?'finished':'stopped less than 2 hours ago';
+  lanes.push({name:row.name,state:clause?`${base}; ${clause}`:base});
  }
  const listed=new Set(registry.connections.map(row=>row.name));
  return {lanes,offTheList:[...(await removedLanes(root)).keys()].filter(name=>!listed.has(name)).sort()};

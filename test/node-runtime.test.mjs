@@ -92,10 +92,39 @@ test('a failed lookup changes nothing; a lookup made less than an hour ago is no
   hours(1);
   assert.equal(await refreshCopy(options(root, source, again)), true);
   assert.deepEqual(await folders(root), ['node-24.23.0', 'node-24.24.0']);
-  // A third release prunes the oldest folder.
+  // An older copy and any user files stored beside it are left alone.
+  const note = path.join(root, 'node', 'node-24.23.0', 'notes.txt');
+  await fs.writeFile(note, 'mine');
   hours(2);
   await ownNode(options(root, source, fakeSite(['24.25.0', '24.24.0'])));
-  assert.deepEqual(await folders(root), ['node-24.24.0', 'node-24.25.0']);
+  assert.deepEqual(await folders(root), ['node-24.23.0', 'node-24.24.0', 'node-24.25.0']);
+  assert.equal(await fs.readFile(note, 'utf8'), 'mine');
+});
+
+test('a folder already named for the new Node is not replaced, even if its Node cannot run', async t => {
+  const base = await scratch(t), root = path.join(base, 'install'), source = await makeNode(base, 'system', '24.23.0');
+  const folder = path.join(root, 'node', 'node-24.24.0'), note = path.join(folder, 'notes.txt');
+  await fs.mkdir(folder, { recursive: true });
+  await fs.writeFile(note, 'mine');
+  const result = await ownNode(options(root, source, fakeSite(lists())));
+  assert.equal(result.exe, null);
+  assert.match(result.notes.join(' '), /left that folder alone.*move the folder.*run pots install again/);
+  const moved = folder + '-saved';
+  await fs.rename(folder, moved);
+  const retried = await ownNode(options(root, source, fakeSite(lists())));
+  assert.equal(retried.exe, path.join(folder, exeName));
+  assert.equal(await fs.readFile(path.join(moved, 'notes.txt'), 'utf8'), 'mine');
+
+  const newer = path.join(root, 'node', 'node-24.25.0');
+  await fs.mkdir(newer);
+  hours(2);
+  const next = fakeSite(['24.25.0']);
+  const kept = await ownNode(options(root, source, next));
+  assert.match(kept.notes.join(' '), /run pots install again in an hour/);
+  await fs.rename(newer, newer + '-saved');
+  assert.equal((await ownNode(options(root, source, next))).exe, retried.exe);
+  hours(1);
+  assert.equal((await ownNode(options(root, source, next))).exe, path.join(newer, exeName));
 });
 
 test('a running Windows Installer is waited for, with one plain line, before Node is checked', async t => {

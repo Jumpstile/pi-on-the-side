@@ -32,9 +32,10 @@ async function world(t, count = 2) {
   const permissions = { protect: async () => {}, verify: async () => {}, verifyTree: async () => {} };
   const deps = { platform: 'win32', env: { PI_CODING_AGENT_DIR: agent, LOCALAPPDATA: base, PATH: apps }, home: base, nodeVersion: process.versions.node, nodeExecutable: process.execPath,
     locate: async () => process.execPath, detect: async () => 'omp/18.8.6', startCheck: async () => {}, which: async () => null, openSessions: async () => 0,
+    ownNode: undefined, modelRoles: undefined,
     permissions, tasks: undefined, selfTest: undefined, reinstall: async () => ({ ok: true, text: '' }), registerUninstall: (root, options) => registerInstallation(root, { ...options, registry }),
     uninstallDeps: { ...uninstallDefaults, platform: 'win32', registry, processes: async () => [], permissions, integration: { read: async () => null, remove: async () => {} }, audit: async () => [] },
-    stdout: text => out.push(text), stderr: text => err.push(text) };
+    stdout: text => out.push(text), stderr: text => err.push(text), appProcesses: async () => [], claudeDataDirs: async () => [] };
   const w = { base, apps, deps, out, err, rows };
   w.install = async (flags = []) => { out.length = err.length = 0; return main(['install', ...flags], deps); };
   w.pots = async (args, over = {}) => { out.length = err.length = 0; const code = await main(args, { ...deps, managed: w.managed, ...over }); return { code, out: out.join('\n'), err: err.join('\n') }; };
@@ -220,10 +221,12 @@ test('pots upgrade sees the same newest release as Start: stable only, prereleas
   assert.match(none.out, /No eligible release is published/); assert.doesNotMatch(none.out, /internet/);
 });
 
-test('bare pots lists the commands, led by install, upgrade, status, --version and uninstall (exit 1 and stderr stay as older start checks expect)', async () => {
+test('bare pots shows the command forms on stderr and still exits 1', async () => {
   const out = [], err = [], code = await main([], { stdout: text => out.push(text), stderr: text => err.push(text) });
   assert.equal(code, 1); assert.deepEqual(out, []); assert.ok(err.join('\n').includes('Pi on the Side!'));
-  assert.deepEqual(err.join('\n').split('\n').slice(1, 12).map(line => line.trim().split(/\s{2,}/)[0]), ['pots install', 'pots upgrade', 'pots doctor', 'pots status', 'pots lane restore <name>', 'pots lane close <name>', 'pots lane close --finished', 'pots lane list', 'pots instructions', 'pots --version', 'pots uninstall']);
+  const help = err.join('\n');
+  assert.match(help, /pots lane command <name> "<command>".*command-status.*command-cancel.*command-typing/);
+  assert.match(help, /^  pots uninstall\b/m);
 });
 
 test('uninstall does not claim the pots command was removed when it was kept because the person edited it, and names the file', async t => {
@@ -375,15 +378,28 @@ test('the one-line installer takes the newest release (prereleases included), ch
     return { draft, prerelease, tag_name: 'v' + version, assets: twice ? [asset, asset] : [asset] };
   };
   const list = async (...entries) => fs.writeFile(listFile, JSON.stringify(entries));
-  await fs.writeFile(path.join(bin, 'fake-gh.mjs'), `import fs from 'node:fs'; const a = process.argv.slice(2); fs.appendFileSync(${JSON.stringify(path.join(base, 'hosts.txt'))}, (process.env.GH_HOST ?? '') + '\\n');
-    if (a[0] === 'api') console.log(a.includes('page=1') ? fs.readFileSync(${JSON.stringify(listFile)}, 'utf8') : '[]');
-    else fs.copyFileSync(${JSON.stringify(base)} + '/' + a[2] + '.zip', a[a.indexOf('--output') + 1]);\n`);
+  const script = path.join(CHECKOUT, 'scripts', 'install.ps1');
+  const bootstrap = (await fs.readFile(path.join(CHECKOUT, 'README.md'), 'utf8')).split(/\r?\n/).find(line => line.includes('gh release download'));
+  const bootstrapped = path.join(base, 'bootstrap.txt');
+  await fs.writeFile(path.join(bin, 'fake-gh.mjs'), `import fs from 'node:fs'; const a = process.argv.slice(2);
+    if (a[0] === 'api' && a.includes('--jq')) {
+      if (a[a.indexOf('--hostname') + 1] !== 'github.com') process.exit(1);
+      const rows = JSON.parse(fs.readFileSync(${JSON.stringify(listFile)}, 'utf8'));
+      const tag = (a[a.indexOf('--jq') + 1].includes('.draft == false') ? rows.find(row => !row.draft) : rows[0])?.tag_name;
+      if (tag) console.log(tag);
+    } else if (a.includes('install.ps1')) {
+      if (a[a.indexOf('-R') + 1] !== 'github.com/${REPOSITORY}') process.exit(1);
+      fs.writeFileSync(${JSON.stringify(bootstrapped)}, a[2]); process.stdout.write(fs.readFileSync(${JSON.stringify(script)}));
+    } else {
+      fs.appendFileSync(${JSON.stringify(path.join(base, 'hosts.txt'))}, (process.env.GH_HOST ?? '') + '\\n');
+      if (a[0] === 'api') console.log(a.includes('page=1') ? fs.readFileSync(${JSON.stringify(listFile)}, 'utf8') : '[]');
+      else fs.copyFileSync(${JSON.stringify(base)} + '/' + a[2] + '.zip', a[a.indexOf('--output') + 1]);
+    }\n`);
   await fs.writeFile(path.join(bin, 'gh.cmd'), `@echo off\r\n"${process.execPath}" "${path.join(bin, 'fake-gh.mjs')}" %*\r\n`);
-  const run = async () => {
+  const run = async (command = `Get-Content -Raw -LiteralPath '${script}' | iex`) => {
     await fs.rm(marker, { force: true });
-    const script = path.join(CHECKOUT, 'scripts', 'install.ps1');
     const env = { ...process.env, GH_HOST: 'ghe.example.invalid', PATH: [bin, path.dirname(process.execPath), path.join(process.env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0'), path.join(process.env.SystemRoot, 'System32')].join(';') };
-    return new Promise(resolve => execFile('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', `Get-Content -Raw -LiteralPath '${script}' | iex`], { env, windowsHide: true }, (error, stdout, stderr) => resolve({ stdout, stderr })));
+    return new Promise(resolve => execFile('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', command], { env, windowsHide: true }, (error, stdout, stderr) => resolve({ stdout, stderr })));
   };
   const installed = async (...entries) => { await list(...entries); const out = await run(); return { out, ran: await fs.readFile(marker, 'utf8').catch(() => null) }; };
   // Stable only, prerelease only, and both (in either order): the newest version wins, and its own `install` runs.
@@ -398,6 +414,10 @@ test('the one-line installer takes the newest release (prereleases included), ch
   got = await installed(await entry('1.1.0-rc.9', { prerelease: true }), await entry('1.1.0-rc.10', { prerelease: true })); assert.equal(got.ran, '1.1.0-rc.10 install');
   got = await installed(await entry('1.1.0-rc.1', { prerelease: true }), await entry('1.1.0')); assert.equal(got.ran, '1.1.0 install');
   got = await installed(await entry('1.0.0'), await entry('9.0.0', { draft: true })); assert.equal(got.ran, '1.0.0 install');
+  await list(await entry('9.0.0', { draft: true }), await entry('1.0.0'));
+  const pasted = await run(bootstrap);
+  assert.equal(await fs.readFile(bootstrapped, 'utf8'), 'v1.0.0', pasted.stdout + pasted.stderr);
+  assert.equal(await fs.readFile(marker, 'utf8'), '1.0.0 install', pasted.stdout + pasted.stderr);
   // Nothing published: said in words (not "check your internet"), nothing installed.
   got = await installed();
   assert.match(got.out.stdout, /Pi on the Side was not installed\. No Pi on the Side release was found\. Ask whoever gave you this line to publish one/); assert.doesNotMatch(got.out.stdout, /internet/); assert.equal(got.ran, null);

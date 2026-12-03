@@ -10,6 +10,8 @@ The internal lock prevents a second bridge supervisor sharing its state root/ses
 
 ## Status and troubleshooting
 
+The commands that write (`pots queue`, `pots cancel`, `pots abort`, `pots lane retry`, `pots lane command`) find the controller credential themselves: a managed install uses its own `credentials\controller.json`, so there is nothing to set up by hand. Set `OMP_BRIDGE_CONTROLLER` to the full path of a credential file only to use a different one. A command run inside a lane's own OMP never picks the install's file up by itself, and `pots` removes `OMP_BRIDGE_CONTROLLER` from the environment it starts a lane's OMP with (also when you set it in the same window); OMP never gets the credential or its path.
+
 Use `node bin/bridge.mjs status "<state-folder>"`. No receipt means queued, not running. If the lane's own session is not running, the entry also says `"note": "queued, session not running"`: nothing will pick that task up until the lane is restored (`pots lane restore`), so restore it or cancel the task (after a cancel, the entry says the cancel is recorded). When you queue a task for such a lane, `queue` and `enqueue` still queue it, print a warning, and exit with code 3 instead of 0. Receipts are durable observations, not a heartbeat; an old submitted receipt cannot establish current liveness. A tool/agent can hang beyond the plan deadline; the next bridge tick expires future authority, while execution may continue.
 
 | Symptom | Action |
@@ -97,7 +99,11 @@ To get a held lane moving again, run a switch that OMP proves: `node bin/bridge.
 
 `bridge_lanes_status` reports `model` as `actual` (what OMP says is running), `requested`, `state` and `holdingPlans`. A switch OMP could not prove (`state: "mismatch"`) and a failed start both set `needsAttention`.
 
-Only the model switch is verified this way. Other post-start commands (title, mode) are not covered: their receipts stay `returned-unverified` and must not be treated as done.
+Every command the bridge sends gets a receipt. `done` with `confirmed: true` means OMP itself showed the result (a new model, a finished compaction, a cleared conversation). `done` with `confirmed: false` means OMP took the command but offers no way to check the result. Anything else is not a success.
+
+## Sending OMP commands to a lane
+
+`pots lane command <lane-name> "/compact"` (or the `bridge_command` tool) saves an OMP command for a lane at once, even while the lane is busy, and the lane runs saved commands one at a time in the order they were sent. `/compact`, `/handoff` and `/clear` wait for the current task to end; small settings such as `/effort` may run at once. `pots lane command-status <lane-name>` shows each command as waiting, running, done, refused, failed, cancelled or timed out with a short reason; `pots lane list` shows the first one that is running or waiting. A command nobody picks up within 5 minutes, or that waits more than 24 hours (5 minutes for a model change), is timed out and never runs later; a command the lane took before an OMP restart reads failed and is never sent again. Typing a command into the lane window is off until `pots lane command-typing <lane-name> prove --other-model <model>` has passed on a scratch lane and `on` is run for the lane; the steps and limits are in [controllers](controllers.md#omp-commands-for-a-lane-slash-commands).
 
 ## Continuing a stopped lane, and spending limits
 

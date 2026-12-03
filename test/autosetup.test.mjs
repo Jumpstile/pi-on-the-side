@@ -33,6 +33,7 @@ async function fixture(t, count = 1) {
     nodeVersion: process.versions.node, nodeExecutable: process.execPath, locate: async () => process.execPath,
     detect: async () => 'omp/18.8.6',
     startCheck: async () => {}, which: async () => null,
+    ownNode: undefined, modelRoles: undefined,
     permissions: { protect: async (p, dir) => protections.push({ p, dir }), verify: async () => {}, verifyTree: async () => {} },
     // Tests never touch the real Task Scheduler and never run the real self-test (a test sets its own fakes).
     tasks: undefined, selfTest: undefined };

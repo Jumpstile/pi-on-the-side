@@ -1,9 +1,10 @@
-import { askFinish, askPublish, askWait, COMMAND_HOLD_MS, config, isModelSelector, proveModel, readJson, same, Store, Supervisor, writeJson, LocalTrace, LaneEvents } from '../src/control.mjs';
+import { askFinish, askPublish, askWait, config, isModelSelector, proveModel, readJson, same, Store, Supervisor, writeJson, LocalTrace, LaneEvents } from '../src/control.mjs';
+import { COMMAND_HOLD_MS, INFLIGHT_MS, parseCommand } from '../src/commands.mjs';
 import type { ExtensionAPI, ExtensionContext } from '@mariozechner/pi-coding-agent';
 import { validateSavedSession, fence, reconcileAdmission, captureNativeAdmission, invokeNativeAdmission,
   observeNativeAdmission, reconcileNativeAdmission, commitNativeAdmission, nativeAssistantStamp, nativeCompactionEnd } from '../src/transcript.mjs';
 import { detectHost, terminalSignal, isOmpVersion, COPY_CLAIM, copyShouldStayOff, isCatalogCopy } from '../src/host.mjs';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
 import path from 'node:path';
@@ -141,25 +142,10 @@ function verifiedTerminalStepReceipt(receipt: any, sessionId: string, planId: st
 
 
 
-const TUI_COMMANDS: Record<string, true> = {
-  help: true, model: true, switch: true, new: true, fresh: true, resume: true, delete: true, session: true, tree: true, branch: true,
-  compact: true, clear: true, export: true, rename: true, settings: true, login: true, logout: true, mcp: true,
-  retry: true, handoff: true, usage: true, tools: true, advisor: true, skills: true, shutdown: true, quit: true,
-  pause: true, live: true, record: true, force: true, security: true, ssh: true, todo: true, dump: true, share: true,
-  collab: true, trace: true, stats: true, jobs: true, fast: true, slow: true, shake: true, move: true,
-};
 type BridgeBinding = { sessionId: string; cwd: string; root: string };
 const processUptimeMs = () => Math.floor(process.uptime() * 1000);
 
 
-function slashName(text: string): string | undefined {
-  return /^\/([a-z][a-z0-9-]*)(?:\s|$)/.exec(text)?.[1];
-}
-
-function modelName(text: string): string | undefined {
-  const match = /^\/model\s+(\S+)$/.exec(text);
-  return match && isModelSelector(match[1]) ? match[1] : undefined;
-}
 
 type PiModel = Parameters<ExtensionAPI['setModel']>[0];
 type OmpModels = { list(): Promise<unknown>; resolve(name: string, listed: unknown): Promise<unknown>; current(): Promise<unknown> };
@@ -180,9 +166,9 @@ const currentModel = (ctx: unknown): unknown => {
 };
 // The running model selector for status output; never throws.
 const runningModel = (ctx: unknown): string | null => { try { return selectorOf(currentModel(ctx)); } catch { return null; } };
-// OMP's own `ctx.models` lists and resolves names exactly as `--model` does. A host without it
-// still exposes its registry, which supports an exact provider/id only. POTS keeps no model list,
-// alias or guess: every name is confirmed by OMP at the moment of use.
+// OMP's own `ctx.models` lists and resolves names exactly as `--model` does (a full id, provider/id, a unique partial name). A host
+// without it still exposes its registry: an exact selector, or one partial name that only one listed model contains. POTS keeps no model
+// list or alias: every name is confirmed by OMP at the moment of use.
 function ompModels(ctx: unknown): OmpModels | undefined {
   const facade = field(ctx, 'models'), registry = field(ctx, 'modelRegistry');
   if (typeof field(facade, 'list') === 'function' && typeof field(facade, 'resolve') === 'function') {
@@ -190,7 +176,13 @@ function ompModels(ctx: unknown): OmpModels | undefined {
   }
   if (typeof field(registry, 'getAvailable') === 'function') {
     return { list: async () => call(registry, 'getAvailable'), current: async () => currentModel(ctx),
-      resolve: async (name, listed) => Array.isArray(listed) ? listed.find(entry => selectorOf(entry) === name) : undefined };
+      resolve: async (name, listed) => {
+        if (!Array.isArray(listed)) return undefined;
+        const exact = listed.find(entry => selectorOf(entry) === name);
+        if (exact) return exact;
+        const partial = listed.filter(entry => selectorOf(entry)?.toLowerCase().includes(name.toLowerCase()));
+        return partial.length === 1 ? partial[0] : undefined;
+      } };
   }
   return undefined;
 }
@@ -204,115 +196,327 @@ const reportedText = (reported: string[]): string => {
   return text || 'no available models';
 };
 
+// ---- Commands for OMP itself (the allow-list, the rules and every sentence are in src/commands.mjs) ---------------------------------
+// What the lane has seen of OMP while commands wait or run. Event handlers only set these; none of them waits for anything.
+type CompactionId = string | null | undefined;
+type CommandRuntime = {
+  inFlight?: { id: string; base: number; before: CompactionId; until: number; call?: 'done' | 'rejected'; doneAt?: number };
+  expect?: { line: string; matched: boolean };
+  compacting: number; compactions: number; clears: number; modes: number; agentStarts: number;
+  dialogs: number; viewChanged: boolean; placedDraft: boolean; typingFault?: boolean;
+  host: () => string | null; stdin: { emit(event: string, data: string): unknown } | undefined;
+  modelProof?: { attempts?: number; delayMs?: number };
+};
+const newCommandRuntime = (host: CommandRuntime['host'], stdin: CommandRuntime['stdin'], modelProof: CommandRuntime['modelProof']): CommandRuntime => ({
+  compacting: 0, compactions: 0, clears: 0, modes: 0, agentStarts: 0, dialogs: 0, viewChanged: false, placedDraft: false, host, stdin, modelProof });
+const sleep = (ms: number) => { const { promise, resolve } = Promise.withResolvers<void>(); setTimeout(resolve, ms); return promise; };
+const until = async (test: () => boolean, ms: number) => { for (const end = Date.now() + ms; !test(); await sleep(50)) if (Date.now() >= end) return false; return true; };
+// A question this OMP is showing now (its ask tool). A file left by an OMP that is gone is not a question, so only this process's own counts;
+// a file that cannot be read this moment counts as open (fail closed).
+const questionOpen = (root: string) => {
+  try {
+    const pid = JSON.parse(readFileSync(path.join(root, 'control', 'ask-pending.json'), 'utf8'))?.pid;
+    return !Number.isSafeInteger(pid) || pid === process.pid;
+  }
+  catch (error: any) { return error?.code !== 'ENOENT'; }
+};
+
+// What OMP says its skill, prompt and extension commands are; nothing when it cannot say (such a name is then refused as unknown).
+const listedCommands = (pi: ExtensionAPI): { name: string; source: string }[] => {
+  try { const list = typeof pi.getCommands === 'function' ? pi.getCommands() : undefined; return Array.isArray(list) ? list : []; } catch { return []; }
+};
+// Typing commands into the window is on only while the lane's file says so for the OMP version the lane runs; an OMP update switches it off.
+async function typedRouteOn(store: Store, run: CommandRuntime, proofId: string | undefined): Promise<boolean> {
+  const state = await store.typedCommands();
+  if (run.typingFault || !state.enabled || (proofId ? state.reason !== 'proving' || state.proofId !== proofId : state.reason === 'proving')) return false;
+  const host = run.host();
+  if (!host || state.ompVersion !== host) { await store.setTypedCommands(false, host ?? '', 'version-changed').catch(() => {}); return false; }
+  return true;
+}
+// While the typing check runs, the lane puts "draft" in its input box (and takes it out again), so the check can see the guard hold.
+async function showProofDraft(store: Store, ctx: ExtensionContext, run: CommandRuntime) {
+  const ui: any = (ctx as any).ui;
+  if (typeof ui?.getEditorText !== 'function' || typeof ui.setEditorText !== 'function') return;
+  const wanted = await store.proofDraft(), text = ui.getEditorText();
+  if (wanted && text === '') { ui.setEditorText('draft'); run.placedDraft = true; }
+  else if (!wanted && run.placedDraft) { if (text === 'draft') ui.setEditorText(''); run.placedDraft = false; }
+}
+// Busy: OMP is working, has messages waiting, or a task of the bridge is active. A throw here is the lane failing to read OMP, and is reported.
+const isBusy = (ctx: ExtensionContext, supervisor: Supervisor) => !ctx.isIdle() || ctx.hasPendingMessages() || Boolean(supervisor.active);
+const stillBound = (ctx: ExtensionContext, bound: BridgeBinding, file: string, supervisor: Supervisor, idle: boolean) =>
+  !supervisor.closed && !supervisor.admissionInterrupted && ctx.sessionManager.getSessionId() === bound.sessionId &&
+  same(ctx.sessionManager.getSessionFile?.() ?? '', file) && same(ctx.cwd, bound.cwd) && (!idle || !isBusy(ctx, supervisor));
+// The first reason this command cannot run yet, or null. Nothing here waits. Typed commands also wait while anything could take the
+// Enter key: a question, an approval or review, a compaction, text in the input box, or another view open in the window.
+function waitReason(ctx: ExtensionContext, bound: BridgeBinding, run: CommandRuntime, parsed: any, typed: boolean, busy: boolean): string | null {
+  if (parsed.entry.when === 'idle' && busy) return 'waiting-busy';
+  const now = Date.now(), any: any = ctx;
+  if (typed || parsed.entry.when === 'idle') {
+    let review = false;
+    try { review = typeof any.getPendingPlanReview === 'function' && Boolean(any.getPendingPlanReview()); } catch { review = true; }
+    if (questionOpen(bound.root) || review || run.dialogs > 0) return 'waiting-question';
+  }
+  if (run.compacting && (typed || now - run.compacting < INFLIGHT_MS)) return 'waiting-compaction';
+  if (typed) {
+    let draft = true;
+    try { draft = String(any.ui.getEditorText() ?? '') !== ''; } catch { draft = true; }
+    if (run.viewChanged || draft) return 'waiting-window';
+  }
+  return null;
+}
+
+type Resolved = { kind: 'ok'; omp: OmpModels; resolved: unknown; wanted: string } | { kind: 'refuse'; observation: string; reason: string } | { kind: 'stop' };
+// OMP's own list says whether a model exists; a bare name that several providers carry is ambiguous (OMP would rank them silently, a lane must not).
+async function resolveModel(pi: ExtensionAPI, ctx: ExtensionContext, requested: string, supervisor: Supervisor, needSetModel: boolean): Promise<Resolved> {
+  const omp = ompModels(ctx);
+  if ((needSetModel && typeof pi.setModel !== 'function') || !omp) return { kind: 'refuse', observation: 'OMP setModel or model registry capability unavailable', reason: 'unavailable' };
+  if (supervisor.closed || supervisor.admissionInterrupted) return { kind: 'stop' };
+  let listed: unknown;
+  try { listed = await omp.list(); }
+  catch { return { kind: 'refuse', observation: 'OMP could not list its available models; nothing was switched', reason: 'refused-model' }; }
+  if (supervisor.closed || supervisor.admissionInterrupted) return { kind: 'stop' };
+  const reported = Array.isArray(listed) ? listed.map(selectorOf).filter((entry): entry is string => entry !== null) : [];
+  const carriers = requested.includes('/') || requested.startsWith('@') ? [] : reported.filter(entry => entry.slice(entry.indexOf('/') + 1).toLowerCase() === requested.toLowerCase());
+  if (carriers.length > 1) return { kind: 'refuse', observation: `model name "${requested}" is ambiguous; use the exact provider/id. OMP reports: ${carriers.join(', ')}`, reason: 'refused-model' };
+  let resolved: unknown;
+  try { resolved = await omp.resolve(requested, listed); } catch { resolved = undefined; }
+  const wanted = selectorOf(resolved);
+  if (!wanted || !reported.includes(wanted)) return { kind: 'refuse', observation: `OMP does not recognize model "${requested}" as an available model. OMP reports: ${reportedText(reported)}`, reason: 'refused-model' };
+  return { kind: 'ok', omp, resolved, wanted };
+}
+
+// A command nobody picked up in 5 minutes, or that waited past its limit, is finished here as timed out and is never sent.
+async function expireIfLate(store: Store, ticket: { id: string; request: any; receipt: any }): Promise<boolean> {
+  const now = store.now();
+  const reason = !ticket.receipt.seenAt && now - ticket.request.createdAt > COMMAND_HOLD_MS ? 'not-seen' : now > ticket.request.expiresAt ? 'expired' : undefined;
+  if (!reason) return false;
+  await store.updateCommandReceipt(ticket.id, 'expired', reason === 'expired' ? 'waited too long; not sent' : 'not picked up in time; not sent', { reason });
+  return true;
+}
+
+// Runs the command at the head of the line. Called on every wake, busy or not, before any task is admitted. Strictly first in, first out:
+// a command that has to wait holds back everything behind it; one that is refused or timed out is finished and the next is looked at.
+// Never more than one command at a time, and no command is ever sent twice (its receipt moves to `dispatching` before OMP is called).
+// Nothing here sends text to the model.
 async function processCommand(store: Store, pi: ExtensionAPI, ctx: ExtensionContext, bound: BridgeBinding,
-  file: string, supervisor: Supervisor, laneEvents?: InstanceType<typeof LaneEvents>, proofOptions?: { attempts?: number; delayMs?: number }) {
-  if (supervisor.closed || supervisor.admissionInterrupted || !ctx.isIdle() || ctx.hasPendingMessages() ||
-      supervisor.active || ctx.sessionManager.getSessionId() !== bound.sessionId) return;
-  for (const id of await store.commandIds()) {
-    let receipt: any;
-    try { receipt = await store.commandReceipt(id); } catch { continue; } // an unreadable receipt stays held (Store.modelHold) and must not block later requests
+  file: string, supervisor: Supervisor, laneEvents: InstanceType<typeof LaneEvents> | undefined, run: CommandRuntime) {
+  if (supervisor.closed || supervisor.admissionInterrupted || ctx.sessionManager.getSessionId() !== bound.sessionId) return;
+  const busy = isBusy(ctx, supervisor);
+  await showProofDraft(store, ctx, run).catch(() => {});
+  let tickets: { id: string; request: any; receipt: any }[];
+  try { tickets = await store.commandTickets(); } catch { return; } // unreadable files: a model request still holds plans (Store.modelHold)
+  // The lane has seen every command that waits behind the first one (or behind a command in flight), so the 5-minute unseen limit never
+  // runs against a lane that is alive; one that was already past a limit is finished here, never run late.
+  const queued = tickets.filter(ticket => ticket.receipt?.state === 'queued');
+  for (const ticket of run.inFlight ? queued : queued.slice(1)) {
+    if (await expireIfLate(store, ticket)) continue;
+    if (!ticket.receipt.seenAt || ticket.receipt.reason !== 'waiting-queue') await store.markCommandSeen(ticket.id, 'waiting-queue').catch(() => {});
+  }
+  if (run.inFlight) { await settleCompaction(store, ctx, run); return; }
+  for (const { id, request, receipt } of tickets) {
+    if (receipt?.state === 'dispatching') return; // one command at a time
     if (receipt?.state !== 'queued') continue;
-    if (store.now() - receipt.updatedAt > COMMAND_HOLD_MS) { await store.updateCommandReceipt(id, 'cancelled', 'no reply in time; not sent'); continue; }
-    let request;
-    try { request = await store.commandRequest(id); } catch { continue; } // same: an unreadable request is held on its own
-    const name = slashName(request.command);
-    if (!name) { await store.updateCommandReceipt(id, 'unsupported', 'invalid slash command'); continue; }
-    if (name !== 'model') {
-      if (typeof pi.getCommands !== 'function') {
-        await store.updateCommandReceipt(id, 'unsupported', 'OMP command discovery capability unavailable; slash not submitted as model text');
-        continue;
-      }
-      let registered: ReturnType<ExtensionAPI['getCommands']>;
-      try { registered = pi.getCommands(); }
-      catch {
-        await store.updateCommandReceipt(id, 'unsupported', 'OMP command discovery failed; slash not submitted as model text');
-        continue;
-      }
-      if (!Array.isArray(registered)) {
-        await store.updateCommandReceipt(id, 'unsupported', 'OMP command discovery returned invalid data; slash not submitted as model text');
-        continue;
-      }
-      const command = registered.find(entry => entry.name === name);
-      const reason = command ? `native ${command.source} command dispatch is not exposed by OMP ExtensionAPI`
-        : TUI_COMMANDS[name] ? 'built-in TUI dispatcher is not exposed by OMP ExtensionAPI'
-          : 'command not exposed by getCommands; it may be TUI-only or unknown; no model prompt fallback';
-      await store.updateCommandReceipt(id, 'unsupported', reason);
-      continue;
+    if (await expireIfLate(store, { id, request, receipt })) continue;
+    const parsed = parseCommand(request.command, { listed: listedCommands(pi) });
+    if (!parsed.ok) { await store.updateCommandReceipt(id, 'unsupported', 'command refused: ' + parsed.key, { reason: parsed.key }); continue; }
+    // A command the lane takes through an OMP call has a proof of its own; any other form is typed, and only when typing is on.
+    const typedOn = await typedRouteOn(store, run, request.proofId);
+    const typed = Boolean(request.proofId) || !parsed.mapped || (typedOn && (parsed.name === 'compact' || parsed.name === 'handoff'));
+    const any: any = ctx;
+    if (typed && !typedOn) { await store.updateCommandReceipt(id, 'unsupported', 'typed route is off', { reason: 'typing-off' }); continue; }
+    if (typed && (typeof any.ui?.setEditorText !== 'function' || typeof any.ui?.getEditorText !== 'function' || typeof run.stdin?.emit !== 'function')) {
+      await store.updateCommandReceipt(id, 'unsupported', 'typed route is unavailable in this OMP', { reason: 'typing-unavailable' }); continue;
     }
-    const requested = modelName(request.command);
-    if (!requested) {
-      await store.updateCommandReceipt(id, 'unsupported', 'native /model menu or malformed selection cannot be invoked through ExtensionAPI');
-      continue;
+    if (!typed && ((parsed.name === 'effort' && typeof pi.setThinkingLevel !== 'function') || ((parsed.name === 'compact' || parsed.name === 'handoff') && typeof any.compact !== 'function'))) {
+      await store.updateCommandReceipt(id, 'unsupported', 'OMP does not offer this command to extensions', { reason: 'unavailable' }); continue;
     }
-    const omp = ompModels(ctx);
-    if (typeof pi.setModel !== 'function' || !omp) {
-      await store.updateCommandReceipt(id, 'unsupported', 'OMP setModel or model registry capability unavailable', { requested });
-      continue;
-    }
-    if (supervisor.closed || supervisor.admissionInterrupted) return;
-    let listed: unknown;
-    try { listed = await omp.list(); }
-    catch {
-      await store.updateCommandReceipt(id, 'unsupported', 'OMP could not list its available models; nothing was switched', { requested });
-      continue;
-    }
-    if (supervisor.closed || supervisor.admissionInterrupted) return;
-    const reported = Array.isArray(listed) ? listed.map(selectorOf).filter((entry): entry is string => entry !== null) : [];
-    // A bare name carried by several providers is ambiguous: OMP would rank them silently, a lane must not.
-    const carriers = requested.includes('/') || requested.startsWith('@') ? [] : reported.filter(entry => entry.slice(entry.indexOf('/') + 1).toLowerCase() === requested.toLowerCase());
-    if (carriers.length > 1) {
-      await store.updateCommandReceipt(id, 'unsupported', `model name "${requested}" is ambiguous; use the exact provider/id. OMP reports: ${carriers.join(', ')}`, { requested });
-      continue;
-    }
-    let resolved: unknown;
-    try { resolved = await omp.resolve(requested, listed); } catch { resolved = undefined; }
-    const wanted = selectorOf(resolved);
-    if (!wanted || !reported.includes(wanted)) {
-      await store.updateCommandReceipt(id, 'unsupported', `OMP does not recognise model "${requested}" as an available model. OMP reports: ${reportedText(reported)}`, { requested });
-      continue;
-    }
-    const fileNow = ctx.sessionManager.getSessionFile?.();
-    if (supervisor.closed || supervisor.admissionInterrupted || ctx.sessionManager.getSessionId() !== bound.sessionId ||
-        !same(fileNow ?? '', file) || !same(ctx.cwd, bound.cwd) || !ctx.isIdle() || ctx.hasPendingMessages() || supervisor.active) return;
-    const started = await store.updateCommandReceipt(id, 'dispatching', 'native model selection admitted');
-    if (started?.state !== 'dispatching') continue;
-    const lifecycleInterrupted = supervisor.closed || supervisor.admissionInterrupted;
-    if (lifecycleInterrupted || ctx.sessionManager.getSessionId() !== bound.sessionId ||
-        !same(ctx.sessionManager.getSessionFile?.() ?? '', file) ||
-        !same(ctx.cwd, bound.cwd) || !ctx.isIdle() || ctx.hasPendingMessages() || supervisor.active) {
-      await store.updateCommandReceipt(id, 'failed', lifecycleInterrupted
-        ? 'bridge lifecycle interrupted after admission; request will not replay'
-        : 'native session changed after admission; request will not replay');
-      return;
-    }
-    const asked = { requested, resolved: wanted };
-    try {
-      // Nothing to switch when OMP already reports the requested model; the proof below still runs.
-      let already = false;
-      try { already = selectorOf(await omp.current()) === wanted; } catch { already = false; }
-      // The resolved value is a Model object OMP itself returned; selectorOf confirmed its identity above.
-      const changed = already ? true : await pi.setModel(resolved as PiModel);
-      if (changed === true) {
-        // setModel's return value is not evidence. Only OMP's own report of the running model proves the switch.
-        const proof = await proveModel(async () => selectorOf(await omp.current()), wanted, proofOptions);
-        const seen = { ...asked, ...(proof.actual ? { actual: proof.actual } : {}) };
-        if (proof.proven) {
-          await store.updateCommandReceipt(id, 'verified', 'OMP reports the requested model is running', seen);
-          laneEvents?.record('model_switched', { requested, model: proof.actual });
-        } else {
-          await store.updateCommandReceipt(id, proof.actual ? 'mismatch' : 'returned-unverified', proof.actual
-            ? `setModel returned true but OMP reports ${proof.actual} running, not ${wanted}; switch not proven, send no task`
-            : 'setModel returned true but OMP did not report the running model; switch not proven, send no task', seen);
-          laneEvents?.record('model_mismatch', { requested, model: proof.actual });
-        }
-      }
-      else if (changed === false) await store.updateCommandReceipt(id, 'unsupported', 'setModel returned false; requested model was not selected', asked);
-      else await store.updateCommandReceipt(id, 'failed', 'setModel returned an unrecognized result; request will not replay', asked);
-    } catch {
-      await store.updateCommandReceipt(id, 'failed', 'setModel outcome could not be observed; request will not replay', asked);
-    }
+    const wait = waitReason(ctx, bound, run, parsed, typed, busy);
+    if (wait) { await store.markCommandSeen(id, wait).catch(() => {}); return; }
+    if (!stillBound(ctx, bound, file, supervisor, parsed.entry.when === 'idle')) return; // the lane changed while this was being read: it stays queued
+    if (typed) await typedRoute(store, pi, ctx, bound, file, supervisor, run, id, parsed, request.proofId);
+    else if (parsed.name === 'model') await mappedModel(store, pi, ctx, bound, file, supervisor, laneEvents, run, id, parsed.model);
+    else await mappedCall(store, pi, ctx, bound, file, supervisor, run, id, parsed);
     return;
   }
+}
+
+// `/model <name>`: OMP's own model call (the default role), proven by OMP's report of the running model.
+async function mappedModel(store: Store, pi: ExtensionAPI, ctx: ExtensionContext, bound: BridgeBinding, file: string, supervisor: Supervisor,
+  laneEvents: InstanceType<typeof LaneEvents> | undefined, run: CommandRuntime, id: string, requested: string) {
+  const found = await resolveModel(pi, ctx, requested, supervisor, true);
+  if (found.kind === 'stop') return;
+  if (found.kind === 'refuse') { await store.updateCommandReceipt(id, 'unsupported', found.observation, { requested, reason: found.reason }); return; }
+  const { omp, resolved, wanted } = found;
+  if (!stillBound(ctx, bound, file, supervisor, true)) return;
+  const started = await store.updateCommandReceipt(id, 'dispatching', 'native model selection admitted', { route: 'mapped' });
+  if (started?.state !== 'dispatching') return;
+  const lifecycleInterrupted = supervisor.closed || supervisor.admissionInterrupted;
+  if (!stillBound(ctx, bound, file, supervisor, true)) {
+    await store.updateCommandReceipt(id, 'failed', lifecycleInterrupted
+      ? 'bridge lifecycle interrupted after admission; request will not replay'
+      : 'native session changed after admission; request will not replay', { reason: 'failed' });
+    return;
+  }
+  const asked = { requested, resolved: wanted };
+  try {
+    // Nothing to switch when OMP already reports the requested model; the proof below still runs.
+    let already = false;
+    try { already = selectorOf(await omp.current()) === wanted; } catch { already = false; }
+    if (!stillBound(ctx, bound, file, supervisor, true)) {
+      await store.updateCommandReceipt(id, 'failed', 'native session changed before the model switch; request will not replay', { ...asked, reason: 'failed' });
+      return;
+    }
+    // The resolved value is a Model object OMP itself returned; selectorOf confirmed its identity above.
+    const changed = already ? true : await pi.setModel(resolved as PiModel);
+    if (changed === true) {
+      // setModel's return value is not evidence. Only OMP's own report of the running model proves the switch.
+      const proof = await proveModel(async () => selectorOf(await omp.current()), wanted, run.modelProof);
+      const seen = { ...asked, ...(proof.actual ? { actual: proof.actual } : {}) };
+      if (proof.proven) {
+        await store.updateCommandReceipt(id, 'verified', 'OMP reports the requested model is running', seen);
+        laneEvents?.record('model_switched', { requested, model: proof.actual });
+      } else {
+        await store.updateCommandReceipt(id, proof.actual ? 'mismatch' : 'returned-unverified', proof.actual
+          ? `setModel returned true but OMP reports ${proof.actual} running, not ${wanted}; switch not proven, send no task`
+          : 'setModel returned true but OMP did not report the running model; switch not proven, send no task', seen);
+        laneEvents?.record('model_mismatch', { requested, model: proof.actual });
+      }
+    }
+    else if (changed === false) await store.updateCommandReceipt(id, 'unsupported', 'setModel returned false; requested model was not selected', asked);
+    else await store.updateCommandReceipt(id, 'failed', 'setModel returned an unrecognized result; request will not replay', asked);
+  } catch {
+    await store.updateCommandReceipt(id, 'failed', 'setModel outcome could not be observed; request will not replay', asked);
+  }
+}
+
+// `/effort <level>`, `/compact` and `/handoff` in their simple form: OMP's own calls. A thinking level is read back when OMP can say it;
+// a compaction ends when OMP reports it (settleCompaction), never by the call returning.
+async function mappedCall(store: Store, pi: ExtensionAPI, ctx: ExtensionContext, bound: BridgeBinding, file: string, supervisor: Supervisor,
+  run: CommandRuntime, id: string, parsed: any) {
+  const started = await store.updateCommandReceipt(id, 'dispatching', `native ${parsed.name} admitted`, { route: 'mapped' });
+  if (started?.state !== 'dispatching') return;
+  if (!stillBound(ctx, bound, file, supervisor, parsed.entry.when === 'idle')) {
+    await store.updateCommandReceipt(id, 'failed', 'native session changed after admission; request will not replay', { reason: 'failed' });
+    return;
+  }
+  try {
+    if (parsed.name === 'effort') {
+      await pi.setThinkingLevel(parsed.level);
+      const level = typeof (pi as any).getThinkingLevel === 'function' ? (pi as any).getThinkingLevel() : field(ctx, 'thinkingLevel');
+      if (typeof level !== 'string') await store.updateCommandReceipt(id, 'returned-unverified', 'OMP took the thinking level but gives no way to read it back');
+      else await store.updateCommandReceipt(id, level === parsed.level ? 'verified' : 'mismatch', level === parsed.level ? 'OMP reports the requested thinking level' : 'OMP reports a different thinking level');
+      return;
+    }
+    const flight: NonNullable<CommandRuntime['inFlight']> = { id, base: run.compactions, before: compactionId(ctx), until: Date.now() + INFLIGHT_MS };
+    run.inFlight = flight;
+    const result = parsed.name === 'handoff' ? (ctx as any).compact({ mode: 'handoff' }) : (ctx as any).compact();
+    Promise.resolve(result).then(() => { flight.call = 'done'; flight.doneAt = Date.now(); }, () => { flight.call = 'rejected'; });
+  } catch {
+    run.inFlight = undefined;
+    await store.updateCommandReceipt(id, 'failed', parsed.name === 'effort' ? 'thinking level outcome could not be observed; request will not replay'
+      : 'OMP did not accept the compaction; request will not replay', { reason: 'failed' });
+  }
+}
+// The native session branch gives a second source of proof when the event-context call does not emit session_compact.
+function compactionId(ctx: ExtensionContext): CompactionId {
+  try {
+    const branch = call(ctx.sessionManager, 'getBranch') as { type?: string; id?: string }[] | undefined;
+    return Array.isArray(branch) ? branch.findLast(row => row.type === 'compaction' && typeof row.id === 'string')?.id ?? null : undefined;
+  } catch { return undefined; }
+}
+const compactionChanged = (ctx: ExtensionContext, before: CompactionId) => {
+  const after = before === undefined ? undefined : compactionId(ctx);
+  return typeof after === 'string' && after !== before;
+};
+async function settleCompaction(store: Store, ctx: ExtensionContext, run: CommandRuntime) {
+  const flight = run.inFlight!, now = Date.now();
+  let outcome: [string, string, Record<string, string>?] | undefined;
+  if (flight.call === 'rejected') outcome = ['failed', 'OMP did not finish the compaction; request will not replay', { reason: 'failed' }];
+  else if (run.compactions > flight.base || compactionChanged(ctx, flight.before)) outcome = ['verified', 'OMP reported the compaction finished'];
+  else if (now > flight.until && flight.call !== 'done') outcome = ['failed', 'OMP did not report finishing the compaction; request will not replay', { reason: 'failed' }];
+  else if ((flight.call === 'done' && now - flight.doneAt! > 10000) || now > flight.until) outcome = ['returned-unverified', 'OMP took the compaction but did not report it finished'];
+  if (outcome && (await store.updateCommandReceipt(flight.id, outcome[0], outcome[1], outcome[2]))?.state !== 'dispatching') run.inFlight = undefined;
+}
+
+// The command typed into the lane window exactly as a person would: the line is placed in the input box and one Enter is sent to OMP's own
+// keyboard input. Unsupported by OMP, so it runs only when switched on after the check, with every guard of waitReason (re-checked just
+// before the Enter), and only the line POTS built from the allow-list. The line must come back as OMP's own input event; if it does not, typing is
+// switched off for good and the command is never tried again.
+async function typedRoute(store: Store, pi: ExtensionAPI, ctx: ExtensionContext, bound: BridgeBinding, file: string, supervisor: Supervisor,
+  run: CommandRuntime, id: string, parsed: any, proofId: string | undefined) {
+  const entry = parsed.entry, ui: any = (ctx as any).ui;
+  const line: string = parsed.line;
+  let target: Extract<Resolved, { kind: 'ok' }> | undefined;
+  if (entry.name === 'switch') {
+    const found = await resolveModel(pi, ctx, parsed.model, supervisor, false);
+    if (found.kind === 'stop') return;
+    if (found.kind === 'refuse') { await store.updateCommandReceipt(id, 'unsupported', found.observation, { requested: parsed.model, reason: found.reason }); return; }
+    target = found;
+    // A proof must move between distinct models from the same provider, not just read back what was already running.
+    if (proofId) {
+      const before = selectorOf(await found.omp.current());
+      if (!before || before === found.wanted || before.split('/')[0] !== found.wanted.split('/')[0]) {
+        await store.updateCommandReceipt(id, 'unsupported', 'proof requires a different model from the same provider', { reason: 'refused-model' });
+        return;
+      }
+    }
+  }
+  const omp = ompModels(ctx);
+  let beforeModel: string | null = null;
+  if (entry.proof === 'model') { try { beforeModel = selectorOf(await omp?.current()); } catch { beforeModel = null; } }
+  const started = await store.updateCommandReceipt(id, 'dispatching', 'typed command admitted', { route: 'typed' });
+  if (started?.state !== 'dispatching') return;
+  const ask: Record<string, unknown> = entry.holds === 'model' ? { requested: parsed.model ?? null, ...(target ? { resolved: target.wanted } : {}) } : {};
+  const end = (state: string, text: string, extra: Record<string, unknown> = {}) => store.updateCommandReceipt(id, state, text, { ...ask, ...extra });
+  // The last look before the Enter key: nothing is awaited between this check and the typing.
+  if (!await typedRouteOn(store, run, proofId) || !stillBound(ctx, bound, file, supervisor, false) || waitReason(ctx, bound, run, parsed, true, isBusy(ctx, supervisor))) {
+    await end('failed', 'native state changed after admission; request will not replay', { reason: 'failed' });
+    return;
+  }
+  const base = { clears: run.clears, agentStarts: run.agentStarts, modes: run.modes, compactions: run.compactions };
+  run.expect = { line, matched: false };
+  try {
+    ui.setEditorText(line);
+    if (ui.getEditorText() !== line) { run.expect = undefined; await end('failed', 'command could not be placed in the input box; request will not replay', { reason: 'failed' }); return; }
+    if (entry.proof === 'compact') run.inFlight = { id, base: run.compactions, before: compactionId(ctx), until: Date.now() + INFLIGHT_MS };
+    run.stdin!.emit('data', '\r');
+  } catch {
+    run.expect = undefined; run.inFlight = undefined;
+    try { if (ui.getEditorText() === line) ui.setEditorText(''); } catch { /* nothing more can be cleared safely */ }
+    await end('failed', 'command could not be typed; request will not replay', { reason: 'failed' });
+    return;
+  }
+  const taken = await until(() => run.expect?.matched === true, 3000);
+  run.expect = undefined;
+  if (!taken) {
+    run.inFlight = undefined;
+    try { if (ui.getEditorText() === line) ui.setEditorText(''); } catch { /* nothing to clear */ }
+    try { await store.setTypedCommands(false, run.host() ?? '', 'not-taken'); } catch { run.typingFault = true; }
+    await end('failed', 'no matching input event; the outcome is unknown and the command will not replay', { reason: 'not-taken' });
+    return;
+  }
+  if (entry.proof === 'compact') {
+    // OMP may take the line and still not compact (nothing to compact): with no start within 10 seconds the command ends unproven instead of holding the line.
+    const flight = run.inFlight;
+    if (await until(() => run.compacting !== 0 || run.compactions > base.compactions || Boolean(flight && compactionChanged(ctx, flight.before)), 10000)) return;
+    run.inFlight = undefined;
+    await end('returned-unverified', 'OMP took the typed command but no compaction started');
+    return;
+  }
+  let proven: boolean | null = null, actual: string | null = null;
+  if (entry.proof === 'clear') proven = await until(() => run.clears > base.clears, 5000) && stillBound(ctx, bound, file, supervisor, false);
+  else if (entry.proof === 'turn') proven = await until(() => run.agentStarts > base.agentStarts, 10000);
+  else if (entry.proof === 'mode') proven = await until(() => run.modes > base.modes, 5000);
+  else if (entry.proof === 'model' && omp && (target || beforeModel !== null)) {
+    // /switch: the running model must be the one asked for. A saved preset names its model itself, so any change counts.
+    const seen = async () => { try { return selectorOf(await omp.current()); } catch { return null; } };
+    if (target) { const result = await proveModel(seen, target.wanted, run.modelProof); proven = result.proven; actual = result.actual; }
+    else { proven = false; for (let attempt = 1; attempt <= (run.modelProof?.attempts ?? 5) && !proven; attempt++) { if (attempt > 1) await sleep(run.modelProof?.delayMs ?? 200); actual = await seen(); proven = actual !== null && actual !== beforeModel; } }
+  }
+  const seenModel = actual ? { actual } : {};
+  if (proven) await end('verified', 'OMP reported that the typed command took effect', seenModel);
+  else if (entry.required) await end('failed', 'OMP did not confirm the typed command; request will not replay', { reason: 'failed', ...seenModel });
+  else await end('returned-unverified', proven === null ? 'OMP took the typed command but gives no way to check the result' : 'OMP took the typed command but did not report that it took effect', seenModel);
 }
 export default createBridge(detectHost);
 
@@ -326,6 +530,7 @@ export function createBridge(detect: () => Promise<string | null>, testHooks?: {
   afterEmptyAdmissionProbe?: () => void | Promise<void>;
   beforeSubmissionFence?: (text: string) => void | Promise<void>;
   modelProof?: { attempts?: number; delayMs?: number };
+  stdin?: { emit(event: string, data: string): unknown };
 }) {
   return function bridge(pi: ExtensionAPI) {
   let supervisor: Supervisor | undefined, timer: any, bound: any, sessionContext: any, activeSessionFile: string | undefined, host: string | null = null;
@@ -333,6 +538,8 @@ export function createBridge(detect: () => Promise<string | null>, testHooks?: {
   // Set when a stop failed and left this session's own lock file behind: the next enable may take that one file over.
   let ownLockLeft = false;
   let trace: any, laneEvents: InstanceType<typeof LaneEvents> | undefined, lastLaneIdle: boolean | undefined;
+  // What the lane has seen while commands wait or run (see CommandRuntime). `stdin` is OMP's own keyboard input, the one place a typed command enters.
+  const run = newCommandRuntime(() => host, testHooks?.stdin ?? process.stdin, testHooks?.modelProof);
   // Local runtime observations contain only fixed metadata, never task/error text.
   // Its independent persistence lane never changes supervisor admission or receipts.
   let diagnosticLane = Promise.resolve(), diagnosticWriting = false, pendingDiagnostic: any;
@@ -361,7 +568,7 @@ export function createBridge(detect: () => Promise<string | null>, testHooks?: {
   const snapshot = (phase: string) => {
     if (!bound) return Promise.resolve();
     const flag = (read: () => boolean) => { try { const value = read(); return typeof value === 'boolean' ? value : null; } catch { return null; } };
-    const record = { version: 1, bridgeVersion: '1.0.14', pid: process.pid, parentPid: process.ppid,
+    const record = { version: 1, bridgeVersion: '1.0.15', pid: process.pid, parentPid: process.ppid,
       processUptimeMs: processUptimeMs(), observedAt: Date.now(), phase, timerPresent: timer !== undefined, tickCount, lastTickAt,
       lastTickFinishedAt, idle: flag(() => sessionContext.isIdle()),
       pendingMessages: flag(() => sessionContext.hasPendingMessages()),
@@ -490,7 +697,12 @@ export function createBridge(detect: () => Promise<string | null>, testHooks?: {
     // Even when the close fails (its lock stays; the next enable takes over this session's own leftover lock) nothing is running here any more: forget this run's state.
     try { if (owned) { owned.beginClose(); await owned.close(); } }
     catch (error) { ownLockLeft = true; throw error; }
-    finally { activeSessionFile = undefined; resetRunState(); recentTerminal = undefined; }
+    finally {
+      activeSessionFile = undefined; resetRunState(); recentTerminal = undefined; run.expect = undefined;
+      // A command that was running when the bridge stopped is not watched any more: it ends here as failed and is never replayed.
+      const flight = run.inFlight; run.inFlight = undefined;
+      if (flight && bound) await new Store(bound).updateCommandReceipt(flight.id, 'failed', 'the bridge stopped while the command ran; request will not replay', { reason: 'restarted' }).catch(() => {});
+    }
   };
   const start = async (ctx: any, automatic = false) => {
     if (!bound || ctx.agent.kind !== 'main') throw new Error('Run setup and launch this saved session with OMP_BRIDGE_CONFIG first.');
@@ -704,7 +916,7 @@ export function createBridge(detect: () => Promise<string | null>, testHooks?: {
       wakePending = false;
       tickCount++; lastTickAt = Date.now(); void snapshot('before-event');
       // A pending model switch is attempted before any plan is admitted in the same wake.
-      if (bound && activeSessionFile && sessionContext === ctx) await processCommand(new Store(bound), pi, ctx, bound, activeSessionFile, owned, laneEvents, testHooks?.modelProof);
+      if (bound && activeSessionFile && sessionContext === ctx) await processCommand(new Store(bound), pi, ctx, bound, activeSessionFile, owned, laneEvents, run).catch(report);
       await owned.tick(); void snapshot('after-tick'); await owned.continue();
       lastTickFinishedAt = Date.now(); transientShown = false; void snapshot('after-event');
       if (retryWhenBusy && (!ctx.isIdle() || ctx.hasPendingMessages())) wakePending = true;
@@ -844,6 +1056,7 @@ export function createBridge(detect: () => Promise<string | null>, testHooks?: {
     const fromSubagent = (ctx?: ExtensionContext) => ctx?.agent !== undefined && ctx.agent.kind !== 'main';
     pi.on('agent_start', (_event, ctx) => {
       if (fromSubagent(ctx)) return;
+      run.agentStarts++;
       const owner = supervisor?.active;
       // Capture eligibility at native callback time; a START during fence
       // persistence cannot retroactively claim a later submitted step.
@@ -904,7 +1117,27 @@ export function createBridge(detect: () => Promise<string | null>, testHooks?: {
       }
       if (supervisor) void supervisor.started(currentRunToken, expected).catch(report);
     });
-    pi.on('input', (event, ctx) => { if (!fromSubagent(ctx)) observeAdmission('input', event); });
+    pi.on('input', (event, ctx) => {
+      if (fromSubagent(ctx)) return;
+      // The line a typed command put in the window, coming back as OMP's own input event: the proof that the window took it. It is not
+      // a task being admitted, so a task that is running is not told about it. The event itself is never changed.
+      if (run.expect && event?.source === 'interactive' && typeof event.text === 'string' && event.text.trim() === run.expect.line) { run.expect.matched = true; return; }
+      observeAdmission('input', event);
+    });
+    // What OMP reports about its own state, for the guards and proofs of commands. Event handlers only set numbers and flags; none of them waits.
+    // An event that never fires leaves its guard open or its proof unproven, never the other way round.
+    const seeing: Record<string, (event: any) => void> = {
+      session_before_compact: () => { run.compacting = Date.now(); }, auto_compaction_start: () => { run.compacting = Date.now(); },
+      session_compact: () => { run.compacting = 0; run.compactions++; }, auto_compaction_end: () => { run.compacting = 0; },
+      session_clear: () => { run.clears++; }, mode_changed: () => { run.modes++; },
+      tool_approval_requested: () => { run.dialogs++; }, plan_review_requested: () => { run.dialogs++; },
+      tool_approval_resolved: () => { run.dialogs = Math.max(0, run.dialogs - 1); }, plan_review_resolved: () => { run.dialogs = Math.max(0, run.dialogs - 1); },
+      agent_view_changed: event => { run.viewChanged = ![event?.kind, event?.view, event?.agent?.kind].includes('main'); },
+    };
+    const onCommandEvent = pi.on.bind(pi) as (name: string, handler: (event: unknown, ctx?: ExtensionContext) => void) => void;
+    for (const [name, handler] of Object.entries(seeing)) onCommandEvent(name, (event, ctx) => {
+      if (!ctx || !fromSubagent(ctx)) handler(event);
+    });
     pi.on('before_agent_start', (event, ctx) => { if (!fromSubagent(ctx)) observeAdmission('before_agent_start', event); });
     pi.on('message_start', (event, ctx) => { if (!fromSubagent(ctx)) observeAdmission('message_start', event); });
     pi.on('message_end', (event, ctx) => {

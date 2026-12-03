@@ -7,9 +7,9 @@ import crypto from 'node:crypto';
 import { main } from '../src/cli.mjs';
 import { identity, laneOverview } from '../src/connections.mjs';
 import { acquireController, createCredential } from '../src/controller.mjs';
-import { readJson, Store, writeJson } from '../src/control.mjs';
-import { laneNotice, lanesStatus, NO_REPLY_MS, readRecovery, readSessionTail, RECOVERY_FILE, STOP_WAIT_MS } from '../src/lane-status.mjs';
-import { createLaneWatch, createWatchMachine, readNewWatchLines, stepWatchMachine, validateWatchSettings } from '../src/lane-watch.mjs';
+import { planStepText, readJson, Store, writeJson } from '../src/control.mjs';
+import { laneNotice, lanesStatus, NO_REPLY_MS, readRecovery, readSessionTail, RECOVERY_FILE, RECOVER_GAP_MS, STOP_WAIT_MS } from '../src/lane-status.mjs';
+import { createLaneWatch, createWatchMachine, readNewWatchLines, refundRecovery, stepWatchMachine, validateWatchSettings } from '../src/lane-watch.mjs';
 import { loadSetup } from '../src/setup.mjs';
 
 const quiet = { stdout: () => {}, stderr: () => {}, locate: async () => process.execPath, detect: async () => 'omp/18.7.0' };
@@ -60,9 +60,10 @@ test('the session tail: an unanswered ask is found, also after a restore ran it 
   assert.deepEqual(await tailOf(t, [user(T0), reply(T0 + 1000), start(T0 + 1100, 'ask', 'q'), result(T0 + 9000, 'q')]), { kind: 'wait', at: T0 + 9000 }, 'answered');
 });
 
-test('the session tail: a tool that is still running is never a stall, even when another tool of the same reply finished', async t => {
-  assert.equal(await tailOf(t, [user(T0), reply(T0 + 1000), start(T0 + 1100, 'bash', 'a')]), null);
-  assert.equal(await tailOf(t, [user(T0), reply(T0 + 1000), start(T0 + 1100, 'bash', 'a'), start(T0 + 1101, 'read', 'b'), result(T0 + 1300, 'b'), usage(T0 + 1400)]), null);
+test('the session tail keeps the start time of an open tool even when another tool finished', async t => {
+  const opened = { kind: 'tool', at: T0 + 1100 };
+  assert.deepEqual(await tailOf(t, [user(T0), reply(T0 + 1000), start(T0 + 1100, 'bash', 'a')]), opened);
+  assert.deepEqual(await tailOf(t, [user(T0), reply(T0 + 1000), start(T0 + 1100, 'bash', 'a'), start(T0 + 1200, 'read', 'b'), result(T0 + 1300, 'b'), usage(T0 + 1400)]), opened);
 });
 
 test('the session tail: a very large bookkeeping row after the ask does not hide it', async t => {
@@ -169,6 +170,11 @@ test('pots lane retry sends nothing while the limit runs or when the lane waits 
   assert.equal(await run(ready), 0);
   const [id] = await ready.loaded.store.ids();
   assert.equal((await readJson(ready.loaded.store.file('plans', id))).steps[0].prompt, 'continue');
+  const blocked = await lane(t, { events: [idle], rows: [user(now - 3 * HOUR), rateLimited(now - 2 * HOUR)] });
+  await blocked.loaded.store.requestCommand(crypto.randomUUID(), '/model test-model');
+  assert.equal(await run(blocked), 1);
+  assert.match(err.join(''), /model switch not verified; task not sent/);
+  assert.deepEqual(await blocked.loaded.store.ids(), []);
 });
 
 test('the watcher says stopped (not idle) after a model error, and says once when a lane waits for an answer or a message got no reply', () => {
@@ -231,7 +237,7 @@ test('the watcher stays quiet for a recent message, an answered one, or a tool t
   const now = T0 + HOUR;
   assert.deepEqual(await shownFor(t, { signal: 'busy', rows: [user(now - 60000)], now }), [], 'not old enough');
   assert.deepEqual(await shownFor(t, { signal: 'busy', rows: [user(T0), reply(T0 + 5000)], now }), [], 'answered');
-  assert.deepEqual(await shownFor(t, { signal: 'busy', rows: [user(T0), reply(T0 + 5000), start(T0 + 5100, 'bash', 'a')], now }), [], 'a test run is going');
+  assert.deepEqual(await shownFor(t, { signal: 'busy', rows: [user(now - 6 * MINUTE), reply(now - 6 * MINUTE + 100), start(now - 6 * MINUTE + 200, 'bash', 'a')], now }), [], 'a test run is going');
 });
 
 // ---- Automatic recovery ----------------------------------------------------------------
@@ -251,6 +257,30 @@ test('recovery of a lane that does not answer: one try after the timeout, at mos
   assert.deepEqual(step(T0 + NO_REPLY_MS + 30 * MINUTE), ['OWNERNEEDED3']);
   assert.deepEqual(step(T0 + NO_REPLY_MS + 40 * MINUTE), [], 'nothing more, ever, for this stall');
   assert.deepEqual(step(T0 + 10 * HOUR), []);
+});
+
+test('an open tool stays quiet past five minutes but can be recovered when its grace ends', () => {
+  const workGraceMs = 30 * MINUTE;
+  const step = stepper(createWatchMachine({ idleMs: 10000 }), { signal: busySignal, tail: { kind: 'tool', at: T0 }, workGraceMs });
+  assert.deepEqual(step(T0 + NO_REPLY_MS), []);
+  assert.deepEqual(step(T0 + workGraceMs - 1), []);
+  assert.deepEqual(step(T0 + workGraceMs), ['NOTRESPONDING', 'RECOVER1']);
+});
+
+test('measured child CPU activity buys time, but never beyond the grace', async t => {
+  const begin = Date.now(), clock = { t: begin }, f = await lane(t, { rows: [user(begin)] });
+  const calls = [], pid = process.pid, workGraceMs = 30 * MINUTE;
+  const watch = createLaneWatch({ root: f.state, sessionId: f.sessionId, sessionFile: f.session, now: () => clock.t,
+    readEvents: async () => [{ ...busy, time: begin, pid }], sampleCpu: async () => new Map([['worker', (clock.t - begin) * 10000]]),
+    settings: validateWatchSettings({ workGraceMs }), recover: async action => { calls.push(action); return { ok: false }; } });
+  watch.setChildPid(pid); await watch.start(); t.after(() => watch.stop());
+  for (const elapsed of [NO_REPLY_MS - 15000, NO_REPLY_MS, workGraceMs - 1]) {
+    clock.t = begin + elapsed;
+    await watch.tick();
+  }
+  assert.deepEqual(calls, []);
+  clock.t = begin + workGraceMs; await watch.tick();
+  assert.deepEqual(calls, ['restart']);
 });
 
 test('recovery of a stopped lane waits for the provider\'s retry time, or a fixed wait when none was given, and counts its tries the same way', () => {
@@ -293,16 +323,17 @@ test('the tries of a stall start again only after real progress, not after the i
   stepWatchMachine(m, { now: T0 + 10000, signal: idleSignal, tail: { kind: 'wait', at: T0 } });
   assert.equal(m.recover.count, 2, 'a restored lane that went idle with its message still unanswered');
   stepWatchMachine(m, { now: T0 + 20000, signal: { kind: 'busy', time: T0 + 15000, pid: 7 }, tail: null });
-  assert.equal(m.recover.count, 0, 'a reply or a running tool');
+  assert.equal(m.recover.count, 0, 'a reply');
 });
 
 // A lane watched by a real watcher over real files, with a fake recovery. Times follow the real clock, so lane list and status read the same files.
-async function recovered(t, { rows, recover, signal = 'idle' }) {
+async function recovered(t, { rows, recover, signal = 'idle', before }) {
   const begin = Date.now(), clock = { t: begin }, f = await lane(t, { rows });
+  await before?.(f);
   const watch = createLaneWatch({ root: f.state, sessionId: f.sessionId, sessionFile: f.session, now: () => clock.t, ompLogFolder: path.join(f.dir, 'nologs'), recover,
     settings: validateWatchSettings({ resultFolders: [path.join(f.dir, 'project')], idleMs: 2000 }) });
   await fs.writeFile(path.join(f.state, 'control', 'lane-events.jsonl'), JSON.stringify({ version: 1, seq: 1, time: begin + 1000, pid: process.pid, sessionId: f.sessionId, event: signal, reason: 'native_' + signal }) + '\n');
-  await watch.start(); clock.t = begin + 10000; await watch.tick(); await watch.stop();
+  await watch.start(); clock.t = begin + (signal === 'busy' ? NO_REPLY_MS : 0) + 10000; await watch.tick(); await watch.stop();
   return { f, lines: (await readNewWatchLines([f.row], { alive: () => true, now: () => clock.t })).lines.filter(line => !/ (BUSY|IDLE|GONE) /.test(line)) };
 }
 const longAgo = () => { const now = Date.now(); return [user(now - 3 * HOUR), rateLimited(now - 2 * HOUR)]; };
@@ -325,11 +356,39 @@ test('a recovery that throws is said so and still counts as a try; a watcher wit
   assert.ok(failing.lines.some(line => / ERROR reason=recover$/.test(line)), failing.lines.join('\n'));
   assert.equal(failing.lines.join('\n').includes('private detail'), false);
   assert.equal((await readRecovery(failing.f.state)).ok, false);
-  assert.match(await listed(failing.f), /, try 1 of 3, but that did not work\)$/);
+  assert.match(await listed(failing.f), /last automatic recovery: could not ask the lane to continue .*try 1 of 3\)$/);
+  const restart = await recovered(t, { rows: [user(Date.now() - HOUR)], signal: 'busy', recover: async () => ({ ok: false }) });
+  assert.match((await lanesStatus([restart.f.row])).lanes[0].recovery.text, /could not restart the lane and confirm/);
   const bare = await recovered(t, { rows: longAgo() });
   assert.equal(bare.lines.length, 1); assert.match(bare.lines[0], / STOPPED /);
   assert.equal(await readRecovery(bare.f.state), null);
   assert.equal((await lanesStatus([bare.f.row])).lanes[0].recovery, undefined);
+});
+
+test('a recovery held back by a waiting command is given back: no error line and no failed try on record', async t => {
+  const calls = [];
+  const { f, lines } = await recovered(t, { rows: longAgo(), recover: async action => { calls.push(action); return { ok: false, held: true }; } });
+  assert.deepEqual(calls, ['continue'], 'the watcher asked once');
+  assert.equal(lines.some(line => / ERROR /.test(line)), false, lines.join('\n'));
+  assert.equal(await readRecovery(f.state), null);
+  const m = createWatchMachine({ idleMs: 10000 });
+  m.recover.count = 2; refundRecovery(m); refundRecovery(m); refundRecovery(m);
+  assert.equal(m.recover.count, 0, 'a try is given back, never below none');
+});
+
+test('nothing is recovered while the lane works on a command it accepted', async t => {
+  const calls = [], id = crypto.randomUUID();
+  const accepted = async f => {
+    const now = Date.now();
+    await writeJson(path.join(f.state, 'control', `command-${id}.json`), { version: 2, id, sessionId: f.sessionId, command: '/compact', createdAt: now, seq: 1, expiresAt: now + HOUR }, true);
+    await writeJson(path.join(f.state, 'control', `command-${id}.receipt.json`), { version: 1, id, sessionId: f.sessionId, state: 'dispatching', updatedAt: now }, true);
+  };
+  const running = await recovered(t, { rows: longAgo(), recover: async action => { calls.push(action); return { ok: true }; }, before: accepted });
+  assert.deepEqual(calls, [], 'the lane is busy with a command, not stalled');
+  assert.equal(running.lines.some(line => / RECOVER /.test(line)), false);
+  const free = await recovered(t, { rows: longAgo(), recover: async action => { calls.push(action); return { ok: true }; } });
+  assert.deepEqual(calls, ['continue'], 'a lane with no command running is recovered as before');
+  assert.equal(free.lines.some(line => / RECOVER /.test(line)), true);
 });
 
 test('when the tries are used up the lane says the owner is needed, and the status gets a new event id', async t => {
@@ -342,12 +401,40 @@ test('when the tries are used up the lane says the owner is needed, and the stat
   assert.match(await listed(f), /not responding: .*\(automatic recovery stopped after 3 tries, the last at \S+ [ap]m \(the lane's local time\); the owner is needed\)$/);
 });
 
+test('an activation-only restore uses the remaining tries and asks the owner even without new busy events', async t => {
+  const begin = Date.now() - NO_REPLY_MS - 3 * RECOVER_GAP_MS, clock = { t: begin };
+  const f = await lane(t, { rows: [user(begin)], events: [] }), calls = [];
+  const append = rows => fs.appendFile(f.session, rows.map(row => JSON.stringify(row) + '\n').join(''));
+  const watch = createLaneWatch({ root: f.state, sessionId: f.sessionId, sessionFile: f.session, now: () => clock.t,
+    readEvents: async () => [{ ...busy, time: begin, pid: 4242 }, { ...idle, time: begin + NO_REPLY_MS, pid: process.pid }],
+    settings: validateWatchSettings(), sampleCpu: async () => new Map(), recover: async action => {
+      calls.push(action);
+      watch.setChildPid(process.pid, true);
+      await append([...restored(clock.t), reply(clock.t + 100, 'aborted')]);
+      return { ok: false };
+    } });
+  watch.setChildPid(4242); await watch.start(); t.after(() => watch.stop());
+  clock.t += NO_REPLY_MS;
+  await watch.tick();
+  clock.t += NO_REPLY_MS; await watch.tick();
+  assert.deepEqual(calls, ['restart'], 'the restored lane has the same spacing between tries');
+  for (let index = 1; index <= 3; index++) {
+    clock.t = begin + NO_REPLY_MS + index * RECOVER_GAP_MS;
+    await watch.tick();
+  }
+  assert.deepEqual(calls, ['restart', 'restart', 'restart']);
+  assert.match(await listed(f), /the owner is needed/);
+  assert.equal((await lanesStatus([f.row])).lanes[0].needsAttention, true);
+  await append([reply(++clock.t, 'stop')]); await watch.tick();
+  assert.doesNotMatch(await listed(f), /the owner is needed/);
+});
+
 // A lane started through `bridge start` with a fake OMP. `recover` is what the lane's watcher is given; `stops` lists the OMP processes it closed.
-async function started(t, { credential = true, args = [], launch } = {}) {
+async function started(t, { credential = true, args = [], launch, continueWaitMs = 1000 } = {}) {
   const f = await lane(t, { running: false }), specs = [], errors = [], run = { recover: undefined, stops: [], endFirst: () => {}, releases: [] };
   const controllerFile = path.join(f.dir, 'controller.json');
   await createCredential(controllerFile); await acquireController(new Store(f.loaded.store.config), controllerFile);
-  const deps = { ...quiet, stderr: text => errors.push(text), controllerFile: credential ? controllerFile : undefined, recoverPollMs: 10, restartWaitMs: 2000,
+  const deps = { ...quiet, stderr: text => errors.push(text), controllerFile: credential ? controllerFile : undefined, recoverPollMs: 10, restartWaitMs: 2000, continueWaitMs,
     lease: async () => ({ held: [], unknown: [] }),
     watch: async options => { run.recover = options.recover; return { status: 'running', setChildPid() {}, stop: async () => {} }; },
     launch: spec => {
@@ -355,7 +442,11 @@ async function started(t, { credential = true, args = [], launch } = {}) {
       if (launch) return launch(spec, run);
       return new Promise(resolve => {
         if (specs.length === 1) { run.endFirst = () => resolve(0); spec.onSpawn(4242, () => { run.stops.push(4242); resolve(1); return true; }); }
-        else fs.writeFile(f.loaded.lockFile, JSON.stringify({ version: 1, pid: process.pid })).then(() => { spec.onSpawn(4343, () => true); run.releases.push(() => resolve(0)); });
+        else fs.writeFile(f.loaded.lockFile, JSON.stringify({ version: 1, pid: process.pid, sessionId: f.sessionId }))
+          .then(() => {
+            const close = () => { void fs.unlink(f.loaded.lockFile).then(() => resolve(1)); return true; };
+            spec.onSpawn(process.pid, close); run.releases.push(() => resolve(0));
+          });
       });
     } };
   const finished = main(['start', f.state, '--confirm-offline', ...args], deps);
@@ -367,13 +458,52 @@ async function started(t, { credential = true, args = [], launch } = {}) {
 test('a lane that does not answer is closed (only the OMP it started), restored with its own limits, and asked to continue once', async t => {
   const s = await started(t, { args: ['--max-time', '2h', '--max-cost', '5'] });
   assert.match(s.errors.join('\n'), /Automatic recovery on:/);
-  assert.deepEqual(await s.run.recover('restart'), { ok: true });
+  const recovery = s.run.recover('restart');
+  const id = await queuedContinue(s.f);
+  await appendMessage(s.f, 'user', planStepText(id, 0, 'continue'));
+  assert.deepEqual(await recovery, { ok: true });
   assert.deepEqual(s.run.stops, [4242], 'the OMP this wrapper started, and nothing else');
   assert.equal(s.specs.length, 2);
   assert.deepEqual(s.specs[1].args.slice(s.specs[1].args.indexOf('--restore')), ['--restore', s.f.session, '--max-time', '2h', '--max-cost', '5']);
-  const [id, ...more] = await s.f.loaded.store.ids();
-  assert.equal(more.length, 0); assert.equal((await readJson(s.f.loaded.store.file('plans', id))).steps[0].prompt, 'continue');
+  assert.deepEqual(await s.f.loaded.store.ids(), [id]);
+  assert.equal((await readJson(s.f.loaded.store.file('plans', id))).steps[0].prompt, 'continue');
   assert.equal(await s.release(), 0);
+});
+
+async function queuedContinue(f, exclude) {
+  for (let i = 0; i < 200; i++) {
+    const id = (await f.loaded.store.ids()).find(id => id !== exclude);
+    if (id) return id;
+    await sleep(10);
+  }
+  assert.fail('No new continue task was queued');
+}
+const appendMessage = (f, role, content) => fs.appendFile(f.session, JSON.stringify(message(Date.now(), role, { content })) + '\n');
+
+test('a restore retries when only an old user turn, the activation and an assistant echo are saved', async t => {
+  const s = await started(t, { continueWaitMs: 350 });
+  await appendMessage(s.f, 'user', 'continue');
+  const first = s.run.recover('restart'), id = await queuedContinue(s.f);
+  await fs.appendFile(s.f.session, restored(Date.now()).map(row => JSON.stringify(row) + '\n').join(''));
+  await appendMessage(s.f, 'assistant', planStepText(id, 0, 'continue'));
+  assert.deepEqual(await first, { ok: false });
+  assert.equal(await s.f.loaded.store.cancelled(id), true);
+  const second = s.run.recover('restart'), newId = await queuedContinue(s.f, id);
+  await appendMessage(s.f, 'user', [{ type: 'text', text: planStepText(newId, 0, 'continue') }]);
+  assert.deepEqual(await second, { ok: true });
+  assert.equal(s.specs.length, 3);
+  assert.equal(await s.release(), 0);
+});
+
+test('no restore or continue is started if the closed lane still has tools running', async t => {
+  const s = await started(t, { launch: spec => new Promise(resolve => {
+    spec.onSpawn(4242, async () => { resolve(1); await sleep(20); return false; });
+  }) });
+  assert.deepEqual(await s.run.recover('restart'), { ok: false });
+  assert.equal(await s.finished, 1);
+  assert.equal(s.specs.length, 1);
+  assert.match(s.errors.join('\n'), /Could not confirm that the lane and its tools closed/);
+  assert.deepEqual(await s.f.loaded.store.ids(), []);
 });
 
 test('an OMP that ends by itself or that the owner closed is never restored, and no restart is claimed when there is no OMP to close', async t => {

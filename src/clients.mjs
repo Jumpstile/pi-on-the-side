@@ -473,14 +473,14 @@ async function releaseClaude(ctx, exe) {
 }
 
 async function releaseDesktop(ctx) {
-  if (!isAbsolutePath(ctx.deps.env.APPDATA)) return;
-  const file = desktopFile(ctx);
-  let entry;
-  try { ({ entry } = await readDesktop(file)); } catch { return unreadable(ctx, CD, 'connection', file); }
-  if (!isObject(entry) || !isObject(entry.env) || entry.env.OMP_BRIDGE_CONTROLLER !== ctx.options.credentialFile) return;
-  const wrote = { command: ctx.options.nodeExecutable, args: launchArgs(ctx), env: environment(ctx, true) };
-  if (!sameValue(entry, wrote)) return stillHolds(ctx, CD, file, 'it is not exactly what Setup wrote');
-  return configureClaudeDesktop(ctx, false);
+  for (const [index, file] of (await claudeSettingsFiles(ctx.deps)).entries()) {
+    let entry;
+    try { ({ entry } = await readDesktop(file)); } catch { unreadable(ctx, CD, 'connection', file); continue; }
+    if (!isObject(entry) || !isObject(entry.env) || entry.env.OMP_BRIDGE_CONTROLLER !== ctx.options.credentialFile) continue;
+    const wrote = { command: ctx.options.nodeExecutable, args: launchArgs(ctx), env: environment(ctx, true) };
+    if (!sameValue(entry, wrote)) { stillHolds(ctx, CD, file, 'it is not exactly what Setup wrote'); continue; }
+    await configureClaudeDesktop(ctx, false, file, index);
+  }
 }
 
 // ------------------------------------------------------------------ Claude skill
@@ -510,8 +510,26 @@ async function configureSkill(ctx) {
 
 // ---------------------------------------------------------------- Claude Desktop (JSON)
 
-// Claude Desktop documents local MCP servers in %APPDATA%\Claude\claude_desktop_config.json under mcpServers; it reads them when it starts.
-const desktopFile = ctx => path.join(ctx.deps.env.APPDATA, 'Claude', 'claude_desktop_config.json');
+// Claude Desktop documents local MCP servers in claude_desktop_config.json under mcpServers; it reads them when it starts. The file is in the
+// folder the app really keeps its data in, which is not always %APPDATA%\Claude: the Store version uses %LOCALAPPDATA%\Claude-Data\claude_<id>.
+// Every live folder is used, most certain first: the --user-data-dir of the running app (claudeDataDirs), the Store folders, then %APPDATA%\Claude.
+// A folder that is not there is skipped, so none is ever created.
+export async function claudeSettingsFiles({ env, claudeDataDirs }) {
+  const found = [], add = dir => { const full = path.resolve(dir); if (!found.some(known => known.toLowerCase() === full.toLowerCase())) found.push(full); };
+  let live = [];
+  try { live = (await claudeDataDirs?.()) ?? []; } catch { /* the process list could not be read: the folders below still count */ }
+  const roots = [env?.LOCALAPPDATA, env?.APPDATA].filter(isAbsolutePath); // a folder named by a running program counts only inside the user's own app-data folders
+  for (const dir of live) if (isAbsolutePath(dir) && roots.some(root => inside(dir, root)) && await dirState(dir) !== 'absent') add(dir);
+  if (isAbsolutePath(env?.LOCALAPPDATA)) {
+    const store = path.join(env.LOCALAPPDATA, 'Claude-Data');
+    for (const name of (await fs.readdir(store).catch(() => [])).sort()) {
+      const dir = path.join(store, name), has = file => fs.lstat(path.join(dir, file)).then(() => true, () => false);
+      if (/^claude_/i.test(name) && (await has('config.json') || await has('Local State'))) add(dir);
+    }
+  }
+  if (isAbsolutePath(env?.APPDATA) && await dirState(path.join(env.APPDATA, 'Claude')) !== 'absent') add(path.join(env.APPDATA, 'Claude'));
+  return found.map(dir => path.join(dir, 'claude_desktop_config.json'));
+}
 async function readDesktop(file) {
   const bytes = await readBytes(file);
   const { value } = bytes === null ? { value: {} } : parseJson(bytes);
@@ -520,8 +538,9 @@ async function readDesktop(file) {
 }
 const desktopText = value => Buffer.from(JSON.stringify(value, null, 2) + '\n');
 
-async function configureClaudeDesktop(ctx, director) {
-  const file = desktopFile(ctx), desired = { command: ctx.options.nodeExecutable, args: launchArgs(ctx), env: environment(ctx, director) };
+// One backup record name per file: the first keeps the name earlier releases used.
+async function configureClaudeDesktop(ctx, director, file, index = 0) {
+  const desired = { command: ctx.options.nodeExecutable, args: launchArgs(ctx), env: environment(ctx, director) };
   let current;
   try { current = await readDesktop(file); } catch { return unreadable(ctx, CD, 'connection', file); }
   const verdict = decide(current.entry, desired, ctx);
@@ -529,7 +548,7 @@ async function configureClaudeDesktop(ctx, director) {
   if (verdict === 'equal') { ctx.owned.push({ kind: 'claude-desktop', file }); return registered(ctx, CD, 'already-configured', director, file); }
   const previous = verdict === 'ours' ? current.entry : null;
   try {
-    await changeFile(ctx, 'claude-desktop-connection', file, { existed: current.existed, previous },
+    await changeFile(ctx, index ? 'claude-desktop-connection-' + (index + 1) : 'claude-desktop-connection', file, { existed: current.existed, previous },
       desktopText({ ...current.value, mcpServers: { ...current.value.mcpServers, [SERVER_NAME]: desired } }),
       { type: 'desktop', existed: current.existed, previous, added: desired },
       async () => { const now = await readBytes(file); return now === null ? current.bytes === null : current.bytes !== null && now.equals(current.bytes); });
@@ -631,12 +650,11 @@ export async function configureAssistants(options, deps) {
   };
 
   const exe = wantClaude ? await find(['claude.exe', 'claude']) : null;
-  const appData = wantClaude && isAbsolutePath(ctx.deps.env.APPDATA) ? ctx.deps.env.APPDATA : null;
-  const desktop = appData ? await dirState(path.join(appData, 'Claude')) : 'absent';
+  const desktops = wantClaude ? await claudeSettingsFiles(ctx.deps) : [];
   const codexFolder = wantChat ? await dirState(codexHome(ctx.deps)) : 'absent';
   const codexExe = wantChat && codexFolder === 'absent' ? await find(['codex.exe', 'codex']) : null;
   const present = { code: exe !== null, codex: codexFolder !== 'absent' || codexExe !== null };
-  const none = !present.code && !present.codex && desktop === 'absent';
+  const none = !present.code && !present.codex && desktops.length === 0;
 
   const guard = async (client, what, work) => {
     try { return await work(); } catch { failedItem(ctx, client, what); return null; }
@@ -649,7 +667,7 @@ export async function configureAssistants(options, deps) {
     let had = true;
     try {
       if (client === CX) { const bytes = await readBytes(path.join(codexHome(ctx.deps), 'config.toml')); had = bytes !== null && bytes.toString('utf8').includes(SERVER_NAME); }
-      else had = (await readDesktop(desktopFile(ctx))).entry !== undefined;
+      else had = (await Promise.all(desktops.map(async file => (await readDesktop(file)).entry !== undefined))).some(Boolean);
     } catch { /* unreadable: it is left alone either way */ }
     item(ctx, client, 'connection', 'left-as-is', client + (had ? ' was left as it is' : ' was not connected this time') + ', because Claude Code could not be connected and may still be the directing assistant. Fix Claude Code first, then run pots install again.');
   };
@@ -683,10 +701,11 @@ export async function configureAssistants(options, deps) {
   }
   const connected = client => ctx.items.some(row => row.client === client && row.what === 'connection' && ['configured', 'updated', 'already-configured'].includes(row.status));
   // Roles follow who is really connected, so an assistant that already has write access keeps it until another one is connected.
-  if (wantClaude && desktop !== 'absent') {
+  if (wantClaude && desktops.length) {
     const first = { items: ctx.items.length, owned: ctx.owned.length, needsYou: ctx.needsYou.length };
-    if (ccUnknown) await leaveAsIs(CD);
-    else await guard(CD, 'connection', () => configureClaudeDesktop(ctx, claudeCode === null && !ccHolds && !connected(CX)));
+    for (const [index, file] of desktops.entries()) {
+      if (ccUnknown) { if (index === 0) await leaveAsIs(CD); } else await guard(CD, 'connection', () => configureClaudeDesktop(ctx, claudeCode === null && !ccHolds && !connected(CX), file, index));
+    }
     for (const list of ['items', 'owned', 'needsYou']) ctx[list].splice(desktopSlot[list], 0, ...ctx[list].splice(first[list]));
   }
   const director = claudeCode !== null || ccHolds ? 'code' : connected(CX) ? 'codex' : null;

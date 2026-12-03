@@ -6,23 +6,26 @@ import { CANCEL_NOTE, diagnostic, exists, FIXED, loadSetup, MESSAGES } from './s
 import { isOmpVersion } from './host.mjs';
 import { lanesStatus, LANE_ERRORS, requireModelProven, startLaneTask } from './lane-status.mjs';
 import { refreshCoordinatorHeartbeat } from './coordinator-heartbeat.mjs';
+import { COMMAND_IN_TASK, say } from './commands.mjs';
+import { cancelTicket, sendCommand, ticketRow } from './lane-command.mjs';
 import { readNewWatchLines, WATCH_ERRORS } from './lane-watch.mjs';
 
 // Optional local stdio MCP adapter over the same validated core. Trust boundary:
 // the client (a desktop assistant) may only read explicitly registered setups'
-// receipts, add finite one-prompt plans and cancel future steps. It cannot pick
+// receipts, add finite one-prompt plans, send commands from the fixed allow-list of OMP commands (never as text for the model) and
+// cancel future steps and commands that have not started. It cannot pick
 // an unregistered session, path, continuation, deadline, review, recovery or launch. Nothing
 // here listens on a network or starts OMP. A local controller capability file
 // is read only at the write boundary; it is never exposed as a tool argument.
 const PROTOCOL_VERSION = '2025-06-18';
-const SERVER_INFO = Object.freeze({ name: 'omp-session-bridge', version: '1.0.14' });
+const SERVER_INFO = Object.freeze({ name: 'omp-session-bridge', version: '1.0.15' });
 const MAX_FRAME = 64 * 1024;
 const MAX_PENDING = 16;
 const MAX_RETAINED = MAX_PENDING * MAX_FRAME;
 const INSTRUCTIONS = 'Pi on the Side! lets your AI assistant control multiple OMP sessions over a local connection. Designed across OMP versions; compatibility problems are bugs to fix, though not every release has been tested. Choose a project, send an approved task, check progress and cancel before OMP accepts it. Work may continue during a temporary assistant disconnection only while OMP and its provider remain available. Receipts are observations, not proof; work that did not complete is never replayed automatically.';
 const ENDED = 'That task already ended, so there is nothing to cancel.';
 const NOT_FOUND = 'That task could not be found to cancel.';
-const ALLOWED = new Set([...FIXED, ...CONNECTION_ERRORS, ...CONTROLLER_ERRORS, ...LANE_ERRORS, ...WATCH_ERRORS, ...ASK_ERRORS, 'invalid coordinator heartbeat', 'unknown plan id', ENDED, NOT_FOUND, 'plan id already used for different content', 'receipt not recognized', 'plan not recognized']);
+const ALLOWED = new Set([...FIXED, ...CONNECTION_ERRORS, ...CONTROLLER_ERRORS, ...LANE_ERRORS, ...WATCH_ERRORS, ...ASK_ERRORS, COMMAND_IN_TASK, 'invalid coordinator heartbeat', 'unknown plan id', ENDED, NOT_FOUND, 'plan id already used for different content', 'receipt not recognized', 'plan not recognized']);
 const fail = message => { throw new Error(message); };
 
 const ID = { type: 'string', pattern: UUID.source, description: 'Lowercase UUID of the plan.' };
@@ -52,6 +55,11 @@ export const TOOLS = Object.freeze([
   { name: 'bridge_cancel', title: 'Cancel future work',
     description: "Cancel future bridge steps before they start. This cannot stop work OMP has accepted; use OMP's own controls for that.",
     inputSchema: closed({ id: ID }, ['id']), annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false } },
+  { name: 'bridge_command', title: 'Send an OMP command to a lane',
+    description: 'Send one OMP command that starts with a slash (for example "/compact") to the selected lane, check one by its id, or cancel one that has not started. Only commands on the fixed allow-list are accepted; anything else is refused with the reason, and plain text is never sent as a command. The command is saved at once even when the lane is busy, runs in the order sent, and the reply carries its status: waiting, running, done, refused, failed, cancelled or timed out, with a plain reason. Provide a fresh id; sending the same id and command again returns the same ticket. Requires the existing controller capability to send or cancel.',
+    inputSchema: closed({ id: ID, command: { type: 'string', minLength: 2, maxLength: 4096, pattern: '^/', description: 'One line, for example "/compact" or "/effort high". No control characters.' },
+      cancel: { type: 'boolean', const: true, description: 'Cancel the command with this id if it has not started.' } }, ['id']),
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false } },
   { name: 'bridge_ask_read', title: 'Read a lane question',
     description: 'Read the question an OMP lane is waiting on (its Ask box): the id, the form HTML and the named controls with their options. "pending" is null when the lane asks nothing. "receipt" is the lane\'s record of the last question it finished and who answered it.',
     inputSchema: closed(), annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false } },
@@ -60,7 +68,7 @@ export const TOOLS = Object.freeze([
     inputSchema: closed({ id: ID, answer: { type: 'object', description: 'Control name mapped to its answer, for example {"color":"blue","notes":"free text"}.', additionalProperties: { oneOf: [{ type: 'string' }, { type: 'number' }, { type: 'boolean' }, { type: 'array', items: { type: 'string' } }] } } }, ['id', 'answer']),
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false } },
 ]);
-const SIGNATURES = new Map([['bridge_status', ''], ['bridge_lanes_status', ''], ['bridge_lane_watch_lines', ''], ['bridge_coordinator_heartbeat', ''], ['bridge_enqueue', ['id,prompt', 'id,model,prompt']], ['bridge_receipt', 'id'], ['bridge_cancel', 'id'], ['bridge_ask_read', ''], ['bridge_ask_answer', 'answer,id']]);
+const SIGNATURES = new Map([['bridge_status', ''], ['bridge_lanes_status', ''], ['bridge_lane_watch_lines', ''], ['bridge_coordinator_heartbeat', ''], ['bridge_enqueue', ['id,prompt', 'id,model,prompt']], ['bridge_receipt', 'id'], ['bridge_cancel', 'id'], ['bridge_command', ['command,id', 'id', 'cancel,id']], ['bridge_ask_read', ''], ['bridge_ask_answer', 'answer,id']]);
 const single = (id, sessionId, prompt, expiresAt) => ({ version: 1, id, sessionId, expiresAt, steps: [{ prompt, continueAfterEnd: false }] });
 
 // Schema enforcement happens before any state access; prompt rules are the core's.
@@ -68,6 +76,8 @@ function argumentsFor(name, value = {}) {
   if (!value || typeof value !== 'object' || Array.isArray(value) || ![SIGNATURES.get(name)].flat().includes(Object.keys(value).filter(key => key !== 'connection').sort().join())) return null;
   if ('model' in value && !isModelSelector(value.model)) return null;
   if ('connection' in value && (typeof value.connection !== 'string' || !NAME.test(value.connection))) return null;
+  if ('command' in value && (typeof value.command !== 'string' || value.command.length < 2 || value.command.length > 4096)) return null;
+  if ('cancel' in value && value.cancel !== true) return null;
   if (['bridge_lanes_status', 'bridge_lane_watch_lines'].includes(name) && 'connection' in value) return null;
   if ('id' in value && (typeof value.id !== 'string' || !UUID.test(value.id))) return null;
   if ('prompt' in value) {
@@ -265,6 +275,20 @@ export function createServer({ stateRoot, controllerFile, now = Date.now, modelT
         enqueue: async () => { queued = await withController(loaded.store, controllerFile, () => OPERATIONS.bridge_enqueue(loaded, { id: args.id, prompt: args.prompt }, now)); return args.id; } });
       if (!started.started) fail('model switch not verified; task not sent');
       return { ...queued, model: { requested: started.model.requested, resolved: started.model.resolved ?? null, actual: started.model.actual ?? null, state: 'verified' } };
+    }
+    if (name === 'bridge_command') {
+      const { id, command, cancel } = args, lane = args.connection ?? 'default', store = loaded.store;
+      const words = row => ({ id: row.id, command: row.command, status: row.status, reason: say(row.reason, { cmd: row.command, lane }), details: { state: row.state, ...(row.observation ? { observation: row.observation } : {}) } });
+      const unknown = { id, status: 'unknown', reason: say('no-command', { lane }) };
+      if (cancel) {
+        const result = await cancelTicket(store, id, controllerFile);
+        return result.found ? { ...words(result.row), reason: say(result.cancelled ? 'cancelled' : 'cancel-too-late', { cmd: result.row.command, lane }) } : unknown;
+      }
+      if (command === undefined) { const row = await ticketRow(store, id); return row ? words(row) : unknown; }
+      const sent = await sendCommand(store, command, { controllerFile, id });
+      if (!sent.sent) return { id, ...(sent.cmd ? { command: sent.cmd } : {}), status: 'refused', reason: say(sent.key, { cmd: sent.cmd, lane }) };
+      const row = await ticketRow(store, id);
+      return { ...words(row), ...(sent.duplicate ? { duplicate: true } : { reason: say(sent.busy ? 'saved-busy' : 'saved', { cmd: sent.cmd, lane }) }) };
     }
     if (name === 'bridge_ask_answer') {
       await withController(loaded.store, controllerFile, () => OPERATIONS[name](loaded, args, now));

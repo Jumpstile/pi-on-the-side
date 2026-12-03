@@ -690,6 +690,15 @@ test('managed start keeps and launches the current version when the check fails 
   assert.match(deferred.err, /deferred/);
   assert.equal(w.launches.length, 2);
   assert.deepEqual(await w.pointer(), { version: 1, current: '0.1.0', previous: null });
+  await fs.unlink(path.join(w.root, 'activate.lock'));
+  // A well-formed bundle can still contain code that will not start.
+  const broken = await bundle('0.3.0', files => { files.set('bin/bridge.mjs', Buffer.from('throw new Error("broken release");\n')); });
+  const failed = await w.call(['start', w.state, '--confirm-offline'], { gh: fakeGh([release('0.3.0', broken)], { '0.3.0': broken }).gh, ...w.managed });
+  assert.equal(failed.code, 0, failed.err);
+  assert.match(failed.err, /stage-failed/);
+  assert.equal(w.launches.length, 3);
+  assert.deepEqual(await w.pointer(), { version: 1, current: '0.1.0', previous: null });
+  assert.equal(await exists(path.join(w.root, 'versions', '0.3.0')), false);
   // Source-checkout start never contacts GitHub.
   assert.equal((await w.call(['start', w.state], { gh: offline })).code, 0);
 });

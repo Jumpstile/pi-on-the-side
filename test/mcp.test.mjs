@@ -10,7 +10,7 @@ import { PassThrough, Writable } from 'node:stream';
 import { main } from '../src/cli.mjs';
 import { createServer, serve } from '../src/mcp.mjs';
 import { createCredential, acquireController } from '../src/controller.mjs';
-import { Store, readJson } from '../src/control.mjs';
+import { Store, readJson, writeJson } from '../src/control.mjs';
 import { MESSAGES } from '../src/setup.mjs';
 const FIXTURE_HOST = 'omp/1.2.3';
 import { formatWatchLine } from '../src/lane-watch.mjs';
@@ -26,7 +26,7 @@ const PLAN = 'aaaaaaaa-1111-4111-8111-111111111111';
 const PLAN2 = 'bbbbbbbb-2222-4222-8222-222222222222';
 const INIT = Object.freeze({ protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'fixture', version: '0' } });
 const SECRET = 'S3NT1N3L-private-prompt';
-const TOOLS = ['bridge_status', 'bridge_lanes_status', 'bridge_lane_watch_lines', 'bridge_coordinator_heartbeat', 'bridge_enqueue', 'bridge_receipt', 'bridge_cancel', 'bridge_ask_read', 'bridge_ask_answer'];
+const TOOLS = ['bridge_status', 'bridge_lanes_status', 'bridge_lane_watch_lines', 'bridge_coordinator_heartbeat', 'bridge_enqueue', 'bridge_receipt', 'bridge_cancel', 'bridge_command', 'bridge_ask_read', 'bridge_ask_answer'];
 
 async function fixture(t) {
   const base = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'omp bridge mcp ')));
@@ -806,4 +806,43 @@ test('stdio child process without a configured state root serves protocol but re
   assert.equal(await c.exited, 0);
   assert.match(c.output().stderr, /omp-session-bridge mcp: bridge state not configured/);
   assert.deepEqual(exposed(f, c.output().stdout + c.output().stderr), []);
+});
+
+test('bridge_command saves a command in the lane\'s plain words, returns the same ticket for a repeat, and can check and cancel it', async t => {
+  const f = await fixture(t); await f.ready();
+  const id = crypto.randomUUID();
+  const sent = ok(await f.call('bridge_command', { id, command: '/compact' }));
+  assert.deepEqual([sent.id, sent.command, sent.status, sent.details.state], [id, '/compact', 'waiting', 'queued']);
+  assert.equal(sent.reason, 'Lane default: /compact was saved and will run in order.');
+  const again = ok(await f.call('bridge_command', { id, command: '/compact' }));
+  assert.equal(again.duplicate, true); assert.equal((await new Store(await readJson(path.join(f.state, 'config.json'))).commandTickets()).length, 1);
+  const other = ok(await f.call('bridge_command', { id, command: '/effort high' }));
+  assert.deepEqual([other.status, other.reason], ['refused', 'That id was already used for another command.']);
+  assert.equal(ok(await f.call('bridge_command', { id })).status, 'waiting');
+  const cancelled = ok(await f.call('bridge_command', { id, cancel: true }));
+  assert.deepEqual([cancelled.status, cancelled.reason], ['cancelled', 'Cancelled. It will not run.']);
+  assert.equal(ok(await f.call('bridge_command', { id: crypto.randomUUID() })).status, 'unknown');
+  for (const [command, pattern] of [['/model', /opens a menu/], ['please compact', /plain text is never sent as a command/], ['/new', /would start or switch the OMP session/]]) {
+    const refused = ok(await f.call('bridge_command', { id: crypto.randomUUID(), command }));
+    assert.equal(refused.status, 'refused', command); assert.match(refused.reason, pattern, command);
+  }
+  assert.equal((await new Store(await readJson(path.join(f.state, 'config.json'))).commandTickets({ finished: true })).length, 1, 'a refused command saves nothing');
+  for (const bad of [{ id, command: '/compact', cancel: true }, { id, command: 'x' }, { id, command: '/' + 'x'.repeat(4100) }, { id, cancel: false }])
+    assert.equal(protocolError(await f.call('bridge_command', bad), -32602), 'Invalid params');
+  const store = new Store(await readJson(path.join(f.state, 'config.json'))), partial = crypto.randomUUID();
+  await writeJson(store.commandFile(partial), { version: 1, id: partial, sessionId: store.config.sessionId, command: '/compact', createdAt: Date.now() }, true);
+  const retry = ok(await f.call('bridge_command', { id: partial, command: '/compact' }));
+  assert.equal(retry.status, 'refused');
+  assert.match(retry.reason, /not saved all the way/);
+});
+
+test('bridge_command needs the controller to send or cancel, and a saved command stays readable without it', async t => {
+  const f = await fixture(t), id = crypto.randomUUID();
+  const sender = createServer({ stateRoot: f.state, controllerFile: f.controllerFile, now: () => NOW }), reader = createServer({ stateRoot: f.state, now: () => NOW });
+  const send = (server, args) => server.handle(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'bridge_command', arguments: args } }));
+  for (const server of [sender, reader]) { await server.handle(JSON.stringify({ jsonrpc: '2.0', id: 0, method: 'initialize', params: INIT })); await notify(server, 'notifications/initialized'); }
+  assert.equal(toolError(await send(reader, { id, command: '/compact' })), 'controller credential required');
+  assert.equal(ok(await send(sender, { id, command: '/compact' })).status, 'waiting');
+  assert.equal(toolError(await send(reader, { id, cancel: true })), 'controller credential required');
+  assert.equal(ok(await send(reader, { id })).status, 'waiting');
 });

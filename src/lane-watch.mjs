@@ -1,7 +1,7 @@
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { acquireLock, plain, readJson, unlinkRetry, writeJson } from './control.mjs';
+import { acquireLock, commandRunning, plain, readJson, unlinkRetry, writeJson } from './control.mjs';
 import { laneNotice, MAX_RECOVERIES, NO_REPLY_MS, noticeWords, readLaneEvents, readSessionTail, RECOVER_GAP_MS, RECOVERY_FILE, STOP_WAIT_MS } from './lane-status.mjs';
 
 // Lane watcher: tells a coordinator, within seconds and with zero network and
@@ -29,7 +29,7 @@ const QUIET_KINDS = new Set(['START', 'STOP']);
 export const WATCH_LIMITS = Object.freeze({ minPollMs: 1000, maxPollMs: 60000, minIdleMs: 2000, maxIdleMs: 600000, logBytes: 65536,
   settleMs: 2000, fallbackAfterMs: 30000, fallbackQuietMs: 15000, maxFolders: 4, maxFiles: 4, maxEntries: 2000, outputLines: 100,
   stateHeartbeatMs: 15000, logTailBytes: 65536, pending: 64 });
-export const WATCH_DEFAULTS = Object.freeze({ version: 1, enabled: true, pollMs: 5000, idleMs: 8000,
+export const WATCH_DEFAULTS = Object.freeze({ version: 1, enabled: true, pollMs: 5000, idleMs: 8000, workGraceMs: 30 * 60000,
   resultFiles: Object.freeze(['RESULT.md', 'HASHES.json']), resultFolders: Object.freeze([]) });
 export const WATCH_ERRORS = Object.freeze(['invalid lane watch settings', 'invalid lane watch line', 'lane watch records differ; inspect locally']);
 
@@ -73,7 +73,7 @@ export function parseWatchLine(line) {
 }
 
 // ---- Settings ----------------------------------------------------------------
-const SETTING_KEYS = ['version', 'enabled', 'pollMs', 'idleMs', 'resultFiles', 'resultFolders'];
+const SETTING_KEYS = ['version', 'enabled', 'pollMs', 'idleMs', 'workGraceMs', 'resultFiles', 'resultFolders'];
 export function validateWatchSettings(value) {
   if (value === undefined) return { ...WATCH_DEFAULTS, resultFiles: [...WATCH_DEFAULTS.resultFiles], resultFolders: [] };
   if (!value || typeof value !== 'object' || Array.isArray(value) || Object.keys(value).some(key => !SETTING_KEYS.includes(key))) fail(WATCH_ERRORS[0]);
@@ -81,12 +81,13 @@ export function validateWatchSettings(value) {
   const ok = merged.version === 1 && typeof merged.enabled === 'boolean' &&
     Number.isSafeInteger(merged.pollMs) && merged.pollMs >= WATCH_LIMITS.minPollMs && merged.pollMs <= WATCH_LIMITS.maxPollMs &&
     Number.isSafeInteger(merged.idleMs) && merged.idleMs >= WATCH_LIMITS.minIdleMs && merged.idleMs <= WATCH_LIMITS.maxIdleMs &&
+    Number.isSafeInteger(merged.workGraceMs) && merged.workGraceMs > NO_REPLY_MS && merged.workGraceMs <= 2 * 3600000 &&
     Array.isArray(merged.resultFiles) && merged.resultFiles.length >= 1 && merged.resultFiles.length <= WATCH_LIMITS.maxFiles &&
     merged.resultFiles.every(name => typeof name === 'string' && FILE_NAME.test(name)) &&
     new Set(merged.resultFiles.map(name => name.toLowerCase())).size === merged.resultFiles.length &&
     Array.isArray(merged.resultFolders) && merged.resultFolders.length <= WATCH_LIMITS.maxFolders && merged.resultFolders.every(absolute);
   if (!ok) fail(WATCH_ERRORS[0]);
-  return { version: 1, enabled: merged.enabled, pollMs: merged.pollMs, idleMs: merged.idleMs, resultFiles: [...merged.resultFiles], resultFolders: [...merged.resultFolders] };
+  return { ...merged, resultFiles: [...merged.resultFiles], resultFolders: [...merged.resultFolders] };
 }
 const controlFolder = root => path.join(root, 'control');
 export async function readWatchSettings(root) {
@@ -115,7 +116,8 @@ export function createWatchMachine({ idleMs }) {
 }
 // `tail` is what the saved session shows (readSessionTail: an object, or null for nothing to tell); undefined when it could not be read, which changes nothing.
 // `canAct`: this lane may be recovered by itself; `quietSince`: when the saved session last grew.
-export function stepWatchMachine(m, { now, signal = null, src = 'events', alive = true, goneReason = 'lost', code, pid, results = null, tail, canAct = false, quietSince }) {
+export function stepWatchMachine(m, { now, signal = null, src = 'events', alive = true, goneReason = 'lost', code, pid, results = null, tail, canAct = false,
+  quietSince, workGraceMs = WATCH_DEFAULTS.workGraceMs, cpuWorking = false }) {
   const out = [];
   if (m.phase === 'gone') return out;
   if (signal) { m.pid = signal.pid ?? pid ?? m.pid; m.src = src; } else if (pid) m.pid ??= pid;
@@ -140,19 +142,21 @@ export function stepWatchMachine(m, { now, signal = null, src = 'events', alive 
   }
   if (alive && m.phase === 'busy' && tail !== undefined) {
     // Busy, but waiting for a person's answer to a question, or a message that nothing has answered for too long. Said once per question or message.
-    const notice = laneNotice(true, tail, now), key = notice ? `${notice.kind}:${notice.since}` : null;
+    const notice = cpuWorking && now - (tail?.at ?? now) < workGraceMs && tail?.kind !== 'ask'
+      ? null : laneNotice(true, tail, now, workGraceMs);
+    const key = notice ? `${notice.kind}:${notice.since}` : null;
     if (notice && key !== m.noticeKey) out.push({ kind: notice.kind === 'question' ? 'QUESTION' : 'NOTRESPONDING', fields: { pid: m.pid, since: iso(notice.since) } });
     m.noticeKey = key; m.flag = notice ? (notice.kind === 'question' ? 'waiting_for_answer' : 'not_responding') : null; m.stallSince = notice?.since ?? null;
-    if (tail === null) m.recover.count = 0; // a reply or a running tool: the lane works again
+    if (tail === null) m.recover.count = 0; // a reply, not simply a tool that has not finished
   }
-  // Recovery by itself, only for a lane that stopped on a model error (once its wait is over) or does not answer (and whose saved session has not grown for NO_REPLY_MS);
+  // Recover only a stopped lane whose wait is over, or a lane that has stopped answering.
   // never for a question (nothing safe answers it). At most MAX_RECOVERIES per stall, RECOVER_GAP_MS apart; after that only the owner line, once per stall.
   const stall = !alive || !canAct ? null : m.flag === 'stopped_by_error' && m.stop ? { action: 'continue', since: m.stop.since, due: m.stop.retryAt ?? m.stop.since + STOP_WAIT_MS }
     : m.flag === 'not_responding' ? { action: 'restart', since: m.stallSince, due: Math.max(m.stallSince, quietSince ?? 0) + NO_REPLY_MS } : null;
   if (stall && now >= stall.due && now - m.recover.lastAt >= RECOVER_GAP_MS) {
-    const r = m.recover, key = stall.action + stall.since;
+    const r = m.recover;
     if (r.count < MAX_RECOVERIES) { r.count++; r.lastAt = now; out.push({ kind: 'RECOVER', fields: { action: stall.action, count: r.count, since: iso(stall.since) } }); }
-    else if (r.ownerKey !== key) { r.ownerKey = key; out.push({ kind: 'OWNERNEEDED', fields: { action: stall.action, count: r.count, since: iso(stall.since) } }); }
+    else if (r.ownerKey === null) { r.ownerKey = stall.since; out.push({ kind: 'OWNERNEEDED', fields: { action: stall.action, count: r.count, since: iso(stall.since) } }); }
   }
   if (results) {
     for (const row of results) {
@@ -169,6 +173,8 @@ export function stepWatchMachine(m, { now, signal = null, src = 'events', alive 
   }
   return out;
 }
+// A recovery that was held back (a command or model change is waiting) is not a failed try: the lane's watcher gives it back.
+export function refundRecovery(m) { if (m.recover.count > 0) m.recover.count--; }
 const STATE_NAMES = { new: 'not_seen_yet', busy: 'busy', ending: 'ending', idle: 'idle', gone: 'gone', stopped_by_error: 'stopped_by_error', waiting_for_answer: 'waiting_for_answer', not_responding: 'not_responding' };
 
 // ---- Result files --------------------------------------------------------------
@@ -329,11 +335,13 @@ export async function readWatchState(root) {
 // ---- The watcher (runs inside `bridge start`) ------------------------------------------
 // `recover` (optional, given only by a lane that holds the means to recover itself): async action ('continue' | 'restart') => { ok }. Without it the watcher only reports.
 export function createLaneWatch({ root, sessionId, sessionFile, settings, now = Date.now, readEvents = readLaneEvents, ompLogFolder = defaultOmpLogFolder(),
-  watcherPid = process.pid, setTimer = setTimeout, clearTimer = clearTimeout, recover }) {
+  watcherPid = process.pid, setTimer = setTimeout, clearTimer = clearTimeout, recover, sampleCpu }) {
   const directory = controlFolder(root), folders = settings.resultFolders;
   const startedAt = now(), machine = createWatchMachine({ idleMs: settings.idleMs });
   let seq = 0, timer, inflight = Promise.resolve(), stopped = false, started = false, childPid = null, usedEvents = false; const expiredSeen = new Set();
   let pending = [], failure = null, writeFailed = false, lastState = '', lastStateAt = 0, lastSeq = 0, lastSize = -1, grownAt = startedAt;
+  const cpuPollMs = 15000, workGraceMs = settings.workGraceMs ?? WATCH_DEFAULTS.workGraceMs;
+  let restoredAt, cpuBefore, cpuAt = -Infinity, cpuWorking = false;
   const lines = rows => { for (const row of rows) { if (pending.length >= WATCH_LIMITS.pending) pending.shift(); pending.push({ time: now(), ...row }); } };
   async function flush() {
     while (pending.length) {
@@ -343,7 +351,7 @@ export function createLaneWatch({ root, sessionId, sessionFile, settings, now = 
     }
   }
   function record() {
-    return { version: 1, updatedAt: now(), state: machine.flag ?? STATE_NAMES[machine.phase], since: machine.endedAt ?? null, pid: machine.pid ?? null, source: machine.src ?? null,
+    return { version: 1, updatedAt: now(), state: machine.flag ?? STATE_NAMES[machine.phase], since: machine.stallSince ?? machine.endedAt ?? null, pid: machine.pid ?? null, source: machine.src ?? null,
       watcherPid, startedAt, lastSeq, pollMs: settings.pollMs, idleMs: settings.idleMs, lastResult: machine.lastResult ?? null, error: failure ?? (writeFailed ? 'write' : null) };
   }
   async function writeState(force) {
@@ -355,9 +363,10 @@ export function createLaneWatch({ root, sessionId, sessionFile, settings, now = 
   async function observe(finalTick, exit) {
     const time = now();
     let signal = null, src = 'events', results = null, problem = null, tail;
+    let childWorking = false;
     if (!finalTick) {
       try {
-        const all = await readEvents(root, sessionId), events = all.filter(row => (row.event === 'idle' || row.event === 'busy') && row.time >= startedAt);
+        const all = await readEvents(root, sessionId), events = all.filter(row => (row.event === 'idle' || row.event === 'busy') && row.time >= (restoredAt ?? startedAt) && (!childPid || row.pid === childPid));
         // A queued task that never started because its time ran out is reported once (plan id only, no task text).
         for (const row of all) if (row.event === 'plan_done' && row.reason === 'expired_before_submission' && row.time >= startedAt && typeof row.planId === 'string' && !expiredSeen.has(row.planId)) { expiredSeen.add(row.planId); lines([{ kind: 'EXPIRED', fields: { plan: row.planId } }]); }
         const last = events.at(-1);
@@ -366,14 +375,41 @@ export function createLaneWatch({ root, sessionId, sessionFile, settings, now = 
       if (!signal && !usedEvents && childPid && time - startedAt >= WATCH_LIMITS.fallbackAfterMs) {
         try { signal = await readOmpLogSignal(ompLogFolder, childPid); src = 'omplog'; } catch { /* Fallback is best effort; the feed is the contract. */ }
       }
-      // The saved session says why a lane stopped and what it waits for: read it while the lane works, and once more before the lane is called idle.
-      if (signal && sessionFile && !(signal.kind === 'idle' && machine.phase === 'idle')) { try { tail = await readSessionTail(sessionFile); } catch { /* Best effort: a session that cannot be read says nothing. */ } }
-      // Is the saved session still growing? A lane that writes is not stuck.
+      // After a restart an idle event or an activation row is not proof of new work.
+      if (sessionFile && (restoredAt !== undefined || signal?.kind === 'busy' || machine.phase === 'busy' ||
+          signal?.kind === 'idle' && machine.phase !== 'idle')) {
+        try { tail = await readSessionTail(sessionFile, { since: restoredAt }); } catch { /* An unreadable file does not prove a stall. */ }
+      }
+      if (restoredAt !== undefined && tail !== undefined) {
+        if (tail === null || tail.kind === 'error') restoredAt = undefined;
+        else signal = { kind: 'busy', time: restoredAt, pid: childPid };
+      }
       if (sessionFile) { try { const { size } = await fs.stat(sessionFile); if (size !== lastSize) { lastSize = size; grownAt = time; } } catch { /* Unreadable: no growth is known. */ } }
+      if (tail?.kind === 'inactive') grownAt = tail.at; // only startup bookkeeping was saved
+      const silence = time - (tail?.at ?? time);
+      if (sampleCpu && childPid && ['wait', 'inactive', 'tool'].includes(tail?.kind) && silence >= NO_REPLY_MS - 2 * cpuPollMs && silence < workGraceMs) {
+        if (time - cpuAt >= cpuPollMs) {
+          cpuAt = time;
+          try {
+            const sample = await sampleCpu(childPid);
+            cpuWorking = Boolean(cpuBefore) && [...sample].some(([id, cpu]) => cpu - (cpuBefore.get(id) ?? cpu) >= 500000); // 50 ms CPU
+            cpuBefore = sample;
+          } catch { cpuBefore = undefined; cpuWorking = false; }
+        }
+        childWorking = cpuWorking;
+      } else { cpuBefore = undefined; cpuWorking = false; cpuAt = -Infinity; }
     }
     try { results = await scanResultFolders(folders, settings.resultFiles, time, finalTick ? 0 : WATCH_LIMITS.settleMs); }
     catch { problem ??= 'scan'; }
-    const rows = stepWatchMachine(machine, { now: time, signal, src, alive: !finalTick, goneReason: exit?.reason, code: exit?.code, pid: childPid ?? undefined, results, tail, canAct: Boolean(recover) && !finalTick, quietSince: grownAt });
+    // While the lane works on a command it accepted (a compaction, say) it is not stalled, so nothing is done to it.
+    const commandBusy = Boolean(recover) && !finalTick && await commandRunning(root, sessionId, time).catch(() => false);
+    const ownerWasNeeded = machine.recover.ownerKey !== null;
+    const rows = stepWatchMachine(machine, { now: time, signal, src, alive: !finalTick, goneReason: exit?.reason, code: exit?.code, pid: childPid ?? undefined, results, tail,
+      canAct: Boolean(recover) && !finalTick && !commandBusy && (machine.phase !== 'busy' || tail !== undefined),
+      quietSince: grownAt, workGraceMs, cpuWorking: childWorking });
+    if (ownerWasNeeded && machine.recover.count === 0) {
+      if (await unlinkRetry(path.join(directory, RECOVERY_FILE))) machine.recover.ownerKey = null;
+    }
     lines(rows);
     // Read/scan problems are reported once per episode, not once per poll.
     if (problem !== failure) {
@@ -386,8 +422,9 @@ export function createLaneWatch({ root, sessionId, sessionFile, settings, now = 
     for (const row of rows) {
       if (row.kind === 'OWNERNEEDED') await writeRecovery({ at: time, action: row.fields.action, count: row.fields.count, ok: false, ownerNeeded: true });
       if (row.kind !== 'RECOVER') continue;
-      let ok = false;
-      try { ok = (await recover(row.fields.action))?.ok === true; } catch { ok = false; }
+      let ok = false, held = false;
+      try { const result = await recover(row.fields.action); ok = result?.ok === true; held = result?.held === true; } catch { ok = false; }
+      if (held) { refundRecovery(machine); continue; }
       await writeRecovery({ at: now(), action: row.fields.action, count: row.fields.count, ok, ownerNeeded: false });
       if (!ok) { lines([{ kind: 'ERROR', fields: { reason: 'recover' } }]); try { await flush(); } catch { writeFailed = true; } }
     }
@@ -401,8 +438,14 @@ export function createLaneWatch({ root, sessionId, sessionFile, settings, now = 
   const writeRecovery = async value => { try { await writeJson(path.join(directory, RECOVERY_FILE), { version: 1, ...value }); } catch { writeFailed = true; } };
   return {
     status: 'running', settings,
-    // The OMP child's process id, used only to find its log for the fallback.
-    setChildPid(pid) { if (Number.isSafeInteger(pid) && pid > 0) childPid = pid; },
+    setChildPid(pid, recovering = false) {
+      if (!Number.isSafeInteger(pid) || pid < 1) return;
+      childPid = pid;
+      if (!recovering) return;
+      restoredAt = grownAt = now();
+      lastSize = -1; usedEvents = false; cpuBefore = undefined; cpuAt = -Infinity; cpuWorking = false;
+      Object.assign(machine, { pid, phase: 'busy', flag: null, noticeKey: null, stop: null, stallSince: null, endedAt: null, src: null });
+    },
     tick: () => run(false),
     async start() {
       if (started) return;

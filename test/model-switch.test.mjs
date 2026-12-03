@@ -115,7 +115,7 @@ test('a name OMP does not recognise is a loud error that lists what OMP reports,
   const h = await lane(t);
   const row = await h.ask('/model nonexistent');
   assert.equal(row.state, 'unsupported');
-  assert.match(row.observation, /does not recognise model "nonexistent"/);
+  assert.match(row.observation, /does not recognize model "nonexistent"/);
   for (const model of CATALOG) assert.ok(row.observation.includes(selector(model)), `lists ${selector(model)}`);
   assert.equal(h.calls.setModel, 0);
   assert.equal(h.running(), START);
@@ -226,7 +226,8 @@ test('a damaged command receipt does not stop the adapter: it keeps the hold, an
   await fs.writeFile(h.store.commandFile(id, true), '{"ver');
   for (let i = 0; i < 6; i++) { h.tick(); await new Promise(resolve => setTimeout(resolve, 20)); }
   assert.deepEqual(h.sent, []); // fail closed
-  assert.equal((await h.status()).model.holdingPlans, true);
+  // Status hides the hold flag when one read meets a file changing under it (lane-status.mjs); sending stays closed, as the line above shows.
+  await waitFor(async () => (await h.status()).model.holdingPlans === true, 'the damaged receipt holds plans');
   await new Promise(resolve => setTimeout(resolve, 20)); // the damaged file is older than the next receipt
   const row = await h.ask('/model gamma');
   assert.equal(row.state, 'verified');
@@ -394,12 +395,17 @@ test('if OMP cannot list its models the request ends in a plain error instead of
   assert.equal(h.calls.setModel, 0);
 });
 
-test('hosts without ctx.models accept only an exact provider/id that OMP lists', async t => {
+test('hosts without ctx.models accept an exact provider/id, or a partial name that only one listed model contains', async t => {
   const h = await lane(t, { facade: false });
-  const bare = await h.ask('/model gamma');
-  assert.equal(bare.state, 'unsupported');
-  assert.match(bare.observation, /does not recognise/);
-  const exact = await h.ask('/model fixture-b/model-gamma-large');
+  const none = await h.ask('/model nothing');
+  assert.equal(none.state, 'unsupported');
+  assert.match(none.observation, /does not recognize/);
+  const several = await h.ask('/model alpha'); // two listed models contain it
+  assert.equal(several.state, 'unsupported');
+  const partial = await h.ask('/model gamma');
+  assert.equal(partial.state, 'verified');
+  assert.equal(partial.resolved, 'fixture-b/model-gamma-large');
+  const exact = await h.ask('/model fixture-a/model-alpha');
   assert.equal(exact.state, 'verified');
 });
 

@@ -14,7 +14,9 @@ node bin/bridge.mjs init C:\PrivateBridge\state
 
 Before any write, create a separate private controller credential, explicitly
 acquire this config's session with `controller-acquire <config-file> <credential-file>`,
-and set `OMP_BRIDGE_CONTROLLER` for the current CLI process. Advanced enqueue
+and set `OMP_BRIDGE_CONTROLLER` for the current CLI process (a managed install's
+own `credentials\controller.json` is used automatically when the variable is not
+set; the variable overrides it). Advanced enqueue
 and abort enforce the same ownership gate as directory CLI and MCP;
 status/launch-plan do not acquire ownership. See [controllers](controllers.md).
 

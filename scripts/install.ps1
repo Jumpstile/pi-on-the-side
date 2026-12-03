@@ -1,6 +1,6 @@
 # Pi on the Side: the one-line installer (attach this file to every release).
 #
-#   gh release download (gh api --hostname github.com 'repos/Jumpstile/pi-on-the-side/releases?per_page=1' --jq '.[0].tag_name') -R github.com/Jumpstile/pi-on-the-side -p install.ps1 -O - | iex
+#   & { $tag = gh api --hostname github.com 'repos/Jumpstile/pi-on-the-side/releases?per_page=100' --jq 'map(select(.draft == false))[0].tag_name // empty'; if ($LASTEXITCODE -eq 0 -and $tag) { $setup = gh release download $tag -R github.com/Jumpstile/pi-on-the-side -p install.ps1 -O - | Out-String; if ($LASTEXITCODE -eq 0 -and $setup) { Invoke-Expression $setup } } }
 #
 # It finds the newest release (prereleases included, the same rule the updater and Start use), downloads the update
 # bundle with the GitHub CLI, checks its sha256 against the digest GitHub published, and only then runs the bundle's
@@ -19,9 +19,12 @@ function Invoke-Gh([string[]]$GhArgs, [int]$Seconds = 120, [int]$MaxChars = 4194
     $job = Start-Job -ScriptBlock { param($a) $out = & gh @a 2>$null; [pscustomobject]@{ Code = $LASTEXITCODE; Text = (@($out) -join "`n") } } -ArgumentList (, $GhArgs)
     try {
         if (-not (Wait-Job -Job $job -Timeout $Seconds)) { Stop-Job -Job $job; return [pscustomobject]@{ Code = 1; Text = '' } }
-        $r = Receive-Job -Job $job
+        # Read this job directly: Receive-Job also searches unrelated Windows PowerShell workflow stores.
+        $output = $job.ChildJobs[0].Output
+        if ($job.State -ne 'Completed' -or $output.Count -ne 1) { return [pscustomobject]@{ Code = 1; Text = '' } }
+        $r = $output[0]
     } finally { Remove-Job -Job $job -Force -ErrorAction SilentlyContinue }
-    if ($null -eq $r -or $r.Text.Length -gt $MaxChars) { return [pscustomobject]@{ Code = 1; Text = '' } }
+    if ($r.Text.Length -gt $MaxChars) { return [pscustomobject]@{ Code = 1; Text = '' } }
     return $r
 }
 $work = Join-Path ([IO.Path]::GetTempPath()) ('pots-' + [guid]::NewGuid().ToString('N'))

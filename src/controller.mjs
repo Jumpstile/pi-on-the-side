@@ -3,6 +3,10 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { plain, readJson, unlinkRetry, writeJson } from './control.mjs';
 
+// The private controller credential file is named by OMP_BRIDGE_CONTROLLER. A program that runs OMP, or anything OMP runs, is given an
+// environment without it, so no lane (and no tool a lane uses) can learn where the file is. Windows names are not case sensitive.
+export const withoutControllerSecret = env => Object.fromEntries(Object.entries(env).filter(([name]) => name.toUpperCase() !== 'OMP_BRIDGE_CONTROLLER'));
+
 export const CONTROLLER_EXISTS = 'That controller credential file already exists, so nothing was changed. Next: keep using it, or give the new one a different file name. To move a session to a new credential, use controller-handoff; deleting the old file by hand would lock that session out.';
 const CREDENTIAL_MISSING = 'The controller credential file was not found, so nothing was changed. Next: check the path. If this session never had a controller, make one with controller-create and use it with controller-acquire. If the session already has a controller and its file is lost, no command can replace it: close every assistant that uses the session, copy controller-<session id>.json from the session\'s state folder to a safe place, delete it, then run controller-create and controller-acquire. If controller-acquire says the write is busy, also delete the lock file next to it, controller-<session id>.lock, once you are sure no assistant is running. Plans and receipts are not changed.';
 const CREDENTIAL_NOT_FILE = 'The controller credential path is a folder or a link, not a file, so nothing was changed. Next: give the path of the credential file itself.';
@@ -13,6 +17,13 @@ export const CONTROLLER_RECORD_NOT_FILE = 'A controller file in the session\'s s
 export const CONTROLLER_ERRORS = ['controller credential required', 'invalid controller credential',
   'invalid controller ownership', 'controller not acquired', 'another controller owns this session',
   'controller write busy; offline review required if interrupted', CONTROLLER_EXISTS, CREDENTIAL_MISSING, CREDENTIAL_NOT_FILE, CREDENTIAL_LINKED_FOLDER, CREDENTIAL_UNREADABLE, CONTROLLER_RECORD_NOT_FILE];
+// What a person is shown for the two credential errors (the short values above stay as they are for the MCP adapter and tests).
+const CREDENTIAL_NEXT = 'Next: set OMP_BRIDGE_CONTROLLER to the full path of the credential file, or make one with controller-create and attach it with controller-acquire.';
+const CONTROLLER_TEXT = {
+  'controller credential required': 'No controller credential file was given, so nothing was changed. ' + CREDENTIAL_NEXT,
+  'invalid controller credential': 'The controller credential file path or contents are not valid, so nothing was changed. ' + CREDENTIAL_NEXT,
+};
+export const controllerText = text => CONTROLLER_TEXT[text] ?? text;
 const fail = message => { throw new Error(message); };
 const HEX = /^[a-f0-9]{64}$/;
 const digest = key => crypto.createHash('sha256').update(key).digest('hex');

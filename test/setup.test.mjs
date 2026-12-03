@@ -267,7 +267,7 @@ test('confirmed start rechecks target, lock and host, then launches exactly once
   assert.equal(spec.cwd, f.cwd);
   assert.deepEqual(spec.args, ['--no-extensions', '--extension', EXTENSION, '--resume', f.session]);
   assert.equal(spec.env.OMP_BRIDGE_CONFIG, path.join(f.state, 'config.json'));
-  for (const key of Object.keys(process.env)) if (key !== 'OMP_BRIDGE_CONFIG') assert.equal(spec.env[key], process.env[key], key);
+  for (const key of Object.keys(process.env)) if (key !== 'OMP_BRIDGE_CONFIG' && key.toUpperCase() !== 'OMP_BRIDGE_CONTROLLER') assert.equal(spec.env[key], process.env[key], key);
   assert.equal(f.probes.length, 2, 'host is probed again at start');
 });
 

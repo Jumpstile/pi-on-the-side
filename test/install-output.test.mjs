@@ -27,6 +27,7 @@ async function fixture(t, { saved = 2 } = {}) {
   const deps = { platform: 'win32', env: { PI_CODING_AGENT_DIR: agent, LOCALAPPDATA: root }, home, nodeVersion: process.versions.node, nodeExecutable: process.execPath,
     locate: async () => process.execPath, detect: async () => 'omp/18.8.6', openSessions: async () => 0,
     tasks: undefined, selfTest: undefined, startCheck: async () => {}, which: async () => null,
+    ownNode: undefined, modelRoles: undefined,
     permissions: { protect: async () => {}, verify: async () => {}, verifyTree: async () => {} } };
   // The Installed-apps list is a fake: a run must never add an entry to the real one on this PC.
   const rows = new Map(), registry = { read: async id => rows.get(id) ?? null, remove: async id => rows.delete(id), list: async () => [...rows.values()].map(row => row.root),

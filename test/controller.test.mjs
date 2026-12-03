@@ -7,7 +7,7 @@ import crypto from 'node:crypto';
 import { spawn, execFile } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 import { Store, initialize, readJson, writeJson } from '../src/control.mjs';
-import { createCredential, acquireController, handoffController, withController, controllerStatus } from '../src/controller.mjs';
+import { createCredential, acquireController, handoffController, withController, controllerStatus, controllerText } from '../src/controller.mjs';
 import { main } from '../src/cli.mjs';
 import { createServer } from '../src/mcp.mjs';
 import { registerConnection } from '../src/connections.mjs';
@@ -49,8 +49,8 @@ test('explicit credential/acquisition required; shared reads and legacy refusal 
   const legacy = await mcp(f.root);
   assert.equal((await legacy('bridge_status')).controller.acquired, false);
   assert.equal((await legacy('bridge_enqueue', { id: crypto.randomUUID(), prompt: 'synthetic' })).error, 'controller credential required');
-  assert.equal((await cli(['queue', f.root, 'synthetic'])).err, 'controller credential required');
-  assert.equal((await cli(['abort', f.configFile, crypto.randomUUID()])).err, 'controller credential required');
+  assert.equal((await cli(['queue', f.root, 'synthetic'])).err, controllerText('controller credential required'));
+  assert.equal((await cli(['abort', f.configFile, crypto.randomUUID()])).err, controllerText('controller credential required'));
   assert.deepEqual(await snapshot(f.root), before);
   await assert.rejects(withController(f.store, f.a, () => assert.fail()), /controller not acquired/);
   assert.deepEqual(await acquireController(f.store, f.a), { acquired: true, alreadyOwned: false });
@@ -239,4 +239,28 @@ test('a scanner holding the write lock file for a moment does not fail a write t
   fs.unlink = async (file, ...rest) => { if (String(file).endsWith('.lock') && held-- > 0) throw Object.assign(new Error('EPERM: operation not permitted, unlink'), { code: 'EPERM' }); return real(file, ...rest); };
   try { assert.equal(await withController(f.store, f.a, async () => 'done'), 'done'); } finally { fs.unlink = real; }
   assert.equal(await withController(f.store, f.a, async () => 'again'), 'again', 'the lock was removed');
+});
+
+test('a managed install uses its own credential file without OMP_BRIDGE_CONTROLLER, but a lane\'s OMP never does', async t => {
+  const f = await fixture(t), installRoot = path.join(f.base, 'install');
+  await fs.mkdir(path.join(installRoot, 'runtime', 'current'), { recursive: true });
+  await fs.copyFile(f.a, path.join(installRoot, 'credentials-source.json'));
+  await fs.mkdir(path.join(installRoot, 'credentials'));
+  await fs.rename(path.join(installRoot, 'credentials-source.json'), path.join(installRoot, 'credentials', 'controller.json'));
+  await acquireController(f.store, path.join(installRoot, 'credentials', 'controller.json'));
+  const managed = path.join(installRoot, 'runtime', 'current'), missing = crypto.randomUUID();
+  const run = async env => { let err = ''; const code = await main(['abort', f.configFile, missing], { managed, controllerFile: undefined, env, stdout: () => {}, stderr: x => { err += x; } }); return { code, err }; };
+  // The credential was accepted: the only complaint left is that the task id does not exist.
+  assert.match((await run({})).err, /no queued task/);
+  // Inside a lane's OMP (OMP_BRIDGE_CONFIG is set) the install's file is not picked up.
+  assert.equal((await run({ OMP_BRIDGE_CONFIG: f.configFile })).err, controllerText('controller credential required'));
+});
+
+test('the credential messages say what is missing and the next step, and never show a key', () => {
+  for (const text of ['controller credential required', 'invalid controller credential']) {
+    const shown = controllerText(text);
+    assert.match(shown, /OMP_BRIDGE_CONTROLLER/);
+    assert.match(shown, /controller-create/);
+    assert.match(shown, /controller-acquire/);
+  }
 });

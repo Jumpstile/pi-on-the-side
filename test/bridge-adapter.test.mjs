@@ -1309,19 +1309,14 @@ test('controller slash command safely selects an available native model without 
   assert.deepEqual(h.sent, []);
 });
 
-test('unknown, TUI-only, custom and file commands are explicit non-prompt outcomes', async t => {
+test('unknown and typed-only commands are refused with a reason, and nothing reaches the model', async t => {
   const h = await harness(t, known());
-  for (const [text, reason] of [
-    ['/not-a-command', /may be TUI-only or unknown/],
-    ['/advisor', /extension command dispatch/],
-    ['/prompt-review', /prompt command dispatch/],
-    ['/model', /menu or malformed/],
-  ]) {
+  for (const [text, reason] of [['/not-a-command', 'refused-unknown'], ['/prompt-review', 'typing-off'], ['/prompt-review check the plan', 'typing-off'], ['/clear', 'typing-off']]) {
     const id = crypto.randomUUID();
     await h.store.requestCommand(id, text);
     h.tick();
     const row = await commandState(h.store, id, 'unsupported', h.tick);
-    assert.match(row.observation, reason);
+    assert.equal(row.reason, reason, text);
   }
   assert.deepEqual(h.sent, []);
 });
@@ -1331,7 +1326,7 @@ test('model command refuses unavailable models and missing native selection capa
   h.ctx.modelRegistry.getAvailable = async () => [];
   await h.store.requestCommand(id, '/model openai-codex/gpt-6-luna');
   h.tick();
-  assert.match((await commandState(h.store, id, 'unsupported')).observation, /does not recognise/);
+  assert.match((await commandState(h.store, id, 'unsupported')).observation, /does not recognize/);
   const id2 = crypto.randomUUID();
   h.ctx.modelRegistry.getAvailable = async () => [{ provider: 'openai-codex', id: 'gpt-6-luna' }];
   delete h.pi.setModel;
@@ -1429,11 +1424,212 @@ test('a dispatch admitted before adapter restart becomes unknown and never repla
   await h.store.requestCommand(id, '/model openai-codex/gpt-6-luna');
   await h.store.updateCommandReceipt(id, 'dispatching', 'synthetic admission');
   await h.store.recoverCommands();
-  assert.equal((await h.store.commandReceipt(id)).state, 'failed');
+  const failed = await h.store.commandReceipt(id);
+  assert.equal(failed.state, 'failed'); assert.equal(failed.reason, 'restarted');
   h.tick();
   await new Promise(resolve => setTimeout(resolve, 50));
   assert.deepEqual(h.modelChanges, []);
   assert.deepEqual(h.sent, []);
+});
+
+// Waits until `test()` holds, firing the timer now and then like production does every 2 seconds.
+async function eventually(test, pump, what) {
+  const deadline = Date.now() + SETTLE_MS;
+  for (let polls = 0; Date.now() < deadline; polls++) {
+    if (pump && polls % 5 === 0) pump();
+    try { const value = await test(); if (value) return value; } catch (error) { if (error?.constructor !== Error || error.message !== 'file changed') throw error; }
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  assert.fail(`${what} never happened`);
+}
+
+test('a busy lane keeps a conversation-changing command waiting, then runs commands one at a time in the order sent, and never as text', async t => {
+  const h = await harness(t, known()), compactions = [], levels = [];
+  let busy = true;
+  h.ctx.isIdle = () => !busy;
+  h.ctx.compact = async options => { compactions.push(options ?? null); };
+  h.pi.setThinkingLevel = async level => { levels.push(level); };
+  const [compact, effort] = [crypto.randomUUID(), crypto.randomUUID()];
+  await h.store.requestCommand(compact, '/compact'); await h.store.requestCommand(effort, '/effort high');
+  h.tick();
+  await eventually(async () => (await h.store.commandReceipt(effort))?.reason === 'waiting-queue', h.tick, 'both commands seen');
+  assert.deepEqual((await h.store.commandList()).map(row => [row.command, row.status, row.reason]),
+    [['/compact', 'waiting', 'waiting-busy'], ['/effort', 'waiting', 'waiting-queue']]);
+  assert.deepEqual([compactions, levels], [[], []], 'the setting behind it waits too: first in, first out');
+  assert.equal((await h.store.commandHold()).command, '/compact', 'tasks wait behind it');
+  busy = false; h.tick();
+  await commandState(h.store, compact, 'dispatching', h.tick);
+  await eventually(() => compactions.length > 0, h.tick, 'compaction started');
+  assert.deepEqual([compactions, levels], [[null], []], 'the next command waits until the compaction ends');
+  h.handlers.get('session_compact')({});
+  assert.equal((await commandState(h.store, compact, 'verified', h.tick)).route, 'mapped');
+  await commandState(h.store, effort, 'returned-unverified', h.tick);
+  assert.deepEqual(levels, ['high']);
+  assert.deepEqual((await h.store.commandList()).map(row => [row.status, row.confirmed]), [['done', true], ['done', false]]);
+  assert.deepEqual(h.sent, []);
+});
+
+test('a compaction counts as done only when OMP reports it', async t => {
+  const h = await harness(t, known()), id = crypto.randomUUID();
+  h.ctx.compact = async () => {}; // the call returns, but OMP never reports a compaction
+  await h.store.requestCommand(id, '/compact');
+  h.tick();
+  assert.equal((await commandState(h.store, id, 'dispatching', h.tick)).route, 'mapped');
+  const original = Date.now; Date.now = () => original() + 11000; t.after(() => { Date.now = original; });
+  const row = await commandState(h.store, id, 'returned-unverified', h.tick);
+  assert.match(row.observation, /did not report it finished/);
+  assert.deepEqual((await h.store.commandList()).map(item => [item.status, item.reason, item.confirmed]), [['done', 'received-only', false]]);
+});
+
+test('mapped compaction can be confirmed by a new compaction in the native session', async t => {
+  const h = await harness(t, known()), id = crypto.randomUUID();
+  const branch = [{ type: 'compaction', id: 'old' }, { type: 'message', id: 'later' }];
+  h.ctx.sessionManager.getBranch = () => branch;
+  h.ctx.compact = async () => { branch.push({ type: 'compaction', id: 'new' }); };
+  await h.store.requestCommand(id, '/compact');
+  h.tick();
+  assert.equal((await commandState(h.store, id, 'verified', h.tick)).route, 'mapped');
+});
+
+test('a small setting runs while the lane is busy, and its result is read back when OMP can say it', async t => {
+  const h = await harness(t, known()), levels = [];
+  h.ctx.isIdle = () => false;
+  h.pi.setThinkingLevel = async level => { levels.push(level); };
+  const ask = async (line, state) => { const id = crypto.randomUUID(); await h.store.requestCommand(id, line); h.tick(); return commandState(h.store, id, state, h.tick); };
+  await ask('/effort high', 'returned-unverified'); // OMP gives no way to read the level back
+  h.pi.getThinkingLevel = () => 'high';
+  assert.equal((await ask('/effort high', 'verified')).route, 'mapped');
+  assert.equal((await ask('/effort low', 'mismatch')).observation, 'OMP reports a different thinking level');
+  assert.deepEqual(levels, ['high', 'high', 'low']);
+  assert.deepEqual((await h.store.commandList()).map(row => row.status), ['done', 'done', 'failed']);
+  assert.deepEqual(h.sent, []);
+});
+
+test('a command nobody picked up in 5 minutes is never sent later, and a waiting one can be cancelled', async t => {
+  const h = await harness(t, known()), compactions = [];
+  h.ctx.compact = async () => { compactions.push(1); };
+  const stale = crypto.randomUUID(), old = Date.now() - 6 * 60000;
+  await writeJson(h.store.commandFile(stale), { version: 2, id: stale, sessionId, command: '/compact', createdAt: old, seq: 1, expiresAt: old + 86400000 }, true);
+  await writeJson(h.store.commandFile(stale, true), { version: 1, id: stale, sessionId, state: 'queued', updatedAt: old }, true);
+  h.tick();
+  const row = await commandState(h.store, stale, 'expired', h.tick);
+  assert.equal(row.reason, 'not-seen');
+  assert.deepEqual((await h.store.commandList()).map(item => [item.status, item.reason]), [['timed out', 'not-seen']]);
+  h.ctx.isIdle = () => false;
+  const waiting = crypto.randomUUID();
+  await h.store.requestCommand(waiting, '/compact');
+  await eventually(async () => (await h.store.commandReceipt(waiting))?.reason === 'waiting-busy', h.tick, 'the lane seeing it');
+  assert.equal((await h.store.cancelCommand(waiting)).cancelled, true);
+  h.ctx.isIdle = () => true; h.tick();
+  await new Promise(resolve => setTimeout(resolve, 100));
+  assert.deepEqual(compactions, [], 'neither was ever sent');
+});
+
+test('/model accepts a partial name that OMP resolves to one model', async t => {
+  const h = await harness(t, known()), id = crypto.randomUUID();
+  await h.store.requestCommand(id, '/model luna');
+  h.tick();
+  const row = await commandState(h.store, id, 'verified', h.tick);
+  assert.deepEqual([row.requested, row.resolved, row.actual], ['luna', 'openai-codex/gpt-6-luna', 'openai-codex/gpt-6-luna']);
+});
+
+// A lane window that can be typed into, with typing switched on for it. `onEnter` is what OMP does with the line when Enter arrives.
+async function typedLane(t) {
+  const typed = [], placed = [];
+  let editor = '', h, onEnter = line => { h.handlers.get('input')({ source: 'interactive', text: line }); editor = ''; };
+  const stdin = { emit: (event, data) => { typed.push([event, data]); onEnter(editor); } };
+  h = await harness(t, known({ stdin, modelProof: { attempts: 2, delayMs: 5 } }));
+  h.ctx.ui.setEditorText = text => { editor = text; if (text) placed.push(text); };
+  h.ctx.ui.getEditorText = () => editor;
+  await h.store.setTypedCommands(true, KNOWN, 'owner');
+  return { h, typed, placed, editor: () => editor, setEditor: text => { editor = text; }, onEnter: fn => { onEnter = fn; } };
+}
+const typedAsk = async (w, line, state) => { const id = crypto.randomUUID(); await w.h.store.requestCommand(id, line); w.h.tick(); return commandState(w.h.store, id, state, w.h.tick); };
+
+test('a typed command puts its line in the input box, sends one Enter, and counts only what OMP itself reports', async t => {
+  const w = await typedLane(t), { h } = w;
+  w.onEnter(line => {
+    h.handlers.get('input')({ source: 'interactive', text: line }); w.setEditor('');
+    if (line === '/clear') h.handlers.get('session_clear')({});
+    if (line.startsWith('/compact')) h.handlers.get('session_compact')({});
+    if (line === '/switch luna') h.ctx.model = { provider: 'openai-codex', id: 'gpt-6-luna' };
+  });
+  assert.equal((await typedAsk(w, '/clear', 'verified')).route, 'typed');
+  assert.deepEqual([w.placed, w.typed], [['/clear'], [['data', '\r']]]);
+  const compact = await typedAsk(w, '/compact keep the plan', 'verified');
+  assert.equal(compact.route, 'typed');
+  const session = await typedAsk(w, '/model luna --session', 'verified'); // the session-only change is OMP's own /switch
+  assert.deepEqual([session.requested, session.resolved, session.actual], ['luna', 'openai-codex/gpt-6-luna', 'openai-codex/gpt-6-luna']);
+  assert.deepEqual(w.placed, ['/clear', '/compact keep the plan', '/switch luna'], 'only lines built from the allow-list are typed');
+  const fresh = await typedAsk(w, '/fresh', 'returned-unverified'); // OMP gives no result to check
+  assert.equal(fresh.route, 'typed');
+  assert.deepEqual((await h.store.commandList()).map(row => [row.command, row.status, row.confirmed]),
+    [['/clear', 'done', true], ['/compact', 'done', true], ['/model', 'done', true], ['/fresh', 'done', false]]);
+  assert.deepEqual([h.sent, h.modelChanges], [[], []], 'no text for the model, and no model call for the typed change');
+});
+
+test('typing waits while text is in the input box, a question is open, a compaction runs or another view is open, and presses no Enter', async t => {
+  const w = await typedLane(t), { h } = w, id = crypto.randomUUID();
+  const reason = () => h.store.commandReceipt(id).then(receipt => receipt?.reason);
+  await h.store.setProofDraft(true); h.tick(); // the typing check's draft, placed by the lane itself
+  await eventually(() => w.editor() === 'draft', h.tick, 'the draft');
+  await h.store.requestCommand(id, '/fresh');
+  await eventually(async () => await reason() === 'waiting-window', h.tick, 'waiting for the window');
+  const question = path.join(h.root, 'control', 'ask-pending.json');
+  await fs.writeFile(question, '{}');
+  await eventually(async () => await reason() === 'waiting-question', h.tick, 'waiting for the question');
+  await h.store.setProofDraft(false); // the lane takes its own draft away again, and the question still holds the command
+  await eventually(() => w.editor() === '', h.tick, 'the draft removed');
+  assert.equal(await reason(), 'waiting-question');
+  await fs.rm(question);
+  h.handlers.get('session_before_compact')({});
+  await eventually(async () => await reason() === 'waiting-compaction', h.tick, 'waiting for the compaction');
+  h.handlers.get('session_compact')({});
+  h.handlers.get('agent_view_changed')({ kind: 'subagent' });
+  await eventually(async () => await reason() === 'waiting-window', h.tick, 'waiting for the other view');
+  assert.deepEqual([w.typed, w.placed], [[], ['draft']], 'no Enter while anything could take it');
+  h.handlers.get('agent_view_changed')({ kind: 'main' });
+  await commandState(h.store, id, 'returned-unverified', h.tick);
+  assert.equal(w.typed.length, 1);
+});
+
+test('typing stops for good when the window does not take the line, and the command is never tried again', async t => {
+  const w = await typedLane(t), { h } = w;
+  w.onEnter(() => {}); // the Enter reaches nobody
+  const row = await typedAsk(w, '/clear', 'failed');
+  assert.equal(row.reason, 'not-taken');
+  assert.equal(w.editor(), '', 'the line is taken out of the input box again');
+  assert.deepEqual(await h.store.typedCommands().then(state => [state.enabled, state.reason]), [false, 'not-taken']);
+  assert.equal((await typedAsk(w, '/clear', 'unsupported')).reason, 'typing-off');
+  assert.equal(w.typed.length, 1, 'one Enter, ever');
+  assert.deepEqual((await h.store.commandList()).map(item => [item.status, item.reason]), [['failed', 'not-taken'], ['refused', 'typing-off']]);
+});
+
+test('typing switches itself off when OMP is not the version it was proven on', async t => {
+  const w = await typedLane(t), { h } = w;
+  await h.store.setTypedCommands(true, 'omp/9.9.9', 'owner');
+  assert.equal((await typedAsk(w, '/clear', 'unsupported')).reason, 'typing-off');
+  assert.deepEqual(await h.store.typedCommands().then(state => [state.enabled, state.reason]), [false, 'version-changed']);
+  assert.deepEqual(w.typed, []);
+});
+
+test('temporary proof typing never takes an ordinary command or an old proof ticket', async t => {
+  const w = await typedLane(t), proofId = crypto.randomUUID();
+  await w.h.store.setTypedCommands(true, KNOWN, 'proving', Date.now() + 60000, proofId);
+  assert.equal((await typedAsk(w, '/clear', 'unsupported')).reason, 'typing-off');
+  const old = crypto.randomUUID();
+  await w.h.store.requestCommand(old, '/compact', crypto.randomUUID());
+  assert.equal((await commandState(w.h.store, old, 'unsupported', w.h.tick)).reason, 'typing-off');
+  assert.deepEqual(w.typed, []);
+});
+
+test('a preset is not confirmed when the running model could not be read before typing', async t => {
+  const w = await typedLane(t), { h } = w;
+  let taken = false;
+  Object.defineProperty(h.ctx, 'model', { get: () => taken ? { provider: 'fixture', id: 'same' } : undefined });
+  w.onEnter(line => { taken = true; h.handlers.get('input')({ source: 'interactive', text: line }); w.setEditor(''); });
+  assert.equal((await typedAsk(w, '/modelpreset switch saved', 'returned-unverified')).route, 'typed');
+  assert.equal((await h.store.commandList())[0].confirmed, false);
 });
 
 test('slash lifecycle: disable is idempotent, holds queued work, enable restores exactly one supervisor', async t => {
@@ -1488,7 +1684,7 @@ test('diagnostics record idle/pending gates without sending or leaking prompts',
   idle=true;pending=false;h.tick();await reach(h.store,id,'submitted',h.notes);assert.equal(h.sent.length,1);
 });
 test('diagnostics report a fixed category without raw error text and keep controller open', async t => {
-  const h = await harness(t,known());h.ctx.isIdle=()=>{throw Error('private credential-like text must not leak')};h.tick();const {text,row}=await waitForSnapshot(h.root,row=>row.lastSupervisorError==='other-fixed-category');assert.equal(row.supervisorClosed,false);assert.equal(row.lastSupervisorError,'other-fixed-category');assert.equal(row.idle,null);assert.equal(text.includes('credential-like'),false);assert.equal(h.sent.length,0);
+  const h = await harness(t,known());h.ctx.sessionManager.getSessionId=()=>{throw Error('private credential-like text must not leak')};h.tick();const {text,row}=await waitForSnapshot(h.root,row=>row.lastSupervisorError==='other-fixed-category');assert.equal(row.supervisorClosed,false);assert.equal(row.lastSupervisorError,'other-fixed-category');assert.equal(row.sessionMatches,null);assert.equal(text.includes('credential-like'),false);assert.equal(h.sent.length,0);
 });
 
 test('diagnostics retain exact setup shape and normal controller/status loading', async t => {

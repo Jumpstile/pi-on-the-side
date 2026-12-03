@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process';
+import { withoutControllerSecret } from './controller.mjs';
 
 // POTS has no list of supported OMP versions. Every OMP version, old and new, is treated the same way.
 // An OMP executable is recognized only by a line of its `--version` answer that is exactly `omp/<major>.<minor>.<patch>`.
@@ -17,7 +18,7 @@ export const ompVersionLine = stdout => {
 export function detectHost(executable = process.execPath, timeout = 2000) {
   return new Promise(resolve => {
     try {
-      const env = { ...process.env }; delete env.OMP_BRIDGE_CONFIG;
+      const env = withoutControllerSecret(process.env); delete env.OMP_BRIDGE_CONFIG;
       const child = execFile(executable, ['--version'], { timeout, maxBuffer: 65536, windowsHide: true, shell: false, env },
         (error, stdout) => resolve(error ? null : ompVersionLine(stdout)));
       child.stdin?.end();

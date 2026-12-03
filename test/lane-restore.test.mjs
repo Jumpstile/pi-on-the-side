@@ -7,6 +7,7 @@ import crypto from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { main } from '../src/cli.mjs';
 import { registerConnection, loadConnections, readConnections } from '../src/connections.mjs';
+import { withoutControllerSecret } from '../src/controller.mjs';
 import { lanesStatus } from '../src/lane-status.mjs';
 import { loadSetup } from '../src/setup.mjs';
 
@@ -68,6 +69,24 @@ test('lane start passes the optional limits to OMP, and sets none by default', a
   assert.equal(bad.code, 1);
   assert.match(bad.err, /limits were not understood/);
   assert.equal(bad.calls.length, 0);
+});
+
+test('a lane\'s OMP never receives the controller credential path, however it was set, at start or at restore; every other setting still passes', async t => {
+  const w = await world(t), saved = process.env.OMP_BRIDGE_CONTROLLER, secret = 'C:\\private\\controller-credential.json';
+  process.env.OMP_BRIDGE_CONTROLLER = secret; process.env.POTS_TEST_SETTING = 'kept';
+  t.after(() => { if (saved === undefined) delete process.env.OMP_BRIDGE_CONTROLLER; else process.env.OMP_BRIDGE_CONTROLLER = saved; delete process.env.POTS_TEST_SETTING; });
+  const started = await w.run(['start', w.state, '--confirm-offline'], { controllerFile: secret });
+  await writeLock(w, deadPid());
+  const restored = await w.run(['lane', 'restore', 'alpha'], { controllerFile: secret });
+  for (const result of [started, restored]) {
+    assert.equal(result.code, 0, result.err);
+    const env = result.calls[0].env;
+    assert.deepEqual(Object.keys(env).filter(key => key.toUpperCase() === 'OMP_BRIDGE_CONTROLLER'), [], 'no spelling of the credential setting reaches OMP');
+    assert.equal(Object.values(env).some(value => String(value).includes('controller-credential')), false, 'nor its value, under any name');
+    assert.equal(env.OMP_BRIDGE_CONFIG, path.join(w.state, 'config.json'));
+    assert.equal(env.POTS_TEST_SETTING, 'kept');
+  }
+  assert.deepEqual(withoutControllerSecret({ Omp_Bridge_Controller: secret, omp_bridge_controller: secret, PATH: 'p', OMP_BRIDGE_CONFIG: 'c' }), { PATH: 'p', OMP_BRIDGE_CONFIG: 'c' });
 });
 
 test('pots lane restore continues a stopped lane with --restore, the same extension and the limits, and removes only its own dead lock', async t => {

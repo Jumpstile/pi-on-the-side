@@ -14,7 +14,7 @@ import { RELEASE_FILES } from '../src/update.mjs';
 // The .mcpb carries no update code; the update bundle carries runtime code only.
 const CHECKOUT = path.resolve(import.meta.dirname, '..');
 const FILES = ['NOTICE.md', 'SECURITY.md', 'bin/mcp.mjs', 'docs/controllers.md', 'docs/desktop.md', 'manifest.json', 'package.json',
-  'src/connections.mjs', 'src/control.mjs', 'src/controller.mjs', 'src/coordinator-heartbeat.mjs', 'src/host.mjs', 'src/lane-status.mjs', 'src/lane-watch.mjs', 'src/mcp.mjs', 'src/setup.mjs', 'src/transcript.mjs'].sort();
+  'src/commands.mjs', 'src/connections.mjs', 'src/control.mjs', 'src/controller.mjs', 'src/coordinator-heartbeat.mjs', 'src/host.mjs', 'src/lane-command.mjs', 'src/lane-status.mjs', 'src/lane-watch.mjs', 'src/mcp.mjs', 'src/setup.mjs', 'src/transcript.mjs'].sort();
 const USAGE = 'usage: node scripts/pack-mcpb.mjs <absolute-output.mcpb> | --release <absolute-output.zip>';
 const RELEASE_NAME = 'release output must be an absolute omp-session-bridge-<package version>.zip path';
 const MESSAGES = new Set([USAGE, RELEASE_NAME, 'output must be an absolute .mcpb path', 'output must be outside the checkout',

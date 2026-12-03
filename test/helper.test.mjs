@@ -5,8 +5,23 @@ import path from 'node:path';
 import os from 'node:os';
 import { execFile } from 'node:child_process';
 import { HelperFailure, runWindowsHelper, runPowerShell, windowsProcessFinder, windowsRegistry, windowsPermissions } from '../src/uninstall.mjs';
-import { windowsProcesses } from '../src/live.mjs';
+import { stopLaneTree, windowsProcesses } from '../src/live.mjs';
 import { diagnostic } from '../src/setup.mjs';
+
+test('a successful close command is not enough if a tool process survived', { skip: process.platform !== 'win32' }, async () => {
+  const lane = { id: 7, parent: 1, born: 10 }, shell = { id: 8, parent: 7, born: 11 }, tool = { id: 9, parent: 8, born: 12 };
+  for (const exits of [Infinity, 1, 0]) {
+    let closed = false, checks = 0;
+    const exec = (file, args, _options, respond) => {
+      if (path.basename(file) === 'taskkill.exe') {
+        assert.deepEqual(args, ['/PID', '7', '/T', '/F']);
+        closed = true;
+        respond(null, '');
+      } else respond(null, JSON.stringify(closed ? (checks++ < exits ? [tool] : []) : [lane, shell, tool]));
+    };
+    assert.equal(await stopLaneTree(7, () => true, { exec }), exits !== Infinity);
+  }
+});
 
 // The Windows helper (powershell.exe) is replaced by a node child that behaves like it: it reads the same script text and
 // environment, writes what the script would write, and runs under the REAL execFile limits (timeout, maxBuffer). No real

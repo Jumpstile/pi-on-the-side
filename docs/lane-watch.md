@@ -80,7 +80,7 @@ Per lane, in that lane's private `control` folder (the same folder as `lane-even
 | `BUSY` | Busy again after an `IDLE` was reported | `pid`, `src` |
 | `STOPPED` | Instead of `IDLE`: the lane is ready for a message, but the last model reply in its saved session ended in an error (a rate limit, or another provider error) and nothing came after it. It reads the saved session, so it is also said again after `pots lane restore`. The reader adds plain words after the line, for example `stopped by a rate limit; try again after 8:59 pm (the lane's local time)`, or `ready to retry: run pots lane retry <name>` once the wait is over | `pid`, `since`, `reason` (`rate_limited`, `model_error`), `retry` (when a rate limit allows another try), `src` |
 | `QUESTION` | The lane is busy because OMP's `ask` tool is waiting for a person's answer (the question was started and has no result). Said once per question. Answer or cancel it in the lane's own window: restoring the lane runs the same question again | `pid`, `since` (when it was asked) |
-| `NOTRESPONDING` | The lane is busy, but the newest thing in its saved session is a message or a tool result that no model reply has followed for 5 minutes (fixed in code). Not said while any tool is running (a long test run or wait is normal) or while a question waits. Said once per message. A lane that can recover itself then does so (see [Recovery by itself](#recovery-by-itself)); otherwise close that lane's OMP window and run `pots lane restore <name>` | `pid`, `since` (when the message or result was written) |
+| `NOTRESPONDING` | The saved session shows that the lane has stopped answering. A lane that can recover itself then does so (see [Recovery by itself](#recovery-by-itself)); otherwise close that lane's window and run `pots lane restore <name>` |
 | `RECOVER` | The watcher is about to recover the lane itself (written before it acts). The reader adds plain words after the line, for example `recovering by itself: asking it to continue (try 1 of 3)` | `action` (`continue`, `restart`), `count` (try number for this stall), `since` (when the stall began) |
 | `OWNERNEEDED` | The 3 tries are used up and the lane is still stalled; nothing more is done for this stall. Said once per stall | `action`, `count`, `since` |
 | `RESULT` | A group of result files is complete and has stopped changing | `prefix` (`-` for the bare names; the file-name prefix with unusual characters replaced and cut at 64 characters; it is your own file naming, so treat it as visible metadata), `files` |
@@ -95,19 +95,23 @@ A short turn that starts and ends between two checks is reported as `BUSY` then 
 
 ### Recovery by itself
 
-A lane keeps working without anyone typing `pots lane restore` or `pots lane retry`. After 5 minutes without a reply the watcher looks: OMP's process is alive, no tool is running, no question waits, and the saved session has not grown for 5 minutes. A lane that passes those checks is left alone. Otherwise:
+The watcher normally waits 5 minutes without a reply. It gives an open tool call or a child process that is still using CPU longer: 30 minutes by default, set with `workGraceMs` below. Raise the setting if a lane normally runs longer jobs. A tool that never finishes or a child that stays busy cannot extend that wait forever. A question still waits for a person.
 
 | Situation | What is done |
 | --- | --- |
 | Stopped by a rate limit or another model error | Waits until the time the provider gave (or 5 minutes when none was given), then queues one `continue` the normal way |
-| Not responding | Closes that lane's OMP process (only the one this lane started), does what `pots lane restore` does, then queues one `continue` |
+| Not responding | On Windows, closes the lane and the processes it started, including any tool that is still running. Restores it and queues `continue` only after confirming they closed. If it cannot confirm that, it does not restore the lane. |
 | Waiting for an answer to a question | Nothing. The question is only shown. OMP can answer a waiting question by itself after a timeout, but it uses the answers the model preselected, which is a guess, and a restore asks the same question again |
 
-Rules for every action: at most 3 tries per stall, at least 10 minutes apart; the count starts again only after the lane shows real work (a reply or a running tool); after the third try the lane is shown as needing the owner. Nothing is done for a lane that finished normally, that the owner closed (the lane ends with its window), or that runs without the watcher. Nothing is queued while a task is already queued or running for the lane, and no recovery happens when the lane has no controller credential file (it says so when it starts). Each try is one `RECOVER` line, and `pots lane list` and the status tools (`recovery`) show what was done and when.
+Rules for every action: at most 3 tries per stall, at least 10 minutes apart. The count starts again only after the lane replies. If it still does not answer after the third try, `pots lane list` and the status tools say the owner is needed. Nothing is done for a lane that finished normally or that the owner closed. A lane needs a watcher and its own controller credential file to recover by itself.
 
-The lane's own window does the work: it already runs the watcher and OMP, so no extra program is started. It reads the same private controller credential file that `pots queue` uses only when it queues the `continue`; OMP never gets it.
+A command or model change that is already waiting holds back the try before the watcher closes the lane. The watcher does not restart a lane while it works on a command it accepted (for up to 15 minutes).
+
+The lane's own window does the work; no extra watcher stays running. On Windows, short checks look for working or surviving tool processes. The launcher reads the same private controller credential file that `pots queue` uses only when it queues or cancels `continue`; the lane never gets it.
 
 A restore keeps the `--max-time` and cost limits the lane was started with. Limits typed with `pots lane restore` replace them.
+
+After an automatic restore, the watcher waits up to 1 minute for the lane to be ready and up to 1 more minute for the exact message to continue to appear as a new user message in the saved session. If it cannot confirm delivery, it cancels its own queued message. Startup alone does not count as progress: if the lane still does not answer, the watcher tries again within the same three-try limit. After the third try has had time to work, `pots lane list` says the owner is needed.
 
 ### Result files
 
@@ -118,7 +122,7 @@ The folder scanned is the lane's project folder (top level only), or the folders
 ### Settings (`lane-watch.json`)
 
 ```json
-{ "version": 1, "enabled": true, "pollMs": 5000, "idleMs": 8000,
+{ "version": 1, "enabled": true, "pollMs": 5000, "idleMs": 8000, "workGraceMs": 1800000,
   "resultFiles": ["RESULT.md", "HASHES.json"], "resultFolders": [] }
 ```
 
@@ -127,8 +131,11 @@ The folder scanned is the lane's project folder (top level only), or the folders
 | `enabled` | `true` | `true`/`false` |
 | `pollMs` | 5000 | 1000 to 60000 |
 | `idleMs` | 8000 | 2000 to 600000 |
+| `workGraceMs` | 1800000 | 300001 to 7200000 |
 | `resultFiles` | `RESULT.md`, `HASHES.json` | 1 to 4 plain file names |
 | `resultFolders` | empty (the lane's project folder) | up to 4 absolute folders |
+
+If you go back to an older version that does not know `workGraceMs`, remove that setting before starting the lane.
 
 Unknown keys or out-of-range values turn the watcher off for that start (OMP still starts). Changes apply the next time the lane starts.
 

@@ -3,6 +3,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { acquireLock, isKeptLock, keepLock, plain, readJson, unlinkRetry, writeJson } from './control.mjs';
+import { withoutControllerSecret } from './controller.mjs';
 import { CHECKOUT, exists, loadSetup } from './setup.mjs';
 import { unzip, zip } from './zip.mjs';
 
@@ -32,7 +33,7 @@ const HEX = /^[0-9a-f]{64}$/;
 // changing this list never blocks an update or an upgrade: only a name that is
 // not a runtime-shaped file, or a missing launcher-critical file, is refused.
 export const RELEASE_FILES = Object.freeze(['NOTICE.md', 'SECURITY.md', 'bin/bridge.mjs', 'bin/coordinator-resume.mjs', 'bin/mcp.mjs', 'extension/bridge.ts',
-    'package.json', 'src/autosetup.mjs', 'src/cli.mjs', 'src/clients.mjs', 'src/connections.mjs', 'src/control.mjs', 'src/controller.mjs', 'src/coordinator-heartbeat.mjs', 'src/coordinator-resume.mjs', 'src/coordinator-resume-setup.mjs', 'src/host.mjs', 'src/icon.mjs', 'src/lane-status.mjs', 'src/lane-watch.mjs', 'src/live.mjs', 'src/mcp.mjs', 'src/setup.mjs', 'src/transcript.mjs',
+    'package.json', 'src/autosetup.mjs', 'src/cli.mjs', 'src/client-state.mjs', 'src/clients.mjs', 'src/commands.mjs', 'src/connections.mjs', 'src/control.mjs', 'src/controller.mjs', 'src/coordinator-heartbeat.mjs', 'src/coordinator-resume.mjs', 'src/coordinator-resume-setup.mjs', 'src/host.mjs', 'src/icon.mjs', 'src/lane-command.mjs', 'src/lane-status.mjs', 'src/lane-watch.mjs', 'src/live.mjs', 'src/mcp.mjs', 'src/setup.mjs', 'src/transcript.mjs',
   'src/model-setup.mjs', 'src/node-runtime.mjs', 'src/uninstall.mjs', 'src/update.mjs', 'src/zip.mjs'].sort());
 const RUNTIME_NAME = /^(?:NOTICE\.md|SECURITY\.md|package\.json|(?:bin|src|extension)\/[A-Za-z0-9][A-Za-z0-9._-]*\.(?:mjs|ts))$/;
 const CORE_FILES = ['bin/bridge.mjs', 'bin/mcp.mjs', 'extension/bridge.ts', 'package.json', 'src/cli.mjs'];
@@ -579,8 +580,8 @@ const sameContent = (record, local) => sameNames(Object.keys(record.files), loca
 // MCP server must answer an initialize request. Nothing is queued, bound or written.
 export function startCheck(dir, { node = process.execPath, timeout = 60000 } = {}) {
   const child = (args, input) => new Promise(resolve => {
-    const env = { ...process.env };
-    for (const name of ['OMP_BRIDGE_CONFIG', 'OMP_BRIDGE_STATE', 'OMP_BRIDGE_CONTROLLER', 'NODE_OPTIONS']) delete env[name];
+    const env = withoutControllerSecret(process.env);
+    for (const name of ['OMP_BRIDGE_CONFIG', 'OMP_BRIDGE_STATE', 'NODE_OPTIONS']) delete env[name];
     const proc = spawn(node, args, { cwd: dir, env, shell: false, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
     let out = '', err = '', done = false, timer;
     const finish = ok => { if (done) return; done = true; clearTimeout(timer); proc.kill(); resolve(ok ? { code: proc.exitCode, out, err } : null); };

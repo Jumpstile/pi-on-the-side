@@ -348,25 +348,37 @@ test('the uninstall program copied into the install folder starts from there (ev
   assert.match(out.text, /^uninstall usage:/, out.text);
 });
 
+test('Setup never installs an uninstaller that would run an unowned commands file', async t => {
+  const f = await fixture(t), record = path.join(f.root, 'uninstall-record.json');
+  const registry = { read: async () => null, write: async () => {} };
+  await f.run();
+  const file = path.join(f.root, 'commands.mjs');
+  await fs.writeFile(file, '// Mine\n', { flag: 'wx' });
+  await assert.rejects(registerInstallation(f.root, { registry }), /unverified install file/);
+  assert.equal(await fs.readFile(file, 'utf8'), '// Mine\n');
+  assert.equal(await exists(record), false);
+});
+
 test('a Setup run that fails after the helper files were copied does not block the next run or uninstall', async t => {
   const f = await fixture(t), rows = new Map(); let refuse = false;
   const registry = { read: async id => rows.get(id) ?? null, write: async (id, entry) => { if (refuse) throw new Error('synthetic registry refusal'); rows.set(id, { root: entry.InstallLocation, command: entry.UninstallString }); },
     remove: async id => rows.delete(id), list: async () => [...rows.values()].map(row => row.root) };
   const register = (root, options) => registerInstallation(root, { ...options, registry });
   await f.run({}, { registerUninstall: register });
-  // An install made by 0.2.17: only uninstall.mjs next to the record, the two imports not there yet.
+  // An older install, with none of the helper's current imports copied beside it.
   const recordFile = path.join(f.root, 'uninstall-record.json'), record = JSON.parse(await fs.readFile(recordFile, 'utf8'));
-  for (const name of ['clients.mjs', 'control.mjs']) { await fs.unlink(path.join(f.root, name)); delete record.software[name]; }
+  for (const name of ['clients.mjs', 'control.mjs', 'commands.mjs']) { await fs.unlink(path.join(f.root, name)); delete record.software[name]; }
   await fs.writeFile(recordFile, JSON.stringify(record, null, 2) + '\n');
   await becomeOlder(f, '0.2.11');
   refuse = true;
   await assert.rejects(f.run({}, { registerUninstall: register }), /uninstall registration failed/);
   assert.equal(await exists(path.join(f.root, 'clients.mjs')), false, 'the failed run took its copy back out');
+  assert.equal(await exists(path.join(f.root, 'commands.mjs')), false, 'the failed run took its new dependency back out');
   refuse = false;
   const again = await f.run({}, { registerUninstall: register });
   assert.ok(!again.summary.some(line => /could not be checked/.test(line)), 'the record was updated, not skipped');
   const after = JSON.parse(await fs.readFile(recordFile, 'utf8'));
-  assert.ok(after.software['clients.mjs'] && after.software['control.mjs'], 'both helper files are listed again');
+  for (const name of ['clients.mjs', 'control.mjs', 'commands.mjs']) assert.ok(after.software[name], name + ' is listed again');
   const deps = { platform: 'win32', registry, processes: async () => [], permissions: f.deps.permissions, recover: async root => root + '-recovered',
     integration: { read: async () => null, remove: async () => {} }, audit: async () => [] };
   const preview = await uninstall(f.root, {}, deps);

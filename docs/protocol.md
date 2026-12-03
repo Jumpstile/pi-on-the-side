@@ -51,6 +51,25 @@ Terminal admission keeps the existing persistent-cancellation monitor active thr
 
 The successful final bounded read is the receipt's cancellation-observation boundary, not an atomic transaction with an unrelated process publishing an abort file. An abort first published after that observation may lose to receipt advancement, even while the remaining identity checks complete; the still-active monitor can observe it but is not an atomicity guarantee. Such late cancellation does not authorize another send: every future submission retains its separate persistent-cancellation checks. Cancellation never interrupts native execution, replays a step, or proves task success.
 
+## Command tickets
+
+An OMP command for a lane (`pots lane command`, `bridge_command`) is a ticket in the lane's `control/` folder, never a plan: a command ticket never enters `plans/` and its text is never sent to the model. The files are `command-<id>.json` (the request, `{version:2,id,sessionId,command,createdAt,seq,expiresAt}`; version 1, without `seq` and `expiresAt`, is still read), `command-<id>.receipt.json` (`{version:1,id,sessionId,state,updatedAt}` and, when they apply, `observation`, `seenAt`, `reason`, `route` (`mapped` or `typed`) and the model fields `requested`, `resolved`, `actual`), `command-<id>.lock` (held for one read and one write), `typed-commands.json` (`{version:1,enabled,ompVersion,changedAt,reason}`; a missing file means typing is off) and `typed-proof-draft.json` (only while the typing check runs). `seq` is one more than the highest number among the tickets not finished, handed out under the controller lock; the lane runs tickets in `seq` order, then `createdAt`, then id, one at a time. `expiresAt` is `createdAt` plus 24 hours (5 minutes for a model change). At most 64 tickets can be waiting; finished tickets are removed a week after they finished.
+
+The receipt `state` moves only `queued` to `dispatching`, `unsupported`, `cancelled` or `expired`, and `dispatching` to `verified`, `mismatch`, `returned-unverified`, `unsupported` or `failed`. Nothing else moves, so a ticket is never run twice; a `dispatching` ticket found after an OMP restart becomes `failed` with reason `restarted`. `reason` is a key of the sentence table in `src/commands.mjs`, never text from OMP. Every reader works out the status a person sees from the receipt, the request and the clock:
+
+| Receipt | Status |
+| --- | --- |
+| none yet, or `queued` and seen by a lane | `waiting` (the reason says what for: the current task, an earlier command, a question, a compaction or the lane window) |
+| none yet or `queued`, not seen by a lane within 5 minutes, or past `expiresAt` | `timed out` (a lane that sees it later writes `expired` and never runs it) |
+| `dispatching` | `running` |
+| `verified` | `done`, confirmed by OMP |
+| `returned-unverified` | `done`, not confirmed (`failed` for a command whose result must be proven) |
+| `mismatch`, `failed` | `failed` |
+| `unsupported` | `refused` |
+| `cancelled` | `cancelled` |
+
+A ticket whose command changes the conversation holds queued plans while it waits or runs (`Store.commandHold`, trace gate `command-pending`); a model change is held by `Store.modelHold`. New plans are still accepted.
+
 ## Core JavaScript API
 
 `Store(settings, now?)` validates configuration. `ready()` validates paths. `enqueue(plan)` validates target/schema/deadline and reserves the plan ID. `ids()` returns bounded sorted IDs. `receipt(id)` reads one private receipt. `abort(id)` publishes cancellation. `Supervisor(store, adapter)` exposes `open`, `tick`, `continue`, `started(token)`, `ended(token, willContinue)` and `close`. Call `open` before scheduling anything, and `close` during orderly shutdown. The OMP adapter serializes lifecycle and polling calls through the core lane; failed persistence closes it before any subsequent API send.
