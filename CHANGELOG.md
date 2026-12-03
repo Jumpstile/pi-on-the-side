@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.16
+
+- If pots uninstall cannot finish, nothing is removed and pots keeps working.
+
 ## 1.0.15
 
 - `pots queue`, `pots cancel`, `pots abort` and `pots lane retry` now use the install's own controller credential automatically (`OMP_BRIDGE_CONTROLLER` still overrides it), and the credential errors now say what is missing and the next step.

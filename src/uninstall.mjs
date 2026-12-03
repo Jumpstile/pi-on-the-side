@@ -153,6 +153,8 @@ export function windowsPermissions(env = process.env) {
 }
 
 
+// A move that is refused changes nothing; a move that has to be undone (a later step said no) goes back by the same rename, and a copy that cannot be put back is named.
+async function putBack(target,root,permissions){try{await fs.rename(target,root);}catch{throw Object.assign(Error('private recovery verification failed; moved files retained for local recovery'),{recovery:target});}await permissions.verifyTree(root);await fs.rmdir(path.dirname(target)).catch(()=>{});}
 async function recover(root,permissions) {
  await permissions.verify(root);await permissions.verifyTree(root);
  const base=path.join(path.dirname(root),'Pi on the Side Recovery');
@@ -160,7 +162,7 @@ async function recover(root,permissions) {
  const container=path.join(base,installationId(root)+'-'+crypto.randomUUID());await fs.mkdir(container);await permissions.protect(container,true);await permissions.verifyTree(container);
  const target=path.join(container,'installation');
  try {await fs.rename(root,target);await permissions.verify(target);await permissions.verifyTree(target);await permissions.verifyTree(container);}
- catch(e) {if(!await absent(target)&&await absent(root)){try{await fs.rename(target,root);}catch{throw Object.assign(Error('private recovery verification failed; moved files retained for local recovery'),{recovery:target});}await permissions.verifyTree(root);}throw e;}
+ catch(e) {if(!await absent(target)&&await absent(root))await putBack(target,root,permissions);else if(await absent(target))await fs.rmdir(container).catch(()=>{});throw e;}
  return target;
 }
 
@@ -193,10 +195,11 @@ export async function trackAssistants(root,rows){
  await writeJson(path.join(root,RECORD),record,false,undefined,RECORD_MAX);return {tracked:rows.length};
 }
 const OWN_BEGIN='# BEGIN Pi on the Side (omp-session-bridge)',OWN_END='# END Pi on the Side (omp-session-bridge)';
+const checkAssistants=rows=>{if(!Array.isArray(rows)||rows.length>16||rows.some(row=>!row||!ASSISTANT_KINDS.includes(row.kind)||typeof row.file!=='string'||!path.isAbsolute(row.file)))throw Error('uninstall refused: unverified install file');};
+// The pots command goes last of all, so a removal that stops part-way never takes it away.
 async function removeAssistants(root,rows,removed={}){
- const preserved=[],settings=[];const keep=row=>(['claude-desktop','codex'].includes(row.kind)?settings:preserved).push(row.file);if(!Array.isArray(rows)||rows.length>16)throw Error('uninstall refused: unverified install file');
- for(const row of rows){
-  if(!row||!ASSISTANT_KINDS.includes(row.kind)||typeof row.file!=='string'||!path.isAbsolute(row.file))throw Error('uninstall refused: unverified install file');
+ const preserved=[],settings=[];const keep=row=>(['claude-desktop','codex'].includes(row.kind)?settings:preserved).push(row.file);checkAssistants(rows);
+ for(const row of [...rows.filter(r=>r.kind!=='pots-command'),...rows.filter(r=>r.kind==='pots-command')]){
   if(await absent(row.file))continue;
   try{
    await plain(row.file);const bytes=await fs.readFile(row.file);
@@ -362,22 +365,32 @@ async function uninstallInstallation(root,options={},deps=uninstallDefaults){
  const final=await previewUninstall(root,deps);if(final.status!=='ready'||JSON.stringify(final.files)!==JSON.stringify(preview.files)||JSON.stringify(final.dirs)!==JSON.stringify(preview.dirs))return {status:'blocked',reason:'installation-changed',root};
  // The handoff copy comes first: if it fails, nothing has been removed yet, not even the scheduled task.
  let handoffKept;if(options.purge)try{handoffKept=await keepHandoff(root,deps.recoveryOrigin??root);}catch{return {status:'blocked',reason:'handoff-not-copied',root,note:`The handoff file could not be copied next to the install folder, so nothing was removed from ${root}. Next: make sure you can save files in the folder that holds the install folder, then run pots uninstall again.`};}
- // The permission checks come first and the scheduled task goes only after every check has passed, so a blocked uninstall never costs the person their wake-ups.
- // A refusal keeps its own reason (and the recovery folder when files were already moved) instead of reading as "something is using them".
-let recovery,preservedExternal=[],preservedSettings=[],programGone=false,linkRemoved=false,taskGone=false;const removed={};
+ // Order of removal. 1) Everything that can say no is asked while nothing has changed. 2) The install folder is moved in one rename, which Windows refuses while any file in it is in use (a refusal changes nothing).
+ // 3) The Installed-apps entry and the Claude Code entry; if either fails the folder is moved back. 4) Only then the scheduled task, the startup launchers, the assistants' settings and, very last, the pots command.
+ // A blocked or stopped uninstall therefore leaves the pots command, the wake-up task and every setting as they were. A refusal keeps its own reason (and the recovery folder when files were already moved).
+let recovery,preservedExternal=[],preservedSettings=[],programGone=false,linkRemoved=false;const removed={},left=[];
 // Only a real "in use" error reads as something using the files; a Windows helper that did not finish, a failed host removal or any other error says what happened (the cause is kept for --details).
 const IN_USE=new Set(['EBUSY','EPERM','EACCES','ENOTEMPTY']);
-const stopped=e=>({status:'incomplete',root,reason:e.recovery?'recovery-kept':e.message===REVIEW?'permissions-review':IN_USE.has(e.code)?'locked-or-removal-failed':'removal-failed',registryRetained:true,recovery:e.recovery,wakeupsOff:taskGone,
+const stopped=e=>({status:'incomplete',root,reason:e.recovery?'recovery-kept':e.message===REVIEW?'permissions-review':IN_USE.has(e.code)?'locked-or-removal-failed':'removal-failed',registryRetained:true,recovery:e.recovery,
  ...(e instanceof HelperFailure?{note:`${e.message} Next: run pots uninstall again; if it comes back, send the Details to support.`,detail:e.detail}:UNINSTALL_ERRORS.includes(e.message)?{detail:e.message}:typeof e.code==='string'?{detail:e.code}:{})});
 // The permission checks come first and nothing is removed until they pass: a link named disabled (removed itself, never followed) goes only after them.
-try{await deps.permissions.verify(root);await deps.permissions.verifyTree(root);const mark=path.join(root,'coordinator-resume','control','disabled');if((await fs.lstat(mark).catch(()=>null))?.isSymbolicLink()){await fs.rm(mark,{force:true});linkRemoved=true;}}catch(e){return stopped(e);}
- if(options.confirmOffline&&!deps.recoveryOrigin){try{await deps.tasks?.remove(resumeTaskName(root),resumeTaskMark(root));taskGone=Boolean(deps.tasks);}catch{return {status:'blocked',reason:'task-remains',root,note:`Windows would not confirm that the scheduled task ${resumeTaskName(root)} is gone, so nothing was removed. Next: open Task Scheduler, check that this task is deleted (delete it if it is there), then run pots uninstall again.`};}}
- // root was resolved, ancestor/reparse-checked, ownership-qualified and fully
- // re-inventoried above. Recover by same-volume rename, preserving its DACL,
- // then verify the private destination before removing the app registration.
- try{if(final.record.claudeCode&&!final.hostUnverified&&await deps.integration.read())programGone=(await deps.integration.remove(final.record.claudeCode.exe))?.gone===true;{const wake=await removeResumeExternal(root,final.record.resumeExternal||[]),apps=await removeAssistants(root,final.record.assistants||[],removed);preservedExternal=[...wake,...apps.files];preservedSettings=apps.settings;}await removeNodeCopies(root);if(options.purge)await fs.rm(root,{recursive:true,force:false});else recovery=await deps.recover(root,deps.permissions);}catch(e){return stopped(e);}
- if(!await absent(root))return {status:'incomplete',root,reason:'files-remain',registryRetained:true,recovery,wakeupsOff:taskGone,preservedExternal,preservedSettings};
-try{await deps.registry.remove(preview.id);if(await deps.registry.read(preview.id))return {status:'incomplete',root,reason:'registry-remains',recovery,wakeupsOff:taskGone};}catch{return {status:'incomplete',root,reason:'registry-removal-failed',recovery,wakeupsOff:taskGone};}
+try{await deps.permissions.verify(root);await deps.permissions.verifyTree(root);}catch(e){return stopped(e);}
+ const rows=final.record.assistants||[],launchers=final.record.resumeExternal||[],taskName=resumeTaskName(root),removesTask=!deps.recoveryOrigin&&deps.tasks;
+ try{checkAssistants(rows);await verifiedResumeExternal(root,launchers);}catch(e){return stopped(e);}
+ // Task Scheduler is asked now, while nothing has changed; the task itself is deleted last.
+ if(removesTask)try{await deps.tasks.query(taskName);}catch{return {status:'blocked',reason:'task-remains',root,note:`Windows would not say whether the scheduled task ${taskName} exists, so nothing was removed and the pots command still works. Next: restart the PC, then run pots uninstall again.`};}
+ // root was resolved, ancestor/reparse-checked, ownership-qualified and fully re-inventoried above. Move it by same-volume rename, preserving its DACL, and verify the private destination before removing the app registration.
+ try{const mark=path.join(root,'coordinator-resume','control','disabled');if((await fs.lstat(mark).catch(()=>null))?.isSymbolicLink()){await fs.rm(mark,{force:true});linkRemoved=true;}
+  if(deps.recoveryOrigin)await fs.rm(root,{recursive:true,force:false});else recovery=await deps.recover(root,deps.permissions);}catch(e){return stopped(e);}
+ const undo=async refusal=>{if(recovery)try{await putBack(recovery,root,deps.permissions);}catch(e){return stopped(e);}return refusal;};
+ try{if(final.record.claudeCode&&!final.hostUnverified&&await deps.integration.read())programGone=(await deps.integration.remove(final.record.claudeCode.exe))?.gone===true;}catch(e){return undo(stopped(e));}
+ try{await deps.registry.remove(preview.id);if(await deps.registry.read(preview.id))return undo({status:'incomplete',root,reason:'registry-remains'});}catch{return undo({status:'incomplete',root,reason:'registry-removal-failed'});}
+ // Point of no return: the install folder is gone and unlisted. What follows finishes the job, and whatever cannot be finished is said, never hidden.
+ try{if(options.purge&&recovery){await fs.rm(recovery,{recursive:true,force:false});await fs.rmdir(path.dirname(recovery));}else if(recovery)await removeNodeCopies(recovery);}catch{if(options.purge)left.push(`Some files in ${recovery} could not be deleted because something is using them. Next: quit your assistant apps and OMP completely, then delete that folder yourself.`);/* a node copy kept in the recovery folder is harmless */}
+ if(removesTask)try{await deps.tasks.remove(taskName,resumeTaskMark(root));}catch{left.push(`Windows would not delete the scheduled task ${taskName}. Next: open Task Scheduler and delete that task.`);}
+ try{preservedExternal=await removeResumeExternal(root,launchers);}catch{left.push(`A startup file for the wake-ups could not be deleted. Next: delete it yourself: ${launchers.map(r=>r.path).join(', ')}.`);}
+ {const apps=await removeAssistants(root,rows,removed);preservedExternal=[...preservedExternal,...apps.files];preservedSettings=apps.settings;}
+ if(left.length)return {status:'incomplete',root,reason:'removed-with-leftovers',leftovers:true,note:left.join(' '),recovery,preservedExternal,preservedSettings,commandRemoved:removed.command===true};
  const commandRemoved=removed.command===true; // only what this uninstall really deleted: a command the person had already deleted is not claimed
  return {status:'uninstalled',root,activeFilesRemaining:0,registryPresent:false,preservedExternal,preservedSettings,commandRemoved,claudeCodeKept:final.hostUnverified||programGone,claudeCodeGone:programGone,recovery:options.purge?'none: permanent purge confirmed':recovery,handoffKept,linkRemoved,scope:'Recorded installation only; modified external resume launchers are preserved. Unrecorded downloads, manual copies and host-installed adapters are not claimed removed.'};
 }

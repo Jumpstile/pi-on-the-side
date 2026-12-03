@@ -4,7 +4,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
 import crypto from 'node:crypto';
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { autoSetup } from '../src/autosetup.mjs';
 import { main } from '../src/cli.mjs';
 import { installationId, registerInstallation, uninstallDefaults, HelperFailure, REVIEW, reviewText } from '../src/uninstall.mjs';
@@ -34,7 +34,7 @@ async function world(t, count = 2) {
     locate: async () => process.execPath, detect: async () => 'omp/18.8.6', startCheck: async () => {}, which: async () => null, openSessions: async () => 0,
     ownNode: undefined, modelRoles: undefined,
     permissions, tasks: undefined, selfTest: undefined, reinstall: async () => ({ ok: true, text: '' }), registerUninstall: (root, options) => registerInstallation(root, { ...options, registry }),
-    uninstallDeps: { ...uninstallDefaults, platform: 'win32', registry, processes: async () => [], permissions, integration: { read: async () => null, remove: async () => {} }, audit: async () => [] },
+    uninstallDeps: { ...uninstallDefaults, platform: 'win32', registry, processes: async () => [], permissions, integration: { read: async () => null, remove: async () => {} }, audit: async () => [], tasks: { query: async () => null, remove: async () => 'absent' } },
     stdout: text => out.push(text), stderr: text => err.push(text), appProcesses: async () => [], claudeDataDirs: async () => [] };
   const w = { base, apps, deps, out, err, rows };
   w.install = async (flags = []) => { out.length = err.length = 0; return main(['install', ...flags], deps); };
@@ -303,17 +303,49 @@ test('a stopped pots uninstall says what really happened: a Windows helper that 
   assert.match(timedOut.out, /\nDetails: removal-failed; check the private permissions.*no answer within 60000 ms/);
   // A file that really is in use still says so.
   const busy = await w.pots(['uninstall'], { uninstallDeps: { ...base, recover: async () => { throw Object.assign(new Error('in use'), { code: 'EBUSY' }); } } });
-  assert.match(busy.out, /something is using them\. Next: close OMP/);
+  assert.match(busy.out, /^Pi on the Side was not removed\. Some files could not be removed because something is using them: your assistant apps .* or OMP .* Nothing was removed and the pots command still works\. Next: quit your assistant apps and OMP completely, then run pots uninstall again\.$/);
   // The lock of a Setup run that is going is never something to delete.
   const lock = path.join(root, 'setup.lock'); await fs.writeFile(lock, JSON.stringify({ pid: process.pid, up: os.uptime() }));
   const live = await w.pots(['uninstall']);
   assert.match(live.out, /^Pi on the Side was not removed\. Setup or the assistant connection is working on this install right now\. Next: wait a minute/);
   assert.ok(!live.out.includes('delete only that file'), live.out);
   await fs.rm(lock);
-  // The files were moved and the wake-up task is gone, but Windows keeps the Installed apps entry: both facts are still told.
-  const kept = await w.pots(['uninstall'], { uninstallDeps: { ...base, tasks: { remove: async () => {} }, registry: { ...base.registry, remove: async () => { throw new Error('blocked'); } } } });
+  // Windows keeps the Installed apps entry: the files are moved back, nothing else was removed, and that is told in one sentence.
+  const kept = await w.pots(['uninstall'], { uninstallDeps: { ...base, tasks: { query: async () => null, remove: async () => {} }, registry: { ...base.registry, remove: async () => { throw new Error('blocked'); } } } });
   assert.equal(kept.code, 1);
-  assert.match(kept.out, /^Pi on the Side was not removed\. Windows would not remove the Pi on the Side entry under Installed apps\. Next: run pots uninstall again\. The files are in .*Pi on the Side Recovery.* The wake-up task was already removed, so wake-ups are off until you run pots install\./);
+  assert.match(kept.out, /^Pi on the Side was not removed\. Windows would not remove the Pi on the Side entry under Installed apps\. Next: run pots uninstall again\.$/);
+});
+
+test('a pots uninstall that cannot finish (a program is running in the install folder) changes nothing: pots still works, the wake-up task stays, one next step, and the next run finishes', async t => {
+  const w = await world(t, 1), shim = path.join(w.apps, 'pots.cmd'), root = path.dirname(path.dirname(w.managed)), name = installationId(root) + '-Resume';
+  const tasks = new Map([[name, 'Pi on the Side resume watchdog ' + installationId(root)]]);
+  const uninstallDeps = { ...w.deps.uninstallDeps, tasks: { query: async task => tasks.get(task) ?? null, remove: async task => { tasks.delete(task); return 'removed'; } } };
+  const holder = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { cwd: root, stdio: 'ignore', windowsHide: true });
+  const gone = new Promise(resolve => holder.once('exit', resolve));
+  await new Promise((resolve, reject) => { holder.once('spawn', resolve); holder.once('error', reject); });
+  let stuck;
+  try { stuck = await w.pots(['uninstall'], { uninstallDeps }); } finally { holder.kill(); await gone; }
+  assert.equal(stuck.code, 1);
+  assert.match(stuck.out, /^Pi on the Side was not removed\. Some files could not be removed because something is using them: .*Next: quit your assistant apps and OMP completely, then run pots uninstall again\.$/);
+  assert.doesNotMatch(stuck.out, /already removed|wake-ups are off/);
+  assert.equal(tasks.size, 1, 'the wake-up task was not removed');
+  assert.ok(await fs.stat(path.join(root, 'uninstall-record.json')), 'the install folder is untouched');
+  const run = await new Promise(resolve => execFile(process.env.ComSpec ?? 'cmd.exe', ['/d', '/c', shim, '--version'], { windowsHide: true }, (error, stdout, stderr) => resolve({ code: error?.code ?? 0, stdout, stderr })));
+  assert.equal(run.code, 0, run.stderr); assert.match(run.stdout, /^Pi on the Side \d+\.\d+\.\d+/, 'the pots command still runs');
+  const done = await w.pots(['uninstall'], { uninstallDeps });
+  assert.equal(done.code, 0, done.out); assert.match(done.out, /^Pi on the Side was removed, including the pots command\./);
+  await assert.rejects(fs.stat(shim), { code: 'ENOENT' }); await assert.rejects(fs.stat(root), { code: 'ENOENT' }); assert.equal(tasks.size, 0);
+});
+
+test('the pots command can delete itself while it runs: no "batch file cannot be found" line, and the exit code is the program\'s', async t => {
+  const w = await world(t, 1), probe = path.join(w.apps, 'probe.cmd'), script = path.join(w.base, 'delete-me.mjs');
+  await fs.writeFile(script, "import fs from 'node:fs'; fs.unlinkSync(process.argv[2]); process.exit(7);\n");
+  const text = await fs.readFile(path.join(w.apps, 'pots.cmd'), 'utf8');
+  assert.match(text, /^\(goto\) 2>nul & "/m, 'the installed command ends its own script before it runs the launcher');
+  await fs.writeFile(probe, text.replace(/"[^"]*bridge\.mjs"/, `"${script}"`));
+  const run = await new Promise(resolve => execFile(process.env.ComSpec ?? 'cmd.exe', ['/d', '/c', probe, probe], { windowsHide: true }, (error, stdout, stderr) => resolve({ code: error?.code ?? 0, stdout, stderr })));
+  assert.equal(run.stderr, ''); assert.equal(run.code, 7);
+  await assert.rejects(fs.stat(probe), { code: 'ENOENT' });
 });
 
 test('an upgrade that worked is never reported as failed because Windows still holds activate.lock; a short hold is waited out', async t => {

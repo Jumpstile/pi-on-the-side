@@ -4,7 +4,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
 import crypto from 'node:crypto';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { installationId, registerInstallation, uninstall, uninstallDefaults, claudeIntegration, uiPreview, REVIEW } from '../src/uninstall.mjs';
 import { UPGRADE_ERRORS } from '../src/update.mjs';
 
@@ -163,12 +163,12 @@ test('failed recovery verification rolls the installation back and retains regis
 
 test('a private-permission refusal stops uninstall before the wake-up task is removed and keeps its own reason; moved files that cannot be checked are named', async t => {
   let removed = 0;
-  const tasks = { remove: async () => { removed++; } };
+  const tasks = { query: async () => null, remove: async () => { removed++; } };
   const f = await fixture(t, { permissions: { verify: async () => {}, protect: async () => {}, verifyTree: async () => { throw Error(REVIEW); } } });
   f.deps.tasks = tasks;
   const refused = await uninstall(f.root, { confirmOffline: true }, f.deps);
   assert.deepEqual([refused.status, refused.installations[0].reason, refused.installations[0].recovery], ['incomplete', 'permissions-review', undefined]);
-  assert.equal(removed, 0, 'the wake-ups were not switched off by a refused uninstall'); assert.equal(refused.installations[0].wakeupsOff, false);
+  assert.equal(removed, 0, 'the wake-ups were not switched off by a refused uninstall');
   assert.equal(await exists(f.root), true);
   // Moved to recovery, check fails there, and the folder cannot be checked back in its old place either: it is back in the install folder, so nothing says "recovery".
   let checks = 0;
@@ -176,7 +176,7 @@ test('a private-permission refusal stops uninstall before the wake-up task is re
   g.deps.tasks = tasks;
   const back = await uninstall(g.root, { confirmOffline: true }, g.deps);
   assert.deepEqual([back.installations[0].reason, back.installations[0].recovery], ['permissions-review', undefined]);
-  assert.equal(removed, 1); assert.equal(back.installations[0].wakeupsOff, true, 'the task was already removed, so the result says wake-ups are off');
+  assert.equal(removed, 0, 'the folder is back, so the wake-up task was never removed');
   assert.equal(await exists(path.join(g.root, 'credentials', 'controller.json')), true);
   // The recovery copy exists but cannot be moved back: its folder is named.
   const h = await fixture(t), kept = path.join(h.base, 'Pi on the Side Recovery', 'copy', 'installation');
@@ -261,20 +261,20 @@ test('confirmed uninstall disables resume before checking processes and removes 
 test('uninstall deletes the install\'s scheduled task only when it still carries the product marker, and a preview deletes nothing', async t => {
   const f = await resumeFixture(t), name = installationId(f.root) + '-Resume', mark = 'Pi on the Side resume watchdog ' + installationId(f.root);
   const tasks = new Map([[name, '<Description>' + mark + '</Description>']]);
-  f.deps.tasks = { remove: async (task, text) => { const xml = tasks.get(task); if (xml === undefined) return 'absent'; if (!xml.includes(text)) return 'foreign'; tasks.delete(task); return 'removed'; } };
+  f.deps.tasks = { query: async task => tasks.get(task) ?? null, remove: async (task, text) => { const xml = tasks.get(task); if (xml === undefined) return 'absent'; if (!xml.includes(text)) return 'foreign'; tasks.delete(task); return 'removed'; } };
   assert.equal((await uninstall(f.root, {}, f.deps)).status, 'preview'); assert.equal(tasks.size, 1, 'a preview changes nothing');
   assert.equal((await uninstall(f.root, { confirmOffline: true, purge: true, confirmPurge: true }, f.deps)).status, 'uninstalled');
   assert.equal(tasks.size, 0);
   const other = await resumeFixture(t), otherName = installationId(other.root) + '-Resume';
   const foreign = new Map([[otherName, '<Description>somebody else made this</Description>']]);
-  other.deps.tasks = { remove: async (task, text) => { const xml = foreign.get(task); if (xml === undefined) return 'absent'; return xml.includes(text) ? (foreign.delete(task), 'removed') : 'foreign'; } };
+  other.deps.tasks = { query: async task => foreign.get(task) ?? null, remove: async (task, text) => { const xml = foreign.get(task); if (xml === undefined) return 'absent'; return xml.includes(text) ? (foreign.delete(task), 'removed') : 'foreign'; } };
   assert.equal((await uninstall(other.root, { confirmOffline: true, purge: true, confirmPurge: true }, other.deps)).status, 'uninstalled');
   assert.equal(foreign.size, 1, 'a task without the marker is never deleted');
 });
 
 test('uninstall that cannot confirm the scheduled task is gone removes nothing and says so', async t => {
   const f = await resumeFixture(t);
-  f.deps.tasks = { remove: async () => { throw new Error('scheduled task state unknown'); } };
+  f.deps.tasks = { query: async () => { throw new Error('scheduled task state unknown'); }, remove: async () => { throw new Error('scheduled task state unknown'); } };
   const result = await uninstall(f.root, { confirmOffline: true, purge: true, confirmPurge: true }, f.deps);
   assert.equal(result.status, 'incomplete');
   assert.equal(result.installations[0].reason, 'task-remains');
@@ -593,4 +593,72 @@ test('a lock that an unfinished update kept is explained as that, with the point
 
   await fs.writeFile(lock, JSON.stringify({ pid: process.pid, up: os.uptime() }));
   assert.match((await uninstall(f.root, {}, f.deps)).installations[0].note, /Either a program that is still running holds it, or a crash left it behind/);
+});
+
+// A real lock: while a program runs inside the folder, Windows refuses to move the folder.
+async function lockFolder(folder) {
+  const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { cwd: folder, stdio: 'ignore', windowsHide: true });
+  const gone = new Promise(resolve => child.once('exit', resolve));
+  await new Promise((resolve, reject) => { child.once('spawn', resolve); child.once('error', reject); });
+  return async () => { child.kill(); await gone; };
+}
+// A fake pots.cmd that the install's record owns, and a fake wake-up task with the product marker.
+async function commandAndTask(f) {
+  const apps = path.join(f.base, 'WindowsApps'), shim = path.join(apps, 'pots.cmd'), text = '@echo off\r\nREM fake pots command\r\n', log = [];
+  await fs.mkdir(apps); await fs.writeFile(shim, text);
+  await fs.writeFile(path.join(f.root, 'uninstall-record.json'), JSON.stringify({ ...f.record, assistants: [{ kind: 'pots-command', file: shim, sha256: hash(text) }] }));
+  const name = installationId(f.root) + '-Resume', tasks = new Map([[name, '<Description>Pi on the Side resume watchdog ' + installationId(f.root) + '</Description>']]);
+  const snapshot = async what => log.push([what, await exists(f.root), await exists(shim)]);
+  f.deps.tasks = { query: async task => tasks.get(task) ?? null, remove: async task => { await snapshot('task'); tasks.delete(task); return 'removed'; } };
+  const host = f.deps.integration.remove, registry = f.deps.registry.remove;
+  f.deps.integration.remove = async (...args) => { await snapshot('host'); return host(...args); };
+  f.deps.registry.remove = async (...args) => { await snapshot('registry'); return registry(...args); };
+  return { shim, tasks, log };
+}
+
+test('a folder that cannot be moved (a program is running inside it) leaves everything as it was: the pots command, the wake-up task, the Claude Code entry and the Installed apps entry; the next run finishes', async t => {
+  const f = await fixture(t, { claude: true }), { shim, tasks, log } = await commandAndTask(f);
+  f.registrations.set(f.record.id, { root: f.root, command: f.record.command });
+  const release = await lockFolder(f.root);
+  let stuck;
+  try { stuck = (await uninstall(f.root, { confirmOffline: true }, f.deps)).installations[0]; } finally { await release(); }
+  assert.deepEqual([stuck.status, stuck.reason, stuck.recovery], ['incomplete', 'locked-or-removal-failed', undefined]);
+  assert.equal(await exists(shim), true, 'the pots command is still there');
+  assert.equal(tasks.size, 1, 'the wake-up task was not removed');
+  assert.equal(f.removedHost, 0); assert.equal(f.registrations.has(f.record.id), true);
+  assert.deepEqual(log, []);
+  assert.equal(await fs.readFile(path.join(f.root, 'credentials', 'controller.json'), 'utf8'), 'controller-credential-fixture-bytes');
+  assert.deepEqual(await fs.readdir(path.join(f.base, 'Pi on the Side Recovery')), [], 'the refused move leaves no recovery folder behind');
+  const again = await uninstall(f.root, { confirmOffline: true }, f.deps);
+  assert.equal(again.status, 'uninstalled', JSON.stringify(again));
+  assert.equal(await exists(f.root), false); assert.equal(await exists(shim), false); assert.equal(tasks.size, 0);
+});
+
+test('a removal that works takes things away in this order: the install folder, the Claude Code entry, the Installed apps entry, the wake-up task, and the pots command last', async t => {
+  const f = await fixture(t, { claude: true }), { shim, tasks, log } = await commandAndTask(f);
+  f.registrations.set(f.record.id, { root: f.root, command: f.record.command });
+  const result = (await uninstall(f.root, { confirmOffline: true }, f.deps)).installations[0];
+  assert.deepEqual([result.status, result.commandRemoved], ['uninstalled', true]);
+  assert.deepEqual(log, [['host', false, true], ['registry', false, true], ['task', false, true]], 'each step: [name, install folder still there, pots command still there]');
+  assert.equal(await exists(shim), false); assert.equal(tasks.size, 0); assert.equal(f.registrations.size, 0);
+});
+
+test('when the Installed apps entry cannot be removed the install folder is moved back and nothing else is touched', async t => {
+  const f = await fixture(t), { shim, tasks, log } = await commandAndTask(f);
+  f.registrations.set(f.record.id, { root: f.root, command: f.record.command });
+  f.deps.registry.remove = async () => { throw new Error('refused'); };
+  const stuck = (await uninstall(f.root, { confirmOffline: true }, f.deps)).installations[0];
+  assert.deepEqual([stuck.status, stuck.reason, stuck.recovery], ['incomplete', 'registry-removal-failed', undefined]);
+  assert.equal(await exists(path.join(f.root, 'credentials', 'controller.json')), true);
+  assert.equal(await exists(shim), true); assert.equal(tasks.size, 1); assert.deepEqual(log, []);
+  assert.deepEqual(await fs.readdir(path.join(f.base, 'Pi on the Side Recovery')), []);
+});
+
+test('a scheduled task that cannot be deleted after the install is gone is reported as the one thing left, with a step that works', async t => {
+  const f = await fixture(t), { shim, tasks } = await commandAndTask(f);
+  f.deps.tasks.remove = async () => { throw new Error('scheduled task not removed'); };
+  const result = (await uninstall(f.root, { confirmOffline: true }, f.deps)).installations[0];
+  assert.deepEqual([result.status, result.reason, result.leftovers], ['incomplete', 'removed-with-leftovers', true]);
+  assert.match(result.note, /scheduled task .* Next: open Task Scheduler and delete that task\.$/);
+  assert.equal(await exists(f.root), false); assert.equal(await exists(shim), false); assert.equal(tasks.size, 1);
 });

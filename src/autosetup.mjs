@@ -492,11 +492,13 @@ async function finish({ root, runtime, sessions, skipped, notBound, dropped, ret
 // `pots` is a real command, like `omp`: a one-line pots.cmd in the folder Windows already puts on every user's PATH
 // (no PATH or registry change, so removing it is just deleting that file). It runs the fixed launcher, so it keeps
 // working across upgrades. Only a file that carries this marker is ever replaced.
+// `pots uninstall` deletes this very file while cmd.exe is still running it, and cmd then reads on from the deleted file, prints
+// "The batch file cannot be found." and loses the exit code. `(goto) 2>nul &` ends the script first and runs the launcher on the same line, so nothing is read after it.
 const SHIM_MARK = 'REM Pi on the Side command (omp-session-bridge)';
 export const commandFile = deps => path.join(deps.env.LOCALAPPDATA || path.join(deps.home, 'AppData/Local'), 'Microsoft', 'WindowsApps', 'pots.cmd');
 async function installCommand(deps, launcher) {
   const file = commandFile(deps), folder = path.dirname(file);
-  const text = `@echo off\r\n${SHIM_MARK}\r\n"${deps.nodeExecutable}" "${launcher}" %*\r\n`;
+  const text = `@echo off\r\n${SHIM_MARK}\r\n(goto) 2>nul & "${deps.nodeExecutable}" "${launcher}" %*\r\n`;
   const onPath = String(deps.env.PATH ?? deps.env.Path ?? '').split(';').some(entry => entry.replace(/\\$/, '').toLowerCase() === folder.toLowerCase());
   if (!await exists(folder)) return { file, created: false, onPath, note: 'The pots command was not added because Windows has no WindowsApps folder here. Use the launchers listed by pots install --details.' };
   const old = await fs.readFile(file, 'utf8').catch(() => null);

@@ -248,11 +248,10 @@ const WHY = {
   'unverified-files': 'The install folder has a file that Pi on the Side did not make, so nothing was removed. Next: move your own files out of the install folder (pots uninstall --details lists them), then run pots uninstall again.',
   'unresolved-external-copies': 'Another copy of Pi on the Side was found outside the install folder. Next: remove that copy the way you installed it, then run pots uninstall again.',
   'unverified-recovery-containers': 'The recovery folder next to the install holds something Pi on the Side did not make. Next: look at it (pots uninstall --details names it), keep what you need, then run pots uninstall again.',
-  'files-remain': 'Some files are still in the install folder because something is using them. Next: close OMP and your assistants, then run pots uninstall again.',
   'registry-remains': 'Windows still lists Pi on the Side under Installed apps. Next: run pots uninstall again; if it comes back, remove the entry in Settings > Apps.',
   'registry-removal-failed': 'Windows would not remove the Pi on the Side entry under Installed apps. Next: run pots uninstall again.',
-  'locked-or-removal-failed': 'Some files could not be removed because something is using them. Next: close OMP and your assistants, then run pots uninstall again.',
-  'removal-failed': 'Pi on the Side could not finish removing everything. Next: run pots uninstall again; if it comes back, send the Details to support.',
+  'locked-or-removal-failed': 'Some files could not be removed because something is using them: your assistant apps (Claude, Codex, ChatGPT) or OMP still have Pi on the Side running. Nothing was removed and the pots command still works. Next: quit your assistant apps and OMP completely, then run pots uninstall again.',
+  'removal-failed': 'Pi on the Side could not be removed, so it was left as it was and the pots command still works. Next: run pots uninstall again; if it comes back, send the Details to support.',
   'permissions-review': 'A file or folder in the install folder is not private to you, or it is a link, and Pi on the Side does not follow links. Nothing in the install folder was removed. Next: if you made a link inside the install folder, delete the link itself (not the folder it points to), then run pots uninstall again. If you did not, send the Details to support.',
   'recovery-kept': 'The install folder was moved to a private recovery folder, but Pi on the Side could not check it there, so it stopped and kept the files. Next: do not delete the recovery folder; send the Details to support.',
   'installation-changed': 'The install folder changed while uninstall was checking it, so nothing was removed. Next: close OMP and your assistants, then run pots uninstall again.',
@@ -281,9 +280,9 @@ async function removeAll(deps, flags = []) {
   const done = parts.filter(part => part.status === 'uninstalled'), shimGone = done.some(part => part.commandRemoved);
   const why = parts.find(row => !['uninstalled', 'already-absent'].includes(row.status)) ?? result;
   const reason = why.reason ?? why.status, items = [...(why.items ?? []), ...(why.pids ?? []).map(pid => `process ${pid}`)];
-  const lead = done.length ? `Pi on the Side was only partly removed. Removed: ${done.map(part => part.root + (typeof part.recovery === 'string' ? ` (its files are in ${part.recovery})` : '')).join('; ')}.${why.root ? ` Not removed: ${why.root}.` : ''}${shimGone ? ' The pots command went with the removed install.' : ''}` : 'Pi on the Side was not removed.';
+  const lead = why.leftovers ? 'Pi on the Side was removed, except for one thing.' : done.length ? `Pi on the Side was only partly removed. Removed: ${done.map(part => part.root + (typeof part.recovery === 'string' ? ` (its files are in ${part.recovery})` : '')).join('; ')}.${why.root ? ` Not removed: ${why.root}.` : ''}${shimGone ? ' The pots command went with the removed install.' : ''}` : 'Pi on the Side was not removed.';
   const next = why.note ?? WHY[reason] ?? 'Close OMP and your assistants, then run pots uninstall again.';
-  deps.stdout(`${lead} ${shimGone ? next.replaceAll('run pots uninstall again', 'uninstall again from Settings > Apps > Installed apps (Pi on the Side!)') : next}${typeof why.recovery === 'string' ? ` The files are in ${why.recovery}.` : ''}${why.wakeupsOff ? ' The wake-up task was already removed, so wake-ups are off until you run pots install.' : ''}${flags.includes('--details') ? `\nDetails: ${reason}${items.length ? ` (${items.join(', ')})` : ''}${typeof why.detail === 'string' ? `; ${why.detail}` : ''}` : ''}`);
+  deps.stdout(`${lead} ${shimGone ? next.replaceAll('run pots uninstall again', 'uninstall again from Settings > Apps > Installed apps (Pi on the Side!)') : next}${typeof why.recovery === 'string' ? ` The files are in ${why.recovery}.` : ''}${flags.includes('--details') ? `\nDetails: ${reason}${items.length ? ` (${items.join(', ')})` : ''}${typeof why.detail === 'string' ? `; ${why.detail}` : ''}` : ''}`);
   return 1;
 }
 const usage = () => { throw new Error(USAGE); };
