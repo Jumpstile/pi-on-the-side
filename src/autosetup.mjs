@@ -13,7 +13,7 @@ import { detectHost } from './host.mjs';
 import { windowsProcesses } from './live.mjs';
 import { NAME, MAX_CONNECTIONS, CONNECTION_ERRORS, readConnections, registerConnection, closeConnection, loadConnection, dropUnavailableConnections } from './connections.mjs';
 import { compareVersions, isOurLauncher, prepareManagedRuntime, startCheck, UPGRADE_ERRORS, MESSAGES as UPDATE_MESSAGES } from './update.mjs';
-import { configureAssistants, windowsTasks } from './clients.mjs';
+import { configureAssistants, claudeCommand, windowsTasks } from './clients.mjs';
 import { resumeOptions, installCoordinatorResume, autoResumeOptions, applyResumeTask, logProblem, selfTest, wakeupsOffFile, wakeupsOnFile, WAKEUPS_ON_AGAIN, WAKEUPS_FORGOTTEN } from './coordinator-resume-setup.mjs';
 import { ensureWatchSettings, validateWatchSettings } from './lane-watch.mjs';
 import { modelRolesStatus } from './model-setup.mjs';
@@ -294,8 +294,11 @@ async function locateExecutable(name, env) {
   return null;
 }
 // The assistant's own command line (for example `claude mcp add`), no shell, bounded time and output.
-const runClient = (exe, args) => new Promise((resolve, reject) => execFile(exe, args, { windowsHide: true, shell: false, timeout: 30000, maxBuffer: 262144 },
-  (error, stdout) => error ? reject(new Error('assistant command failed')) : resolve({ stdout })));
+const runClient = async (exe, args) => {
+  const { command, args: full } = await claudeCommand(exe, args);
+  return new Promise((resolve, reject) => execFile(command, full, { windowsHide: true, shell: false, timeout: 30000, maxBuffer: 262144 },
+    (error, stdout) => error ? reject(new Error('assistant command failed')) : resolve({ stdout })));
+};
 const writeAtomic = async (file, bytes) => {
   const temp = file + '.' + crypto.randomBytes(4).toString('hex') + '.tmp';
   await fs.writeFile(temp, bytes, { flag: 'wx', mode: 0o600 });

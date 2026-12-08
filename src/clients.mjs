@@ -4,6 +4,14 @@ import crypto from 'node:crypto';
 import os from 'node:os';
 import { plain } from './control.mjs';
 import { execFile } from 'node:child_process';
+import { resolveResumeExecutable } from './coordinator-resume.mjs';
+
+// Windows cannot run an npm .cmd shim without a shell, so it is run the way the resume code already does: Node on the package's own script.
+export async function claudeCommand(exe, args, env = process.env) {
+  if (!/\.cmd$/i.test(exe)) return { command: exe, args };
+  const { executable, prefix } = await resolveResumeExecutable('claude', exe, { env });
+  return { command: executable, args: [...prefix, ...args] };
+}
 
 // Connects the assistant apps on this computer to the Pi on the Side MCP server so
 // that running the installer is the only configuration step. Every external file
@@ -649,10 +657,10 @@ export async function configureAssistants(options, deps) {
     return null;
   };
 
-  const exe = wantClaude ? await find(['claude.exe', 'claude']) : null;
+  const exe = wantClaude ? await find(['claude.exe', 'claude.cmd']) : null;
   const desktops = wantClaude ? await claudeSettingsFiles(ctx.deps) : [];
   const codexFolder = wantChat ? await dirState(codexHome(ctx.deps)) : 'absent';
-  const codexExe = wantChat && codexFolder === 'absent' ? await find(['codex.exe', 'codex']) : null;
+  const codexExe = wantChat && codexFolder === 'absent' ? await find(['codex.exe', 'codex.cmd']) : null;
   const present = { code: exe !== null, codex: codexFolder !== 'absent' || codexExe !== null };
   const none = !present.code && !present.codex && desktops.length === 0;
 
@@ -716,7 +724,7 @@ export async function configureAssistants(options, deps) {
     await guard(CX, 'connection', () => releaseCodex(ctx, !(wantChat && present.codex)));
   } else if (director === 'codex' && connected(CX)) {
     ctx.releasing = CX;
-    claudeCode = (await guard(CC, 'connection', async () => releaseClaude(ctx, await find(['claude.exe', 'claude'])))) ?? null;
+    claudeCode = (await guard(CC, 'connection', async () => releaseClaude(ctx, await find(['claude.exe', 'claude.cmd'])))) ?? null;
     if (!wantClaude) await guard(CD, 'connection', () => releaseDesktop(ctx));
   } else if (director === null && !wantChat && connected(CD)) {
     ctx.releasing = CD;

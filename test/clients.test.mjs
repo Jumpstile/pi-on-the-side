@@ -4,7 +4,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
 import crypto from 'node:crypto';
-import { configureAssistants, SERVER_NAME, windowsTasks } from '../src/clients.mjs';
+import { configureAssistants, claudeCommand, SERVER_NAME, windowsTasks } from '../src/clients.mjs';
 
 const BEGIN = '# BEGIN Pi on the Side (omp-session-bridge): written by its installer; a backup is kept in the install folder';
 const END = '# END Pi on the Side (omp-session-bridge)';
@@ -220,15 +220,15 @@ test('Claude Desktop that is not installed produces no item at all', async t => 
   assert.equal(result.needsYou.length, 0);
 });
 
-test('which finds Claude Code under the plain name claude and Codex by its program when no folder exists', async t => {
+test('which finds an npm Claude Code (claude.cmd) and Codex by its program when no folder exists', async t => {
   const w = await world(t, { code: false, desktop: false, codex: false, codexExe: true });
-  w.exes.claude = path.join(w.base, 'bin', 'claude');
-  await fs.writeFile(w.exes.claude, 'fake');
+  w.exes['claude.cmd'] = path.join(w.base, 'bin', 'claude.cmd');
+  await fs.writeFile(w.exes['claude.cmd'], 'fake');
   const result = await w.go();
   assert.equal(byClient(result, 'Claude Code').status, 'configured');
   assert.equal(byClient(result, CODEX).status, 'configured');
   assert.ok(await exists(w.codexFile));
-  assert.equal(result.claudeCode.exe, w.exes.claude);
+  assert.equal(result.claudeCode.exe, w.exes['claude.cmd']);
 });
 
 test('a second identical run changes nothing: no writes, no claude calls, no backups', async t => {
@@ -814,4 +814,18 @@ test('removing the scheduled task is reported only when Windows confirmed it: a 
   const refused = tasks(args => args.includes('/XML') ? { code: 0, stdout: '<Description>' + mark + '</Description>' } : { code: args.includes('/Delete') ? 1 : 0, stdout: '' });
   await assert.rejects(refused.remove(name, mark), /not removed/);
   assert.equal(await tasks(args => ({ code: 0, stdout: args.includes('/XML') ? '<Description>' + mark + '</Description>' : '' })).remove(name, mark), 'removed');
+});
+
+test('an npm claude.cmd is run through Node on the package script, a real exe is run as it is', { skip: process.platform !== 'win32' }, async t => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'pots-npm-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const root = path.join(dir, 'node_modules', '@anthropic-ai', 'claude-code');
+  await fs.mkdir(root, { recursive: true });
+  await fs.writeFile(path.join(root, 'package.json'), JSON.stringify({ name: '@anthropic-ai/claude-code', bin: { claude: 'cli.js' } }));
+  await fs.writeFile(path.join(root, 'cli.js'), '');
+  const cmd = path.join(dir, 'claude.cmd');
+  await fs.writeFile(cmd, '');
+  assert.deepEqual(await claudeCommand(cmd, ['mcp', 'list']), { command: process.execPath, args: [path.join(root, 'cli.js'), 'mcp', 'list'] });
+  assert.deepEqual(await claudeCommand('C:\\x\\claude.exe', ['mcp']), { command: 'C:\\x\\claude.exe', args: ['mcp'] });
+  await assert.rejects(claudeCommand(path.join(dir, 'other', 'claude.cmd'), []));
 });

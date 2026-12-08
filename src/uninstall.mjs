@@ -2,7 +2,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import os from 'node:os';
-import {claudeLocations,windowsTasks,MAX_BYTES} from './clients.mjs';
+import {claudeLocations,claudeCommand,windowsTasks,MAX_BYTES} from './clients.mjs';
 import {isKeptLock,isStaleLock,same,writeJson} from './control.mjs';
 import {execFile} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
@@ -175,7 +175,7 @@ export function claudeIntegration({home=os.homedir(),env=process.env,run=clientR
  async read(){if(await absent(file))return null;const s=await plain(file);if(s.size>MAX_BYTES)throw Error('uninstall refused: host registration ownership unavailable');const value=JSON.parse(await fs.readFile(file,'utf8'));return value.mcpServers?.['omp-session-bridge']??null;},
  async remove(exe){if(await absent(exe))return {gone:true};await plain(exe);await run(exe,['mcp','remove','omp-session-bridge','--scope','user']);if(await this.read())throw Error('uninstall refused: host entry remains');return {gone:false};}
 };}
-function clientRun(exe,args){return new Promise((resolve,reject)=>execFile(exe,args,{windowsHide:true,shell:false,timeout:20000,maxBuffer:65536},e=>e?reject(Error('uninstall refused: native host removal failed')):resolve()));}
+async function clientRun(exe,args){const c=await claudeCommand(exe,args);return new Promise((resolve,reject)=>execFile(c.command,c.args,{windowsHide:true,shell:false,timeout:20000,maxBuffer:65536},e=>e?reject(Error('uninstall refused: native host removal failed')):resolve()));}
 export async function trackClaudeCode(root,exe,integration=claudeIntegration()){
  await rootPath(root);await plain(exe);const record=await json(path.join(root,RECORD));if(record.root!==root||record.id!==installationId(root)||record.type!=='pi-on-the-side-uninstall')throw Error('uninstall refused: installation ownership missing');
  // A settings file that cannot be read now means this one registration cannot be verified: it is not recorded, and setup goes on.
