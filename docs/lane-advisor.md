@@ -8,7 +8,7 @@ An OMP lane can have an advisor. The advisor is a second model that watches each
 
 `pots lane state` reads the newest of those answers. It adds the model to the end of the lane's line. It does not call any model, and it changes nothing.
 
-Why this helps: the model in your settings and the model that answers can differ. A named advisor in OMP's `WATCHDOG.yml` file with its own `model:` line wins over the `advisor` role in `config.yml`. The line from `pots lane state` shows what really happened.
+Why this helps: the model in your settings and the model that answers can differ. A named advisor in OMP's `WATCHDOG.yml` file with its own `model:` line wins over the `advisor` role in `config.yml`. (This comes from reading how OMP 19.4.9 is built and from the saved advisor records on one PC. It is not yet confirmed by a test run, so check it on your own setup.) The line from `pots lane state` shows what really happened.
 
 ## First-time walkthrough
 
@@ -54,7 +54,7 @@ nolane: not on the lane list
 
 The assistant tool `bridge_lane_state` gives the same facts. When there is an advisor record it adds an `advisor` field with the same text.
 
-Which advisor OMP runs is set in OMP, not here. In OMP, `advisor:` in `config.yml` turns the advisor on. The `advisor` entry under `modelRoles:` sets the default advisor model. A roster file `WATCHDOG.yml` (in your OMP agent folder, or in a project) can list named advisors. An entry there with its own `model:` line uses that model and ignores the role. An entry with no `model:` line uses the role.
+Which advisor OMP runs is set in OMP, not here. In OMP, `advisor:` in `config.yml` turns the advisor on. The `advisor` entry under `modelRoles:` sets the default advisor model. A roster file `WATCHDOG.yml` (in your OMP agent folder, or in a project) can list named advisors. An entry there with its own `model:` line uses that model and ignores the role. An entry with no `model:` line uses the role. (Same note: read from OMP, not yet confirmed by a test run.)
 
 ## When something is off or missing
 
