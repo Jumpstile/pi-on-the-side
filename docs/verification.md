@@ -4,7 +4,7 @@ What was checked for this version and what was not. Older run records were remov
 
 ## Checked by the automated tests (disposable folders and fake scheduled tasks; no real install, registry, GitHub or network)
 
-- Node 26.13.0 on Windows, `node --test` over every test file: 1009 tests, 1009 passed, 0 failed, 0 cancelled, 0 skipped. `npm run check` (syntax check of every Node runtime file; the TypeScript adapter `extension/bridge.ts` is not covered by it and is exercised by the adapter tests instead, which need a Node that strips types) passed. Node 22.0 and 22.1 themselves were not run.
+- Node 24.23.0 on Windows, `node --test` over every test file: 1162 tests, 1159 passed, 3 failed, 0 cancelled, 0 skipped. The 3 failures come from that PC, not the product: two saved-session-limit tests ran out of open files, and the one-line installer test needs Get-FileHash, which that PC lacks. `npm run check` (syntax check of every Node runtime file; the TypeScript adapter `extension/bridge.ts` is not covered by it and is exercised by the adapter tests instead, which need a Node that strips types) passed. Node 22.0 and 22.1 themselves were not run.
 - The install and upgrade path, the `pots` commands, uninstall (recovery, purge, ownership checks, locks, scheduled task), the Claude Code, Claude Desktop and Codex registrations, the lane watcher, the wake-up watchdog (quota, dedupe, event list, lock takeover), the self-test, the MCP adapter and the update bundle.
 
 ## Checked once on a real Windows PC (throwaway scheduled tasks, removed afterwards)

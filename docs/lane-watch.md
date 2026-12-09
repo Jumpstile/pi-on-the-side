@@ -103,7 +103,7 @@ The watcher normally waits 5 minutes without a reply. It gives an open tool call
 | Not responding | On Windows, closes the lane and the processes it started, including any tool that is still running. Restores it and queues `continue` only after confirming they closed. If it cannot confirm that, it does not restore the lane. |
 | Waiting for an answer to a question | Nothing. The question is only shown. OMP can answer a waiting question by itself after a timeout, but it uses the answers the model preselected, which is a guess, and a restore asks the same question again |
 
-Rules for every action: at most 3 tries per stall, at least 10 minutes apart. The count starts again only after the lane replies. If it still does not answer after the third try, `pots lane list` and the status tools say the owner is needed. Nothing is done for a lane that finished normally or that the owner closed. A lane needs a watcher and its own controller credential file to recover by itself.
+Rules for every action: at most 3 tries per stall, at least 10 minutes apart. The count starts again only after the lane replies. If it still does not answer after the third try, `pots lane list` and the status tools say the owner is needed. Nothing is done for a lane that finished normally or that the owner closed. A lane needs a watcher to recover by itself.
 
 A command or model change that is already waiting holds back the try before the watcher closes the lane. The watcher does not restart a lane while it works on a command it accepted (for up to 15 minutes).
 

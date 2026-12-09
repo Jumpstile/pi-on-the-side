@@ -8,10 +8,10 @@ Use the **v1.0.17 release** once it is published. Confirm its tag commit and the
 
 1. Confirm the candidate checksum. Follow [Start here](release-quickstart.md) on
    a disposable local project. Setup connects every saved session it finds, so
-   use a disposable account or sessions. Keep one directing assistant. Keep
+   use a disposable account or sessions.  Keep
    existing owner workflows and models untouched.
 2. Let Setup connect Claude Code by itself (it registers the server and the
-   Claude skill) or, for Claude Desktop, open the `.mcpb` file from the release with Claude Desktop (the install itself already connects Claude Desktop through its settings file, so this is only the manual way). Expect nine bridge tools, including
+   Claude skill) or, for Claude Desktop, open the `.mcpb` file from the release with Claude Desktop (the install itself already connects Claude Desktop through its settings file, so this is only the manual way). Expect eleven bridge tools, including
    `bridge_lanes_status`, `bridge_lane_state`, `bridge_lane_watch_lines` and `bridge_coordinator_heartbeat`. Ask for status of
    the **exact connection name** shown in the `pots install --details` output; verify its project/session in
    OMP. Never choose a project by window title.

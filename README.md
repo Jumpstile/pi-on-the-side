@@ -9,7 +9,7 @@ Technical name: `omp-session-bridge`. Existing commands, configuration and conne
 ## What it does
 
 - **One line installs everything.** Paste it in PowerShell. Every OMP session you have saved is connected, your assistants are connected and wake-ups are set up. There is nothing to pick and nothing to answer.
-- **Your assistant does the sending, you stay in charge.** You approve a task and the assistant hands it to one project's OMP session, then checks on it. Only one assistant can send or cancel work; any other can only look. `/bridge disable` pauses new work and `/bridge enable` resumes it.
+- **Your assistant does the sending, you stay in charge.** You approve a task and the assistant hands it to one project's OMP session, then checks on it. Any of your assistants can send or cancel work, with no setup. `/bridge disable` pauses new work and `/bridge enable` resumes it.
 - **Every project stays separate.** Each has its own queue, plans and results.
 - **You are told when work finishes.** A built-in watcher notices within seconds, and a scheduled wake-up starts Claude Code or Codex for you. Waiting costs no network and no model. See [lane watcher](docs/lane-watch.md) and [waking an assistant](#waking-an-assistant-when-a-lane-finishes).
 - **Honest results.** A receipt says what happened, not whether the work was good. Check OMP's output and the project itself.
@@ -74,7 +74,7 @@ The upgrade is never refused because OMP is open. A running session keeps the fi
 
 ### What `pots install` writes
 
-`node bin/bridge.mjs setup-auto` is what `pots install` runs (`pots install` uses the defaults): it copies an allowlisted runtime, makes the private controller credential, connects every saved session, connects the assistants and sets up the wake-up watchdog. It uses owner-only permissions, never steals an existing controller and never starts OMP. Repeating it replaces no key, binding or receipt; unsafe or ambiguous existing state refuses reuse. Options for the command line: `--session <saved-file>` (connect only that one), `--root`, `--name` (with `--session`), `--session-dir`, `--clients claude|chatgpt|both` (default both), `--no-coordinator-wakeups` (off) or `--coordinator-wakeups` (on again; not both, and the off flag cannot be combined with the resume options), and the wake-up options in [coordinator resume](docs/coordinator-resume.md).
+`node bin/bridge.mjs setup-auto` is what `pots install` runs (`pots install` uses the defaults): it copies an allowlisted runtime, keeps a private credential file (only needed to go back to 1.0.16), connects every saved session, connects the assistants and sets up the wake-up watchdog. It uses owner-only permissions, never starts OMP. Repeating it replaces no key, binding or receipt; unsafe or ambiguous existing state refuses reuse. Options for the command line: `--session <saved-file>` (connect only that one), `--root`, `--name` (with `--session`), `--session-dir`, `--clients claude|chatgpt|both` (default both), `--no-coordinator-wakeups` (off) or `--coordinator-wakeups` (on again; not both, and the off flag cannot be combined with the resume options), and the wake-up options in [coordinator resume](docs/coordinator-resume.md).
 
 The install folder holds `runtime\current` (launcher and `current.json` pointer, with `versions\<version>` folders), `credentials\controller.json`, `connections` (the list of connected sessions), `sessions\<id>` (one project's private state), `launchers\<name>` and `backups`.
 
@@ -163,7 +163,7 @@ What the lists show: `pots status` and `bridge_lanes_status` read only the plans
 
 ### Assistant adapter
 
-A local stdio MCP adapter with eleven tools (status, enqueue, receipt, cancel-future, `bridge_lanes_status`, `bridge_lane_state`, `bridge_lane_watch_lines`, and `bridge_coordinator_heartbeat`) is configured by Setup for Claude Code and the ChatGPT desktop app / Codex, and can be packaged privately for Claude Desktop. See [desktop adapter](docs/desktop.md). Remote Desktop Commander is an optional remote-assistant tool only; this local bridge does not need it.
+A local stdio MCP adapter with eleven tools (`bridge_status`, `bridge_lanes_status`, `bridge_lane_state`, `bridge_lane_watch_lines`, `bridge_coordinator_heartbeat`, `bridge_enqueue`, `bridge_receipt`, `bridge_cancel`, `bridge_command`, `bridge_ask_read` and `bridge_ask_answer`) is configured by Setup for Claude Code and the ChatGPT desktop app / Codex, and can be packaged privately for Claude Desktop. See [desktop adapter](docs/desktop.md). Remote Desktop Commander is an optional remote-assistant tool only; this local bridge does not need it.
 
 ### Updates and removal
 

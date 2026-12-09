@@ -5,10 +5,10 @@ There is no installer program: the product is commands only (the one-line instal
 `test/install-output.test.mjs` covers `pots install` and `pots instructions`: the one-sentence result and its next step, input refusal and transcript non-disclosure, and that every next step is a command or a file. `test/pots.test.mjs` covers the `pots` commands (install, upgrade with a session open and with stable, prerelease or both published, a corrupt download, status, uninstall) against fake releases, and runs `scripts/install.ps1` against a fake `gh` (stable only, prerelease only, both, none). Attach `scripts/install.ps1` to every release: it is the one-line installer, and the paste line downloads it from the newest release. `test/package.test.mjs` checks the packed bundles. `scripts/pack-mcpb.mjs` builds the update bundle `omp-session-bridge-<version>.zip` that the bridge's own updater requires on a release (see the release checklist in `docs/update.md`). It contains no Node/OMP download or credentials. Existing automatic setup tests still cover current-user Windows ACLs, unchanged records/controllers and duplicate-process guards.
 
 `test/controller.test.mjs` runs local Node children with deterministic
-stdin/stdout barriers. It covers cross-process acquisition/write/handoff races,
-crash-lock retention, CLI/MCP ownership, named-session isolation, same-name
-clients with different capabilities, legacy refusal and unchanged unknown or
-in-flight receipts across handoff. These tests never invoke OMP or a provider.
+stdin/stdout barriers. It covers writes with no credential, the refusal of a
+lane's own OMP, write serialization across processes, a stuck write lock
+clearing after 60 seconds, the 1.0.16 acquire and handoff commands, and plain
+credential error messages. These tests never invoke OMP or a provider.
 
 For a fresh-process crash/recovery smoke, run these commands as three separate Node invocations with the same **new disposable absolute root**:
 

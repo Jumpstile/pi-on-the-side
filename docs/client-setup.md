@@ -2,7 +2,7 @@
 
 Pi on the Side! connects local clients to OMP sessions. Use an approved local assistant to send work to a chosen project and check what the bridge recorded. The product is designed to work across OMP versions; compatibility problems are bugs to fix. Not every past or future release has been tested.
 
-Complete [OMP setup](release-quickstart.md) once. Setup connects Claude Code and the ChatGPT desktop app / Codex by itself, with coordinator wake-ups on (the command line `setup-auto --clients` and `--no-coordinator-wakeups` can change that), so only another client needs the values below. These are filenames, not credential contents. Exactly one connected assistant directs (Claude Code first, then ChatGPT / Codex, then Claude Desktop) and gets the private write-access file; any other is a read-only viewer. Switching directors needs a separate credential and [explicit handoff](controllers.md).
+Complete [OMP setup](release-quickstart.md) once. Setup connects Claude Code and the ChatGPT desktop app / Codex by itself, with coordinator wake-ups on (the command line `setup-auto --clients` and `--no-coordinator-wakeups` can change that), so only another client needs the values below. These are filenames, not credential contents. Any connected assistant can send tasks, commands, model switches, cancels and answers to any lane with no credential file and no extra setup. Setup still saves a write-access file for one assistant (Claude Code first, then ChatGPT / Codex, then Claude Desktop) so going back to version 1.0.16 works; see [controllers](controllers.md).
 
 Setup writes the coordinator instructions itself: for Claude Code it installs the `pi-on-the-side` Claude skill under your Claude folder; ChatGPT custom instructions are an account setting that no program can change, so `pots instructions` prints the text and you paste it once under Settings > Personalization > Custom instructions. These instructions describe coordinator behavior; they do not create a ChatGPT cloud connector. The registration locations Setup uses (the Claude skills folder and `.codex\config.toml`) were not tried against a real Claude or Codex install.
 
@@ -16,8 +16,8 @@ Setup adds the `omp-session-bridge` server to Codex's `config.toml` (one marked 
 
 The paste step for ChatGPT's custom instructions (`pots instructions`) appears only when Setup finds an app folder whose name starts with `OpenAI.ChatGPT-Desktop_` in `%LOCALAPPDATA%\Packages` (the name the Windows ChatGPT app has on a PC that has it). Other OpenAI packages, such as Codex, do not count. If your ChatGPT desktop app is installed another way, the step can be missing. `pots instructions` prints the text whenever Setup has saved it, so you can paste it yourself either way.
 
-1. Check for `bridge_status`, `bridge_enqueue`, `bridge_receipt`, `bridge_cancel`, `bridge_lanes_status`, `bridge_lane_state`, `bridge_lane_watch_lines` and `bridge_coordinator_heartbeat`; request named status first.
-2. If the tools are missing, compare these values with the client's local **STDIO** MCP settings: command = the Node.js program Setup used; arguments = `<install folder>\runtime\current\bridge.mjs` then `mcp`; environment `OMP_BRIDGE_STATE` = the **Assistant folder** and `OMP_BRIDGE_CONTROLLER` = the **Permission file** (set only for the one directing assistant, and only so its adapter can connect sessions saved later; sending work needs no credential). `pots install --details` lists the folder and the file.
+1. Check for `bridge_status`, `bridge_lanes_status`, `bridge_lane_state`, `bridge_lane_watch_lines`, `bridge_coordinator_heartbeat`, `bridge_enqueue`, `bridge_receipt`, `bridge_cancel`, `bridge_command`, `bridge_ask_read` and `bridge_ask_answer`; request named status first.
+2. If the tools are missing, compare these values with the client's local **STDIO** MCP settings: command = the Node.js program Setup used; arguments = `<install folder>\runtime\current\bridge.mjs` then `mcp`; environment `OMP_BRIDGE_STATE` = the **Assistant folder** and `OMP_BRIDGE_CONTROLLER` = the **Permission file** (set only for the assistant Setup chose, and only so its adapter can connect sessions saved later; sending work needs no credential). `pots install --details` lists the folder and the file.
 
 If local STDIO settings are unavailable, stop and use the client's official guide rather than editing application internals. Codex CLI/IDE reads the same `config.toml` block; keep write approval enabled.
 
@@ -31,7 +31,7 @@ Other supported local STDIO clients may be configured using values shown by Setu
 2. Choose local **STDIO** transport.
 3. Copy the command, argument and environment values from `pots install --details` (see the list under ChatGPT desktop above).
 4. Require approval for writes, save, and refresh that client's server.
-5. Check for `bridge_status`, `bridge_enqueue`, `bridge_receipt`, `bridge_cancel`, `bridge_lanes_status`, `bridge_lane_state`, `bridge_lane_watch_lines` and `bridge_coordinator_heartbeat`; request status for the exact named connection.
+5. Check for `bridge_status`, `bridge_lanes_status`, `bridge_lane_state`, `bridge_lane_watch_lines`, `bridge_coordinator_heartbeat`, `bridge_enqueue`, `bridge_receipt`, `bridge_cancel`, `bridge_command`, `bridge_ask_read` and `bridge_ask_answer`; request status for the exact named connection.
 
 A client that accepts only remote URLs cannot connect to this package. If it requires manual configuration, use its own instructions; Setup does not invent a GUI for it. A local shell client can use the [documented CLI](../README.md#manual-setup-optional); no assistant-specific integration is needed.
 
