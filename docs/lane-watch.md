@@ -198,3 +198,5 @@ ChatGPT reaches this PC only through the local desktop (STDIO) connection descri
 
 - Should the CLI resume also start on `RESULT` and `IDLE` lines? Today it reacts to the bridge's attention events only, so a lane that writes result files without a bridge plan does not trigger it. Changing that touches the launch safety rules (cooldowns, caps, event ledger) and was left alone.
 - Real end-to-end timing with a live OMP lane and a live assistant has not been measured.
+
+See also: [Lane state and the advisor model](lane-advisor.md), which shows the advisor model a lane really used.

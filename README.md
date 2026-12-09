@@ -175,6 +175,6 @@ Windows removal (Settings > Apps > Installed apps > Pi on the Side!) moves files
 
 `npm test` runs offline fixtures (no OMP, provider or network). On Node 22 use `node --experimental-strip-types --test` and check that adapter tests do not skip; Node 22.23.3 does not support `--test-isolation=none`, which can help on the tested Node 26 runtime. CLI, MCP and packaging tests need local child processes. `npm run check` checks JavaScript syntax. Errors print fixed diagnostics, never private input.
 
-[Operations](docs/operations.md) | [Updates](docs/update.md) | [Advanced config commands](docs/advanced.md) | [Desktop adapter](docs/desktop.md) | [Protocol/API](docs/protocol.md) | [Security](SECURITY.md) | [Adapters](docs/adapters.md) | [Tester checklist](docs/tester-checklist.md) | [License](LICENSE) | [Contributing](CONTRIBUTING.md) | [Notice](NOTICE.md)
+[Operations](docs/operations.md) | [Updates](docs/update.md) | [Advanced config commands](docs/advanced.md) | [Desktop adapter](docs/desktop.md) | [Protocol/API](docs/protocol.md) | [Security](SECURITY.md) | [Adapters](docs/adapters.md) | [Tester checklist](docs/tester-checklist.md) | [License](LICENSE) | [Contributing](CONTRIBUTING.md) | [Notice](NOTICE.md) | [Lane state and advisor model](docs/lane-advisor.md)
 
 Released under the [MIT License](LICENSE). The package is marked private in its metadata only to prevent an accidental npm publication.

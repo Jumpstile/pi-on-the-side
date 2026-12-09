@@ -92,3 +92,5 @@ In named mode, tools/list adds `connection` with the registered names to the too
 This is application-level scope, not an OS sandbox. An enabled Node process runs with the Windows account's capabilities. Per-tool host approval is host-controlled: enqueue showed Allow once in the observed Desktop test, while a repeated cancellation was reported without a popup despite Needs approval. Explicit user-request/session semantics remain uncertain; do not promise a separate popup for every call. Owner task authority and native OMP permissions still apply. No blanket Always allow is required by this adapter.
 
 When no execution receipt file exists, receipt/status synthesize queued metadata plus cancellation presence; there is no explicit receiptExists flag. Missing reason/outcomes is not proof of execution. The bridge_receipt tool can succeed while returning projected queue status rather than an execution receipt.
+
+See also: [Lane state and the advisor model](lane-advisor.md), which shows the advisor model a lane really used.
