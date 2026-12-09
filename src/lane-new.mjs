@@ -8,7 +8,7 @@ import { NAME, BAD_LANE_NAME, closeConnection, readConnections, savedLaneState }
 import { connectNewSession, discoverSessions, inside } from './autosetup.mjs';
 import { exists, locateOmp } from './setup.mjs';
 import { readDiagnostic, startLaneTask } from './lane-status.mjs';
-import { ADVISOR_FINISH_LINE, readStarterRecord, starterFolder } from './lane-advisor.mjs';
+import { ADVISOR_FINISH_LINE, MAX_FOLLOW_UPS, readStarterRecord, starterFolder } from './lane-advisor.mjs';
 import { pinnedAdvisor } from './advisor-roster.mjs';
 
 // `pots lane new` (docs/lane-starter.md): checks everything, makes the lane's folder, creates and binds an OMP session, saves the lane's
@@ -16,16 +16,17 @@ import { pinnedAdvisor } from './advisor-roster.mjs';
 export const LANE_NEW_MESSAGES = Object.freeze({
   USAGE_NEW: 'Usage: pots lane new <name> --task <file> [--folder <lanes folder>] [--source <folder>] [--writer <model>] [--advisor <model> | --no-advisor] [--warn-cost <dollars>] [--max-cost <dollars>] [--max-time <time>] [--dry-run] [--details]. See docs/lane-starter.md.',
   NAME_TAKEN: 'There is already a lane called <name>. Next: pick another name, or take the old one off the list with pots lane close <name>.',
-  NO_LANES_FOLDER: "No lanes folder is set, so no lane was started. Next: add --folder <a folder for this project's lanes>, for example --folder D:\\Lanes\\MyProject. It is remembered for next time.",
+  NO_LANES_FOLDER: "No lanes folder is set, so no lane was started. Next: add --folder <a folder for this project's lanes>. It is remembered for next time.",
   FOLDER_EXISTS: 'The folder <work folder> already exists, so no lane was started and nothing in it was touched. Next: pick another lane name, or move that folder yourself.',
   TASK_UNREADABLE: 'The task file <file> could not be read (it must be a text file of at most 64 KB). No lane was started.',
   MODELS_UNREADABLE: "Pi on the Side could not read OMP's model list, so no lane was started. Next: run omp models in a terminal to see why, then try again.",
   MODEL_MISSING: "OMP does not list the <writer|advisor> model <model>, so no lane was started. Models OMP lists that look close: <up to 3, or \"none\">. Next: pick one from omp models, or leave it out to use OMP's own <default|advisor> model.",
   NO_DEFAULT_MODEL: 'OMP has no <default|advisor> model set and none was given, so no lane was started. Next: add --writer <model> (or --advisor <model>, or --no-advisor).',
   SETUP_BUSY_NEW: 'Another Pi on the Side setup is running right now, so no lane was started. Next: wait a minute and run the same command again.',
-  SESSION_NOT_FOUND: 'OMP did not save a new session for the lane, so no lane was started. <cleanup sentence>. Next: run omp in <work folder> once to see what OMP says, then try again.',
+  SESSION_NOT_FOUND: 'OMP did not save a new session for the lane, so no lane was started.<OMP result> <cleanup sentence> Next: run omp in a terminal to see what OMP says, then start again.',
   NOT_READY: 'Lane <name> was set up and its window opened, but it was not ready within a minute, so the task was not sent. Next: when the window shows OMP waiting, send it with: pots lane send <name> "<first message>"',
   ROMS: 'Pi on the Side does not create lanes in or copy from a folder named ROMS, so no lane was started.',
+  ROMS_INSIDE: 'The folder <source> holds a folder named ROMS, and Pi on the Side never copies one, so no lane was started. Next: pick a --source that has no folder named ROMS in it.',
   TOO_BIG: 'The folder <source> is too big to copy for a lane (more than 50,000 files or 20 GB). No lane was started and the partial copy was removed.',
 });
 
@@ -53,12 +54,15 @@ const stop = (text, code = 1) => Object.assign(new Error(text), { stop: true, co
 const folders = root => ({ folder: path.join(root, 'lane-starter'), settingsFile: path.join(root, 'lane-starter', 'settings.json'), rulesFile: path.join(root, 'lane-starter', 'rules.md') });
 const readsAsText = bytes => { try { return new TextDecoder('utf-8', { fatal: true }).decode(bytes); } catch { return null; } };
 
-// A path with any segment named ROMS (after links are resolved) is refused. The deepest folder that exists is resolved; the rest is appended.
+// A path with any segment named ROMS is refused: first by its own text, before the disk is touched, then again after links are resolved
+// (the deepest folder that exists is resolved; the rest is appended).
+const namesRoms = text => text.split(/[\\/]+/).some(part => part.toLowerCase() === 'roms');
 async function hasRoms(target) {
-  let existing = path.resolve(target); const rest = [];
+  const shown = path.resolve(target);
+  if (namesRoms(shown)) return true;
+  let existing = shown; const rest = [];
   while (!await exists(existing)) { rest.unshift(path.basename(existing)); const up = path.dirname(existing); if (up === existing) break; existing = up; }
-  const real = path.join(await fs.realpath(existing).catch(() => existing), ...rest);
-  return real.split(/[\\/]+/).some(part => part.toLowerCase() === 'roms');
+  return namesRoms(path.join(await fs.realpath(existing).catch(() => existing), ...rest));
 }
 
 function checkSettings(value, file, root) {
@@ -69,7 +73,7 @@ function checkSettings(value, file, root) {
     if (!Object.hasOwn(value, key)) throw bad(key, 'it is missing');
     const item = value[key];
     if (key === 'version') { if (item !== 1) throw bad(key, 'it must be 1'); continue; }
-    if (key === 'advisorFollowUps') { if (!Number.isSafeInteger(item) || item < 0 || item > 5) throw bad(key, 'use a whole number from 0 to 5'); continue; }
+    if (key === 'advisorFollowUps') { if (!Number.isSafeInteger(item) || item < 0 || item > MAX_FOLLOW_UPS) throw bad(key, `use a whole number from 0 to ${MAX_FOLLOW_UPS}`); continue; }
     if (typeof item !== 'string') throw bad(key, 'it must be text');
     if (item === '') continue;
     if (key === 'lanesFolder') { if (!path.isAbsolute(item)) throw bad(key, 'use a full folder path'); if (inside(path.resolve(item), root)) throw bad(key, 'it must not be inside the Pi on the Side install folder'); }
@@ -200,15 +204,16 @@ export async function newLane(argv, deps, host) {
     const registry = path.join(host.root, 'connections');
     const listed = (await exists(path.join(registry, 'connections.json'))) ? (await readConnections(registry)).connections : [];
     if (listed.some(row => row.name === flags.name) || await savedLaneState(registry, flags.name)) throw stop(fill(LANE_NEW_MESSAGES.NAME_TAKEN, { name: flags.name }));
-    const taskFile = path.resolve(flags.task), task = await readTask(taskFile);
+    const taskFile = path.resolve(flags.task);
     const lanes = flags.folder ?? settings.lanesFolder;
     if (!lanes) throw stop(LANE_NEW_MESSAGES.NO_LANES_FOLDER);
-    if (!path.isAbsolute(lanes)) throw stop(`The lanes folder ${lanes} is not a full folder path, so no lane was started. Next: use a full path such as D:\\Lanes\\MyProject.`);
-    const lanesFolder = path.resolve(lanes), work = path.join(lanesFolder, flags.name), starting = work + '.starting';
+    if (!path.isAbsolute(lanes)) throw stop(`The lanes folder ${lanes} is not a full folder path, so no lane was started. Next: use the full path, starting with the drive letter.`);
+    const lanesFolder = path.resolve(lanes), work = path.join(lanesFolder, flags.name);
     if (inside(lanesFolder, host.root)) throw stop(`The lanes folder ${lanesFolder} is inside the Pi on the Side install folder, so no lane was started. Next: pick a folder for your project's lanes somewhere else.`);
     for (const item of [lanesFolder, taskFile, ...(flags.source ? [path.resolve(flags.source)] : [])]) if (await hasRoms(item)) throw stop(LANE_NEW_MESSAGES.ROMS);
+    const task = await readTask(taskFile); // only after the ROMS check: a task file under a ROMS folder is never opened
     if (!await exists(lanesFolder) && !await exists(path.dirname(lanesFolder))) throw stop(`The lanes folder ${lanesFolder} and the folder around it do not exist, so no lane was started. Next: make the folder around it first, or pick another lanes folder.`);
-    for (const item of [work, starting]) if (await fs.lstat(item).then(() => true, () => false)) throw stop(fill(LANE_NEW_MESSAGES.FOLDER_EXISTS, { 'work folder': item }));
+    if (await fs.lstat(work).then(() => true, () => false)) throw stop(fill(LANE_NEW_MESSAGES.FOLDER_EXISTS, { 'work folder': work }));
     const source = flags.source ? path.resolve(flags.source) : '';
     if (source) {
       if (!(await fs.stat(source).then(stat => stat.isDirectory(), () => false))) throw stop(`The source folder ${source} is not a folder, so no lane was started. Next: fix the --source path.`);
@@ -236,27 +241,37 @@ export async function newLane(argv, deps, host) {
     // 2. Actions, under setup.lock, so the assistant adapter cannot bind the new session first under an automatic name.
     const lockFile = path.join(host.root, 'setup.lock'); let lock;
     try { lock = await acquireLock(lockFile); } catch (error) { if (error.code === 'EEXIST') throw stop(LANE_NEW_MESSAGES.SETUP_BUSY_NEW); throw error; }
-    let row, savedFolder = false, sessionFile; acted = true;
+    let row, savedFolder = false, sessionFile, copied = null; acted = true;
+    // Until the lane is on the list, a failure takes away only what this run made (the session OMP saved is OMP's and stays). `made` then holds what is left.
+    const own = (what, undo) => made.push({ what, undo });
+    const rollBack = async () => {
+      if (row) return;
+      for (let i = made.length - 1; i >= 0; i--) {
+        if (!made[i].undo) continue;
+        try { await made[i].undo(); made.splice(i, 1); } catch (error) { made[i] = { what: error?.kept ?? made[i].what }; }
+      }
+    };
     try {
-      await createStarterFiles(host.root, found, deps);
-      if (flags.folder && !settings.lanesFolder) { await writeStarterSettings(host.root, { ...settings, lanesFolder }); savedFolder = true; }
-      if (!await exists(lanesFolder)) await fs.mkdir(lanesFolder);
-      try { await copyInto(source, starting); await fs.rename(starting, work); }
-      catch (error) { await fs.rm(starting, { recursive: true, force: true, maxRetries: 3 }); throw error; }
-      made.push(`the lane folder ${work}`);
+      if (!await exists(lanesFolder)) { await fs.mkdir(lanesFolder); own(`the lanes folder ${lanesFolder}`, () => fs.rmdir(lanesFolder)); }
+      copied = await stageFolder(source, `${work}.starting-${crypto.randomBytes(6).toString('hex')}`, work);
+      own(`the lane folder ${work}`, async () => { if (!await removeOwned(work, copied)) throw Object.assign(new Error('kept'), { kept: `the lane folder ${work} (it still holds files that this start did not make, or that could not be removed)` }); });
       const sessionId = crypto.randomUUID(), began = (deps.now ?? Date.now)() - 2000;
-      const created = await run(omp, ['--print', `--cwd=${work}`, `--model=${chosen.writer}`, `--session-id=${sessionId}`, '--no-title'], { cwd: work, input: 'Reply with exactly the word ready.', timeout: 120000 }).catch(error => ({ code: -1, stdout: '', stderr: String(error?.message ?? '') }));
+      const created = await run(omp, ['--print', `--cwd=${work}`, `--model=${chosen.writer}`, `--session-id=${sessionId}`, '--no-title'], { cwd: work, input: 'Reply with exactly the word ready.', timeout: 120000 }).catch(error => ({ code: -1, timedOut: error?.message === 'timed out' }));
       const agent = env.PI_CODING_AGENT_DIR || path.join(deps.home, '.omp/agent');
       const sessions = (await discoverSessions([path.join(agent, 'sessions')]).catch(() => [])), byId = sessions.filter(item => item.sessionId === sessionId);
       const byFolder = sessions.filter(item => same(item.cwd, work) && item.time >= began), picked = byId.length ? byId : byFolder;
-      if (picked.length !== 1) throw stop(fill(LANE_NEW_MESSAGES.SESSION_NOT_FOUND, { 'cleanup sentence': undone(made).replace(/\.$/, ''), 'work folder': work }) + ompSaid(created.stderr));
+      // The OMP call must have worked, and the session must be provably this run's: the id asked for, or the one session in the folder made a moment ago.
+      if (created.code !== 0 || picked.length !== 1) { await rollBack(); throw stop(fill(LANE_NEW_MESSAGES.SESSION_NOT_FOUND, { 'OMP result': ompResult(created), 'cleanup sentence': undone(made) })); }
       sessionFile = picked[0].file;
-      made.push(`the new OMP session ${picked[0].sessionId} (OMP keeps it; it is not on the lane list)`);
+      made.push({ what: `the new OMP session ${picked[0].sessionId} (OMP keeps it; it is not on the lane list)` });
       row = await connectNewSession({ root: host.root, connectionsFolder: registry, credentialFile: path.join(host.root, 'credentials', 'controller.json'), executable: omp, detect: deps.detect, name: flags.name, sessionFile, lock });
-      made.push(`the lane's saved state ${row.stateFolder}, its launcher ${path.dirname(row.launcher)} and its starter files ${starterFolder(row.stateFolder)}`);
+      made.push({ what: `the lane's saved state ${row.stateFolder}, its launcher ${path.dirname(row.launcher)} and its starter files ${starterFolder(row.stateFolder)}` });
       try { await writeStarterFiles({ row, name: flags.name, work, chosen, followUps, rules: found.rules, roles: read.roles, task }); }
       catch (error) { await closeConnection(registry, flags.name).catch(() => {}); throw error; }
-    } finally { await lock.close().catch(() => {}); await unlinkRetry(lockFile); }
+      // The lane is made. The default settings and rules files (for the next lane) and the remembered lanes folder come last, so a start that failed leaves none of them.
+      await createStarterFiles(host.root, found, deps).catch(() => {});
+      if (flags.folder && !settings.lanesFolder) savedFolder = await writeStarterSettings(host.root, { ...settings, lanesFolder }).then(() => true, () => false);
+    } catch (error) { await rollBack(); throw error; } finally { await lock.close().catch(() => {}); await unlinkRetry(lockFile); }
     made.length = 0; acted = false;
     // 3. The window, then the first task.
     const limits = limitFlags;
@@ -267,7 +282,7 @@ export async function newLane(argv, deps, host) {
       tries: deps.modelTries, retryDelayMs: deps.modelRetryMs, modelWaitMs: deps.modelWaitMs, modelPollMs: deps.modelPollMs });
     if (!started.started) { deps.stderr(`Lane ${flags.name} was set up and its window opened, but OMP did not confirm the writer model ${chosen.writer}, so the task was not sent. Next: when the window shows OMP waiting, send it with: pots lane send ${flags.name} "${first}"`); return 1; }
     deps.stdout([`Lane ${flags.name} started and is working on your task.`, `  Folder:  ${work}`, `  Writer:  ${chosen.writer}`, `  Advisor: ${shownAdvisor}`, ...await pinNote(),
-      ...(flags.details ? [`  State folder: ${row.stateFolder}`, `  Session file: ${sessionFile}`, `  Rules sent:   ${path.join(starterFolder(row.stateFolder), 'rules.md')}`, `  OMP arguments: ${(await starterArgs(row.stateFolder)).join(' ')}`] : []),
+      ...(flags.details ? [`  State folder: ${row.stateFolder}`, `  Session file: ${sessionFile}`, `  Rules file:   ${path.join(starterFolder(row.stateFolder), 'rules.md')}`, `  OMP arguments: ${(await starterArgs(row.stateFolder)).join(' ')}`] : []),
       ...(savedFolder ? [`  Saved ${lanesFolder} as your lanes folder for next time.`] : []), `Watch it with: pots lane state ${flags.name}`].join('\n'));
     return 0;
   } catch (error) {
@@ -276,11 +291,9 @@ export async function newLane(argv, deps, host) {
     return error?.stop ? error.code : 1;
   }
 }
-const undone = made => made.length ? `Left behind: ${made.join('; ')}. You can delete them; nothing else uses them.` : 'Nothing was left behind.';
-const ompSaid = stderr => {
-  const lines = String(stderr ?? '').split(/\r?\n/).filter(line => line.trim() && !/key|token|secret/i.test(line)).join(' ').slice(0, 200);
-  return lines ? ` OMP said: ${lines}` : '';
-};
+const undone = made => made.length ? `Left behind: ${made.map(item => item.what).join('; ')}. Pi on the Side did not remove ${made.length === 1 ? 'it' : 'them'}. To start again, use another lane name.` : 'Nothing was left behind.';
+// What is known about the OMP call, in words chosen here. What OMP wrote is never shown: it can hold keys or login lines.
+const ompResult = created => created.code === 0 ? '' : created.timedOut ? ' OMP did not finish within 2 minutes.' : Number.isSafeInteger(created.code) && created.code > 0 ? ` OMP stopped with exit code ${created.code}.` : ' OMP did not finish normally.';
 
 async function readTask(file) {
   try {
@@ -291,20 +304,49 @@ async function readTask(file) {
   } catch { throw stop(fill(LANE_NEW_MESSAGES.TASK_UNREADABLE, { file })); }
 }
 
-// Copies --source (never .git, links or junctions) into the folder this run makes; an empty folder without a source.
-async function copyInto(source, target) {
-  if (!source) { await fs.mkdir(target); return; }
-  let files = 0, bytes = 0;
-  const big = () => stop(fill(LANE_NEW_MESSAGES.TOO_BIG, { source }));
+// The folder for the lane. It is made under a name only this run uses, with a plain mkdir (a folder that is already there is an error and is never touched), filled,
+// and renamed into place. A failure removes only that staging folder. Returns what was copied into it (relative paths, a folder before what is in it),
+// so that a later failure can take away exactly that.
+async function stageFolder(source, staging, work) {
+  await fs.mkdir(staging);
   try {
-    await fs.cp(source, target, { recursive: true, errorOnExist: true, force: false, filter: async item => {
+    const copied = source ? await copyInto(source, staging) : [];
+    await fs.rename(staging, work);
+    return copied;
+  } catch (error) { await fs.rm(staging, { recursive: true, force: true, maxRetries: 3 }); throw error; }
+}
+
+// Copies --source (never .git, links or junctions) into the folder this run made, and lists what it copied. A folder named ROMS anywhere inside stops the copy before it goes in.
+async function copyInto(source, target) {
+  let files = 0, bytes = 0;
+  const copied = [], big = () => stop(fill(LANE_NEW_MESSAGES.TOO_BIG, { source }));
+  try {
+    // The target is the empty folder this run just made, so nothing there can be overwritten (force: false would keep it anyway). errorOnExist would refuse the target itself.
+    await fs.cp(source, target, { recursive: true, force: false, filter: async item => {
+      if (path.basename(item).toLowerCase() === 'roms') throw stop(fill(LANE_NEW_MESSAGES.ROMS_INSIDE, { source }));
       if (path.basename(item) === '.git') return false;
       const stat = await fs.lstat(item);
       if (stat.isSymbolicLink()) return false;
       if (++files > MAX_FILES || (bytes += stat.isFile() ? stat.size : 0) > MAX_BYTES) throw big();
+      const relative = path.relative(source, item);
+      if (relative) copied.push(relative);
       return true;
     } });
   } catch (error) { if (error?.stop) throw error; throw stop(`The folder ${source} could not be copied (${error?.code ?? 'copy failed'}), so no lane was started. The partial copy was removed. Next: check that you can read every file in it, or start without --source.`); }
+  return copied;
+}
+
+// Takes away exactly what `copied` lists (what is in a folder before the folder), then the lane folder itself if nothing else is left in it.
+// It never follows a link: a lane folder that was swapped for one stays. Returns whether the lane folder is gone.
+async function removeOwned(work, copied) {
+  const stat = await fs.lstat(work).catch(error => (error?.code === 'ENOENT' ? false : null));
+  if (stat === false) return true;
+  if (!stat?.isDirectory()) return false;
+  for (const relative of copied.toReversed()) {
+    const item = path.join(work, relative);
+    try { await ((await fs.lstat(item)).isDirectory() ? fs.rmdir(item) : fs.unlink(item)); } catch { /* it stays, and so does the folder around it */ }
+  }
+  return fs.rmdir(work).then(() => true, () => false);
 }
 
 // The lane's own files, each written under a temporary name and renamed.

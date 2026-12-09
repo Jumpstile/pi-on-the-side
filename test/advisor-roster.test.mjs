@@ -113,11 +113,10 @@ test('unsafe files are refused and left exactly as they were', async t => {
     'too big': async w => fs.writeFile(w.file, LF + '#'.repeat(70000)),
     'both names': async w => fs.writeFile(path.join(w.agent, 'WATCHDOG.yaml'), LF),
     'read-only': async w => fs.chmod(w.file, 0o444),
-    'link': async w => { await fs.rm(w.file); await fs.writeFile(path.join(w.base, 'real.yml'), LF); await fs.symlink(path.join(w.base, 'real.yml'), w.file); },
   };
   for (const [what, prepare] of Object.entries(cases)) {
     const w = await setup(t, LF);
-    try { await prepare(w); } catch (error) { if (what === 'link' && ['EPERM', 'EACCES', 'ENOTSUP'].includes(error?.code)) continue; throw error; }
+    await prepare(w);
     const folder = await listing(w.agent), bytes = await fs.readFile(w.file).catch(() => null);
     const shown = await w.pots(['doctor', '--fix-advisor', '--yes']);
     assert.equal(shown.code, 1, what); assert.match(shown.out, /^Nothing was changed: /, what);
@@ -125,6 +124,76 @@ test('unsafe files are refused and left exactly as they were', async t => {
     assert.ok((await fs.readFile(w.file).catch(() => null))?.equals(bytes), what);
     await fs.chmod(w.file, 0o666).catch(() => {});
   }
+});
+
+// A link to a folder: a junction on Windows (it needs no special right), a folder symlink elsewhere.
+// When the system refuses to make a link the test says so with t.skip, so a skipped case is never mistaken for a passed one.
+const linkTo = (target, link) => fs.symlink(target, link, process.platform === 'win32' ? 'junction' : 'dir');
+const NO_LINK = ['EPERM', 'EACCES', 'ENOTSUP', 'UNKNOWN'];
+
+test('a roster file that is a link is refused and left as it was', async t => {
+  const w = await setup(t, LF), real = path.join(w.base, 'real.yml');
+  await fs.rm(w.file); await fs.writeFile(real, LF);
+  try { await fs.symlink(real, w.file); }
+  catch (error) { if (NO_LINK.includes(error?.code)) return t.skip(`this system does not let a test make a file link (${error.code}), so a roster that is a link was not tried`); throw error; }
+  const folder = await listing(w.agent), shown = await w.pots(['doctor', '--fix-advisor', '--yes']);
+  assert.equal(shown.code, 1); assert.match(shown.out, /^Nothing was changed: the file is a link/);
+  assert.deepEqual(await listing(w.agent), folder); assert.equal(await fs.readFile(real, 'utf8'), LF);
+});
+
+test('an agent folder reached through a link is refused and nothing is changed, whether the folder itself or a folder above it is the link', async t => {
+  const w = await setup(t, LF), outer = path.join(w.base, 'outer'), inner = path.join(outer, 'agent');
+  await fs.mkdir(inner, { recursive: true }); await fs.writeFile(path.join(inner, 'WATCHDOG.yml'), LF);
+  const itself = path.join(w.base, 'agent-link'), above = path.join(w.base, 'outer-link');
+  try { await linkTo(w.agent, itself); await linkTo(outer, above); }
+  catch (error) { if (NO_LINK.includes(error?.code)) return t.skip(`this system does not let a test make a folder link (${error.code}), so linked folders were not tried`); throw error; }
+  for (const [what, shownPath, realFolder] of [['the agent folder is a link', itself, w.agent], ['a folder above the agent folder is a link', path.join(above, 'agent'), inner]]) {
+    const roster = path.join(realFolder, 'WATCHDOG.yml'), folder = await listing(realFolder), bytes = await fs.readFile(roster);
+    const run = async (exe, args) => args[1] === 'path' ? { code: 0, stdout: shownPath + '\n', stderr: '' } : w.deps.run(exe, args);
+    assert.match(advisorRows(await checkAdvisor({ ...w.deps, run }))[0].text, /could not be checked: the folder .* is a link/, what);
+    assert.equal((await w.pots(['doctor', '--fix-advisor'], { ompRun: run })).code, 1, what);
+    const done = await w.pots(['doctor', '--fix-advisor', '--yes'], { ompRun: run });
+    assert.equal(done.code, 1, what); assert.match(done.out, /^Nothing was changed: the folder .* is a link/, what);
+    assert.deepEqual(await listing(realFolder), folder, what); assert.ok((await fs.readFile(roster)).equals(bytes), what);
+  }
+});
+
+test('when OMP does not answer omp config path with one folder path, nothing is read or changed and no other folder is tried', async t => {
+  const w = await setup(t, LF), bytes = await fs.readFile(w.file), folder = await listing(w.agent);
+  const answers = {
+    'a label before the path': { code: 0, stdout: `Config path: ${w.agent}\n` },
+    'two lines': { code: 0, stdout: `${w.agent}\n${w.agent}\n` },
+    'a relative path': { code: 0, stdout: 'agent\n' },
+    'a folder that is not there': { code: 0, stdout: path.join(w.base, 'nope') + '\n' },
+    'a file that is not a config file': { code: 0, stdout: w.file + '\n' },
+    'nothing': { code: 0, stdout: '' },
+    'an error': { code: 1, stdout: w.agent + '\n' },
+  };
+  // PI_CODING_AGENT_DIR names the real folder in every run: a fallback to it would have edited the file.
+  for (const [what, answer] of Object.entries(answers)) {
+    const run = async (exe, args) => args[1] === 'path' ? { ...answer, stderr: '' } : w.deps.run(exe, args);
+    const shown = await w.pots(['doctor', '--fix-advisor', '--yes'], { ompRun: run });
+    assert.equal(shown.code, 1, what); assert.match(shown.out, /^Nothing was changed: OMP did not give one folder path for its agent folder/, what);
+    assert.deepEqual(await listing(w.agent), folder, what); assert.ok((await fs.readFile(w.file)).equals(bytes), what);
+  }
+  const threw = await w.pots(['doctor', '--fix-advisor', '--yes'], { ompRun: async () => { throw new Error('omp is not there'); } });
+  assert.equal(threw.code, 1); assert.match(threw.out, /^Nothing was changed: OMP did not give one folder path/);
+  assert.deepEqual(await listing(w.agent), folder); assert.ok((await fs.readFile(w.file)).equals(bytes));
+  const row = advisorRows(await checkAdvisor({ ...w.deps, run: async () => ({ code: 0, stdout: 'x\ny\n', stderr: '' }) }));
+  assert.match(row[0].text, /could not be checked: OMP did not give one folder path for its agent folder/);
+});
+
+test('a change made to the file by someone else while the fix is being prepared is not overwritten', async t => {
+  const w = await setup(t, LF), edited = LF + '# someone else was here\n', original = await fs.readFile(w.file);
+  // The other editor saves right after the temporary copy is written and before it would replace the roster.
+  const racing = { ...w.deps.fs, writeFile: async (file, ...rest) => { await w.deps.fs.writeFile(file, ...rest); if (String(file).endsWith('.tmp')) await fs.writeFile(w.file, edited); } };
+  const done = await applyFix({ ...w.deps, fs: racing }, await checkAdvisor(w.deps));
+  assert.equal(done.code, 1); assert.match(done.text, /^Nothing was changed: the file was changed by something else while the fix was being made/);
+  assert.equal(await fs.readFile(w.file, 'utf8'), edited, 'the other edit is still there');
+  const names = await listing(w.agent), backups = names.filter(name => name.includes('pots-backup'));
+  assert.ok(!names.some(name => name.endsWith('.tmp')), 'the temporary copy is gone');
+  assert.equal(backups.length, 1); assert.ok((await fs.readFile(path.join(w.agent, backups[0]))).equals(original), 'the saved copy is left as it was');
+  assert.ok(done.text.includes(backups[0]), 'the message says where the saved copy is');
 });
 
 test('when OMP\'s advisor setting cannot be read the row, preview and Done say so, and --yes still works', async t => {
@@ -136,14 +205,22 @@ test('when OMP\'s advisor setting cannot be read the row, preview and Done say s
   assert.doesNotMatch(previewText(await checkAdvisor(w.deps)), /pins/);
 });
 
-test('bad flags print the usage and read nothing; a lane may not use --yes', async t => {
-  const w = await setup(t, LF), usage = 'Usage: pots doctor [--fix-advisor [--yes]]. See docs/lane-advisor.md.';
-  for (const args of [['doctor', '--yes'], ['doctor', '--fix-advisor', '--other'], ['doctor', '--fix-advisor', '--fix-advisor']]) {
+test('--dry-run is the same preview as the bare command, writes nothing and cannot be combined with --yes', async t => {
+  const w = await setup(t, CRLF), bytes = await fs.readFile(w.file), bare = await w.pots(['doctor', '--fix-advisor']), dry = await w.pots(['doctor', '--fix-advisor', '--dry-run']);
+  assert.equal(dry.code, 0, dry.err); assert.equal(dry.out, bare.out); assert.match(dry.out, /This line would be removed/);
+  assert.deepEqual(await listing(w.agent), ['WATCHDOG.yml']); assert.ok((await fs.readFile(w.file)).equals(bytes));
+  for (const args of [['doctor', '--fix-advisor', '--dry-run', '--yes'], ['doctor', '--fix-advisor', '--yes', '--dry-run'], ['doctor', '--dry-run']]) assert.equal((await w.pots(args)).code, 2, args.join(' '));
+});
+
+test('bad flags print the usage and read nothing; a lane may preview but may not use --yes', async t => {
+  const w = await setup(t, LF), usage = 'Usage: pots doctor [--fix-advisor [--dry-run | --yes]]. See docs/lane-advisor.md.';
+  for (const args of [['doctor', '--yes'], ['doctor', '--fix-advisor', '--other'], ['doctor', '--fix-advisor', '--fix-advisor'], ['doctor', '--fix-advisor', '--dry-run', '--yes']]) {
     const shown = await w.pots(args, { ompRun: async () => { throw new Error('read'); } });
     assert.deepEqual([shown.code, shown.err], [2, usage], args.join(' '));
   }
-  const before = await fs.readFile(w.file);
-  const lane = await w.pots(['doctor', '--fix-advisor', '--yes'], { env: { PI_CODING_AGENT_DIR: w.agent, OMP_BRIDGE_CONFIG: 'x' } });
+  const before = await fs.readFile(w.file), inLane = { env: { PI_CODING_AGENT_DIR: w.agent, OMP_BRIDGE_CONFIG: 'x' } };
+  const lane = await w.pots(['doctor', '--fix-advisor', '--yes'], inLane);
   assert.equal(lane.code, 1); assert.match(lane.err, /^This was run from inside an OMP lane/);
+  for (const flag of [[], ['--dry-run']]) { const preview = await w.pots(['doctor', '--fix-advisor', ...flag], inLane); assert.equal(preview.code, 0, preview.err); assert.match(preview.out, /This line would be removed/); }
   assert.ok((await fs.readFile(w.file)).equals(before)); assert.deepEqual((await listing(w.agent)), ['WATCHDOG.yml']);
 });

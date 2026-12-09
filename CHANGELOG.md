@@ -6,7 +6,7 @@
 - New: lanes started this way finish with the line LANE-FINISHED. If OMP's advisor adds notes after that, Pi on the Side asks the lane to answer them and update its report (at most twice per task, a setting).
 - `pots lane state` now shows the advisor model that actually ran (once the lane has an advisor record), says `OMP used another model` when it is not the one you chose, and says whether the advisor's notes were answered. The lane watcher has a new ADVISOR line. See docs/lane-advisor.md.
 - Your writer model, advisor, lanes folder, limits and lane rules are settings in the install folder; nothing personal is built in.
-- `pots doctor` now says when OMP's advisor list (`WATCHDOG.yml`) pins an advisor to its own model, which is why `pots lane new --advisor` can be ignored. `pots doctor --fix-advisor` shows the one line it would remove, and `pots doctor --fix-advisor --yes` removes it after saving a copy. This is the only command that writes to OMP's folder, and only when you run it.
+- `pots doctor` now says when OMP's advisor list (`WATCHDOG.yml`) pins an advisor to its own model, which is why `pots lane new --advisor` can be ignored. `pots doctor --fix-advisor` (or `--fix-advisor --dry-run`) shows the one line it would remove, and `pots doctor --fix-advisor --yes` removes it after saving a copy. This is the only command that writes to OMP's folder, and only when you run it.
 
 ## 1.0.17
 

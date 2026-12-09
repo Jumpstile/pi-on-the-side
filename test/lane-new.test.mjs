@@ -33,10 +33,13 @@ async function world(t) {
   // The fake OMP: the model list, the roles, and the one short call that saves a session for the lane's folder.
   const laneRun = async (exe, args, options) => {
     calls.push(args.join(' '));
+    if (args[0] === 'models') await w.race?.();
     if (args[0] === 'models') return { code: 0, stdout: JSON.stringify({ models: ['writer-a', 'writer-b', 'advisor-a', 'advisor-b'].map(id => ({ provider: 'test', kind: 'chat', id, selector: 'test/' + id })).concat([{ provider: 'test', kind: 'embedding', id: 'vec', selector: 'test/vec' }]) }), stderr: '' };
+    if (args[0] === 'config' && args[1] === 'path') return { code: 0, stdout: agent + '\n', stderr: '' };
     if (args[0] === 'config') return { code: 0, stdout: JSON.stringify({ key: 'modelRoles', value: roles }), stderr: '' };
     const id = args.find(arg => arg.startsWith('--session-id=')).slice(13), cwd = args.find(arg => arg.startsWith('--cwd=')).slice(6);
-    if (w.failSession) return { code: 1, stdout: '', stderr: 'network down\napi key abc123 rejected' };
+    if (w.bootstrap) return w.bootstrap({ id, cwd, sessions });
+    if (w.failSession) return { code: 1, stdout: '', stderr: 'network down\nAuthorization: Bearer abc123\npassword=hunter2\napi key abc123 rejected' };
     await fs.writeFile(path.join(sessions, `${id}.jsonl`), JSON.stringify({ type: 'session', version: 3, id, cwd }) + '\n');
     return { code: 0, stdout: 'ready', stderr: '' };
   };
@@ -102,17 +105,103 @@ test('a taken name, an existing folder, a task that cannot be read and a ROMS fo
   assert.deepEqual([await w.tree(w.base), await w.registryBytes()], before, 'folders, files and the lane list are exactly as they were');
 });
 
-test('when OMP saves no session, nothing is bound, the lock is released, and the message names what is left behind (and hides lines with a key)', async t => {
-  const w = await world(t), before = await w.registryBytes();
+test('when OMP saves no session, nothing is left behind, nothing is bound, no text from OMP is shown, and the same name works again', async t => {
+  const w = await world(t), before = await w.registryBytes(), tree = await w.tree(w.base);
   w.failSession = true;
   const failed = await w.run(['docs-fix', '--task', w.task, '--folder', w.lanes]);
   assert.equal(failed.code, 1);
-  assert.match(failed.err, /^OMP did not save a new session for the lane, so no lane was started\. Left behind: the lane folder .*docs-fix\. You can delete them; nothing else uses them\. Next: run omp in .* once to see what OMP says, then try again\. OMP said: network down$/s);
-  assert.ok(!/abc123|api key/.test(failed.err), 'a line with "key" is left out');
+  assert.equal(failed.err, 'OMP did not save a new session for the lane, so no lane was started. OMP stopped with exit code 1. Nothing was left behind. Next: run omp in a terminal to see what OMP says, then start again.');
   assert.deepEqual(await w.registryBytes(), before);
+  assert.deepEqual(await w.tree(w.base), tree, 'no lane folder, no staging folder, no settings or rules file: everything is as it was');
   await assert.rejects(fs.stat(path.join(w.root, 'setup.lock')), { code: 'ENOENT' });
-  await assert.rejects(fs.stat(path.join(w.lanes, 'docs-fix.starting')), { code: 'ENOENT' });
   assert.equal(w.opened.length, 0, 'no window was opened');
+  w.failSession = false;
+  assert.equal((await w.run(['docs-fix', '--task', w.task, '--folder', w.lanes])).code, 0, 'a retry under the same name works');
+});
+
+test('a failed start removes the copy it made from --source and the lanes folder it made, and leaves the source alone', async t => {
+  const w = await world(t), source = path.join(w.base, 'project'), lanes = path.join(w.base, 'NewLanes');
+  await fs.mkdir(path.join(source, 'sub'), { recursive: true }); await fs.writeFile(path.join(source, 'a.txt'), 'a'); await fs.writeFile(path.join(source, 'sub', 'b.txt'), 'b');
+  const tree = await w.tree(w.base), args = ['docs-fix', '--task', w.task, '--folder', lanes, '--source', source];
+  w.failSession = true;
+  const failed = await w.run(args);
+  assert.equal(failed.code, 1); assert.match(failed.err, /Nothing was left behind\./);
+  assert.deepEqual(await w.tree(w.base), tree, 'the copy, the lanes folder and the staging folder are gone; the source is as it was');
+  w.failSession = false;
+  assert.equal((await w.run(args)).code, 0);
+  assert.equal(await fs.readFile(path.join(lanes, 'docs-fix', 'sub', 'b.txt'), 'utf8'), 'b');
+});
+
+test('a lane folder that holds something this start did not make is kept, and the message gives a recovery that works', async t => {
+  const w = await world(t), before = await w.registryBytes(), work = path.join(w.lanes, 'docs-fix'), args = ['docs-fix', '--task', w.task, '--folder', w.lanes];
+  w.bootstrap = async ({ cwd }) => { await fs.writeFile(path.join(cwd, 'mine.txt'), 'not from the start'); return { code: 1, stdout: '', stderr: '' }; };
+  const failed = await w.run(args);
+  assert.equal(failed.code, 1);
+  assert.equal(failed.err, `OMP did not save a new session for the lane, so no lane was started. OMP stopped with exit code 1. Left behind: the lane folder ${work} (it still holds files that this start did not make, or that could not be removed). Pi on the Side did not remove it. To start again, use another lane name. Next: run omp in a terminal to see what OMP says, then start again.`);
+  assert.equal(await fs.readFile(path.join(work, 'mine.txt'), 'utf8'), 'not from the start', 'nothing of theirs was deleted');
+  assert.deepEqual(await w.registryBytes(), before);
+  w.bootstrap = undefined;
+  assert.match((await w.run(args)).err, /already exists, so no lane was started and nothing in it was touched/);
+  assert.equal((await w.run(['docs-two', '--task', w.task, '--folder', w.lanes])).code, 0, 'another name works');
+  await fs.rename(work, work + '-old');
+  assert.equal((await w.run(args)).code, 0, 'and so does the same name once the folder is moved');
+});
+
+test('a folder another program made at the staging name is never touched, whatever happens to the start', async t => {
+  const w = await world(t), staging = path.join(w.lanes, 'docs-fix.starting');
+  w.race = async () => { await fs.mkdir(staging, { recursive: true }); await fs.writeFile(path.join(staging, 'theirs.txt'), 'theirs'); };
+  w.failSession = true;
+  assert.equal((await w.run(['docs-fix', '--task', w.task, '--folder', w.lanes])).code, 1);
+  assert.equal(await fs.readFile(path.join(staging, 'theirs.txt'), 'utf8'), 'theirs', 'after a start that failed');
+  await fs.rm(staging, { recursive: true });
+  w.failSession = false;
+  const ok = await w.run(['docs-fix', '--task', w.task, '--folder', w.lanes]);
+  assert.equal(ok.code, 0, ok.err);
+  assert.equal(await fs.readFile(path.join(staging, 'theirs.txt'), 'utf8'), 'theirs', 'after a start that worked');
+});
+
+test('a lane is bound only to a session the start can prove is its own: the OMP call must have succeeded, and the session has the requested id or is the one session in the new folder', async t => {
+  const w = await world(t), before = await w.registryBytes();
+  const stray = async (cwd, sessions, id = crypto.randomUUID()) => { await fs.writeFile(path.join(sessions, `${id}.jsonl`), JSON.stringify({ type: 'session', version: 3, id, cwd }) + '\n'); return id; };
+  // 1. The OMP call fails while another session for the same folder appears: it is not bound, and no task is queued.
+  w.bootstrap = async ({ cwd, sessions }) => { await stray(cwd, sessions); return { code: 1, stdout: '', stderr: '' }; };
+  const failed = await w.run(['docs-a', '--task', w.task, '--folder', w.lanes]);
+  assert.equal(failed.code, 1); assert.match(failed.err, /^OMP did not save a new session for the lane, so no lane was started\. OMP stopped with exit code 1\. Nothing was left behind\./);
+  assert.deepEqual(await w.registryBytes(), before); assert.equal(w.opened.length, 0, 'no window'); assert.equal(w.tasks.length, 0, 'no task');
+  // 2. The call worked but two other sessions are in the folder: nothing shows which one is ours.
+  w.bootstrap = async ({ cwd, sessions }) => { await stray(cwd, sessions); await stray(cwd, sessions); return { code: 0, stdout: 'ready', stderr: '' }; };
+  assert.equal((await w.run(['docs-b', '--task', w.task, '--folder', w.lanes])).code, 1);
+  assert.deepEqual(await w.registryBytes(), before);
+  // 3. The call worked and OMP saved the session under another id: the one session in the new folder is ours.
+  let saved; w.bootstrap = async ({ cwd, sessions }) => { saved = await stray(cwd, sessions); return { code: 0, stdout: 'ready', stderr: '' }; };
+  const worked = await w.run(['docs-c', '--task', w.task, '--folder', w.lanes]);
+  assert.equal(worked.code, 0, worked.err);
+  assert.equal(JSON.parse(await w.registryBytes()).connections.find(row => row.name === 'docs-c').binding.sessionId, saved);
+});
+
+test('a task file inside a ROMS folder is refused before it is opened, and a source that holds a ROMS folder is refused before it is copied', async t => {
+  const w = await world(t), roms = 'Pi on the Side does not create lanes in or copy from a folder named ROMS, so no lane was started.';
+  const inRoms = path.join(w.base, 'Roms', 'x', 'task.md');
+  await fs.mkdir(path.dirname(inRoms), { recursive: true }); await fs.writeFile(inRoms, '');
+  // The file is empty: opening it first would have given the "could not be read" message instead.
+  assert.equal((await w.run(['docs-fix', '--task', inRoms, '--folder', w.lanes])).err, roms);
+  const parent = path.join(w.base, 'Games');
+  await fs.mkdir(path.join(parent, 'deep', 'Roms'), { recursive: true }); await fs.writeFile(path.join(parent, 'ok.txt'), 'ok'); await fs.writeFile(path.join(parent, 'deep', 'Roms', 'game.bin'), 'big');
+  const tree = await w.tree(w.base), shown = await w.run(['docs-fix', '--task', w.task, '--folder', w.lanes, '--source', parent]);
+  assert.equal(shown.code, 1);
+  assert.equal(shown.err, `The folder ${parent} holds a folder named ROMS, and Pi on the Side never copies one, so no lane was started. Next: pick a --source that has no folder named ROMS in it. Nothing was left behind.`);
+  assert.deepEqual(await w.tree(w.base), tree, 'nothing was created, not even a partial copy');
+});
+
+test('settings can never ask for more than 5 follow-ups per task', async t => {
+  const w = await world(t), folder = path.join(w.root, 'lane-starter');
+  await fs.mkdir(folder, { recursive: true });
+  for (const [value, ok] of [[0, true], [5, true], [6, false], [2.5, false], [-1, false], ['2', false]]) {
+    await fs.writeFile(path.join(folder, 'settings.json'), JSON.stringify({ version: 1, lanesFolder: '', writer: '', advisor: '', advisorFollowUps: value, warnCost: '', maxCost: '', maxTime: '' }));
+    const shown = await w.run(['--settings']);
+    assert.equal(shown.code, ok ? 0 : 1, String(value));
+    if (!ok) assert.match(shown.err, /advisorFollowUps: use a whole number from 0 to 5/);
+  }
 });
 
 test('a full run saves the lane record, the rules (yours plus the fixed block), the task copy and the overlay, opens the window and sends the first message', async t => {
@@ -149,14 +238,14 @@ test('a full run saves the lane record, the rules (yours plus the fixed block), 
 
 test('the window opener hands paths with spaces and an apostrophe over in environment variables, never inside the command text', () => {
   const seen = [];
-  openLaneWindow({ node: "C:\\Program Files\\node's\\node.exe", cli: "D:\\My Apps\\o'brien\\bridge.mjs", state: "D:\\Lane State\\it's here", limits: ['--max-time', '2h'],
+  openLaneWindow({ node: "<folder with spaces>\\node's\\node.exe", cli: "<my apps>\\o'brien\\bridge.mjs", state: "<lane state>\\it's here", limits: ['--max-time', '2h'],
     env: { PATH: 'x', OMP_BRIDGE_CONTROLLER: 'secret-file' }, spawnFn: (...call) => { seen.push(call); return { unref() {} }; } });
   const [[exe, args, options]] = seen, script = Buffer.from(args.at(-1), 'base64').toString('utf16le');
   assert.equal(exe, 'powershell.exe');
-  assert.equal(options.env.POTS_CLI, "D:\\My Apps\\o'brien\\bridge.mjs"); assert.equal(options.env.POTS_STATE, "D:\\Lane State\\it's here");
-  assert.equal(options.env.POTS_NODE, "C:\\Program Files\\node's\\node.exe"); assert.equal(options.env.POTS_LIMITS, '--max-time 2h');
+  assert.equal(options.env.POTS_CLI, "<my apps>\\o'brien\\bridge.mjs"); assert.equal(options.env.POTS_STATE, "<lane state>\\it's here");
+  assert.equal(options.env.POTS_NODE, "<folder with spaces>\\node's\\node.exe"); assert.equal(options.env.POTS_LIMITS, '--max-time 2h');
   assert.ok(!('OMP_BRIDGE_CONTROLLER' in options.env), 'the controller credential is not passed on');
-  assert.ok(!/Lane State|brien|Program Files/.test(script), 'no value is pasted into the script');
+  assert.ok(!/lane state|brien|folder with spaces/.test(script), 'no value is pasted into the script');
 });
 
 // A lane started by the fake run, ready to be started the way its window would start it.
@@ -192,14 +281,18 @@ test('a finished lane with an advisor note older than 30 seconds gets exactly on
   // The first task has long been handled by OMP.
   const { store } = await loadSetup(state);
   for (const id of await store.ids()) await store.save({ version: 1, id, sessionId: row.binding.sessionId, state: 'failed', reason: 'restart', nextStep: 0, updatedAt: now });
-  const acts = []; let advise;
+  const acts = []; let advise, atQueue;
   const saved = new Set();
   // OMP saving the queued task as a user turn.
   const omp = setInterval(async () => { try {
     for (const name of (await fs.readdir(path.join(state, 'plans')).catch(() => [])).filter(item => item.endsWith('.json'))) {
       if (saved.has(name)) continue;
       const plan = JSON.parse(await fs.readFile(path.join(state, 'plans', name), 'utf8')); saved.add(name);
-      if (plan.steps[0].prompt.startsWith('Pi on the Side follow-up:')) await fs.appendFile(session, line({ type: 'message', timestamp: new Date().toISOString(), message: { role: 'user', content: planStepText(plan.id, 0, plan.steps[0].prompt) } }));
+      if (plan.steps[0].prompt.startsWith('Pi on the Side follow-up:')) {
+        // The moment the follow-up is queued, the count on disk already says "may have been sent".
+        atQueue = JSON.parse(await fs.readFile(path.join(state, 'control', 'lane-advisor.json'), 'utf8'));
+        await fs.appendFile(session, line({ type: 'message', timestamp: new Date().toISOString(), message: { role: 'user', content: planStepText(plan.id, 0, plan.steps[0].prompt) } }));
+      }
     }
   } catch { /* the folder is gone: the test is over */ } }, 10);
   t.after(() => clearInterval(omp));
@@ -211,7 +304,9 @@ test('a finished lane with an advisor note older than 30 seconds gets exactly on
   assert.deepEqual(acts, [{ act: 'sent', n: 1, max: 2, notes: 1 }, undefined], 'one follow-up; the second look sees the lane is waiting for its answer');
   const prompts = []; for (const name of (await fs.readdir(path.join(state, 'plans'))).filter(item => item.endsWith('.json'))) prompts.push(JSON.parse(await fs.readFile(path.join(state, 'plans', name), 'utf8')).steps[0].prompt);
   assert.deepEqual(prompts.filter(prompt => prompt.startsWith('Pi on the Side follow-up:')), [followUpText(1)]);
-  assert.equal(JSON.parse(await fs.readFile(path.join(state, 'control', 'lane-advisor.json'), 'utf8')).sent, 1);
+  assert.deepEqual([atQueue.sent, atQueue.pending], [0, true], 'written down before the lane could receive the follow-up');
+  const counted = JSON.parse(await fs.readFile(path.join(state, 'control', 'lane-advisor.json'), 'utf8'));
+  assert.deepEqual([counted.sent, counted.pending], [1, false], 'counted for good once the queue confirmed it');
   const shown = []; await main(['lane', 'state', 'docs-fix'], { ...w.deps, managed: w.managed, stdout: text => shown.push(text) });
   assert.match(shown.join('\n'), /; advisor "Test advisor", 1 note\(s\) not answered yet - follow-ups used 1 of 2$/);
 });

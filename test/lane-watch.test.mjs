@@ -650,14 +650,14 @@ test('watch commands reject extra arguments and print usage only', async t => {
 });
 
 test('no private path, user name or machine name is written into a shipped watcher file', async () => {
-  const own = [os.userInfo().username, os.hostname()].filter(value => value && value.length >= 5).map(value => new RegExp(`\\b${value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'i'));
+  // The names to keep out are read from the machine the test runs on, so the test itself carries no personal name.
+  const own = [...new Set([os.userInfo().username, os.hostname(), process.env.USERNAME, process.env.USER, process.env.COMPUTERNAME])].filter(value => value && value.length >= 5).map(value => new RegExp(`\\b${value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'i'));
   for (const name of ['src/lane-watch.mjs', 'src/lane-status.mjs', 'src/lane-new.mjs', 'src/lane-advisor.mjs', 'docs/lane-starter.md', 'docs/lane-advisor.md', 'src/autosetup.mjs', 'src/cli.mjs', 'src/mcp.mjs', 'src/uninstall.mjs', 'src/update.mjs', 'manifest.json', 'scripts/install.ps1',
     'README.md', 'CHANGELOG.md', 'docs/lane-watch.md', 'docs/coordinator-wakeups.md', 'docs/operations.md', 'docs/protocol.md', 'docs/desktop.md', 'docs/client-setup.md',
     'docs/adapters.md', 'docs/collaborator-check.md', 'docs/release-quickstart.md', 'docs/windows-setup.md']) {
     const text = await fs.readFile(path.resolve(import.meta.dirname, '..', name), 'utf8');
-    assert.equal(/\b[A-Za-z]:\\(Users|Windows|Program Files)|\/home\/|\/Users\//.test(text), false, `${name}: absolute private path`);
+    assert.equal(/\b[A-Za-z]:[\\/]+(Users|Windows|Program Files)|\/home\/|\/Users\//.test(text), false, `${name}: absolute private path`);
     for (const pattern of own) assert.equal(pattern.test(text), false, `${name}: contains the current user or machine name`);
-    for (const literal of ['C:\\Users\\', 'EliSi', 'MEGATRON', 'ARCADE', 'W:\\']) assert.equal(text.includes(literal), false, `${name}: contains ${literal}`);
   }
 });
 

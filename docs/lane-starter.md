@@ -13,16 +13,16 @@ Words used on this page:
 
 ## Your first lane, step by step
 
-1. Write the task in a text file, for example `D:\Tasks\fix-readme.md`. Say what to change, how to check it, and where to write the report. The file must be plain text, not empty, and at most 64 KB.
-2. Pick a folder for this project's lanes, for example `D:\Lanes\MyProject`. Every lane gets its own folder inside it. The folder (or the folder around it) must already exist.
+1. Write the task in a plain text file; below it is called `<task file>`. Say what to change, how to check it, and where to write the report. The file must be plain text, not empty, and at most 64 KB.
+2. Pick a folder for this project's lanes; below it is called `<lanes folder>`. Every lane gets its own folder inside it. The folder (or the folder around it) must already exist.
 3. See what would happen, without starting anything. Open a normal PowerShell window (not one inside a lane) and run:
 
-       pots lane new docs-fix --task D:\Tasks\fix-readme.md --folder D:\Lanes\MyProject --dry-run
+       pots lane new docs-fix --task <task file> --folder <lanes folder> --dry-run
 
    You see:
 
        Dry run: nothing was created and no model was called.
-       Lane docs-fix would start in D:\Lanes\MyProject\docs-fix (empty).
+       Lane docs-fix would start in <lanes folder>\docs-fix (empty).
          Writer:  <your OMP default model>
          Advisor: <your OMP advisor model>
          Limits:  none
@@ -32,15 +32,15 @@ Words used on this page:
 
 4. Start it (the same command without `--dry-run`):
 
-       pots lane new docs-fix --task D:\Tasks\fix-readme.md --folder D:\Lanes\MyProject
+       pots lane new docs-fix --task <task file> --folder <lanes folder>
 
    A new window opens with OMP in it. After a few seconds you see:
 
        Lane docs-fix started and is working on your task.
-         Folder:  D:\Lanes\MyProject\docs-fix
+         Folder:  <lanes folder>\docs-fix
          Writer:  <your OMP default model>
          Advisor: <your OMP advisor model>
-         Saved D:\Lanes\MyProject as your lanes folder for next time.
+         Saved <lanes folder> as your lanes folder for next time.
        Watch it with: pots lane state docs-fix
 
 5. Watch it: `pots lane state docs-fix`. When the lane is finished, the line says `idle` and the advisor part says `all notes answered`, `no note after the finish`, or how many notes are still open. [Reading the state line](#reading-the-state-line) explains every part.
@@ -56,14 +56,14 @@ In this order:
 
 1. **Checks.** The name, the lanes folder, the task file, your settings, OMP's list of models, and the writer and advisor models are all checked first. Nothing is written until every check passes.
 2. **The lane's folder.** `<lanes folder>\<name>` is made. It starts empty, or as a copy of the folder you gave with `--source` (never `.git`, links or junctions).
-3. **A session.** OMP makes a new session in that folder with one very short call (the prompt is `Reply with exactly the word ready.`). This is the only money spent before your task.
+3. **A session.** OMP makes a new session in that folder with one very short call (the prompt is `Reply with exactly the word ready.`). This is the only money spent before your task. Pi on the Side uses that session only when the call ended with exit code 0 and it can prove the session is its own: it has the id Pi on the Side asked for, or it is the one new session in the new folder. Anything else stops the start, and your task is never sent before that.
 4. **Binding.** The session is added to your lane list, with its own state folder and launcher, the same way `pots install` does it. This happens while Pi on the Side holds its setup lock, so the assistant connection cannot add the session first under an automatic name.
 5. **The lane's own files.** The lane's record, a copy of the rules, a copy of the task, and the advisor settings for this lane are saved in the install folder (see [Where the files are](#where-the-files-are)).
 6. **The window.** One window opens and runs the same `start` command that `pots lane restore` uses later, so a restored lane has the same rules and advisor.
 7. **The first task.** Pi on the Side waits up to 60 seconds for the lane to be ready, then sends it a short first message that tells it to read your task file. This goes through the same proven model switch as `pots lane send`.
 8. **The summary.** You see the short paragraph from the walkthrough.
 
-If any check fails, nothing is created and the message says what to do. If something fails after the setup lock was taken, the message ends with what was undone, or with the short list of things left behind that you may delete.
+If any check fails, nothing is created and the message says what to do. If something fails after the setup lock was taken and before the lane is on your list, the start removes only what it made itself (never one of your own files), and the message ends with `Nothing was left behind.` or says what stays and how to start again.
 
 ## The advisor, and how the lane finishes
 
@@ -75,7 +75,8 @@ Exact rules:
 
 - The reply counts as finished only when the last line of the lane's newest reply is `LANE-FINISHED` (spaces and the marks `*`, `_` and `` ` `` around it are ignored). The line in the middle of the text, or with more words, does not count.
 - One follow-up is sent at a time. After one is sent, nothing more is sent until the lane replies again.
-- A follow-up counts only when OMP has saved it in the lane's session. If it was not delivered it is tried once more, then reported (see the `failed` line below).
+- A follow-up counts only when OMP has saved it in the lane's session. Before it is queued, the count is saved as "may have been sent"; it becomes a real count only when OMP has saved the follow-up, and a follow-up whose outcome is unknown stays counted. So a crash can cost the lane one follow-up, but never gives it more than the limit. If it was not delivered it is tried once more, then reported (see the `failed` line below).
+- An advisor note counts as new only when its own time is later than the time of the reply that finished. A note that is merely saved later in the file, with an older time, does not count.
 - If you type into the lane after it finished, or the lane starts working by itself, nothing is sent.
 - A new task for the lane (for example with `pots lane send`) starts the count again.
 - Only lanes started with `pots lane new` get follow-ups, because only they were told about `LANE-FINISHED`.
@@ -115,7 +116,7 @@ You see (with your own paths; the model names are the ones OMP has now):
       Limits:        none
     Lane rules: <install folder>\lane-starter\rules.md (edit it to change what every new lane is told)
 
-Before your first real `pots lane new`, a line is added: `These files are created the first time you start a lane. Until then the defaults above apply.` `--dry-run` and `--settings` never create or change a file.
+Before your first real `pots lane new`, a line is added: `These files are created the first time you start a lane. Until then the defaults above apply.` `--dry-run` and `--settings` never create or change a file, and neither does a start that fails: the files are written only after the first lane has started.
 
 ### Where the files are
 
@@ -146,10 +147,10 @@ Before your first real `pots lane new`, a line is added: `These files are create
 
 | Setting | Default | Meaning | Example |
 | --- | --- | --- | --- |
-| `lanesFolder` | `""` | The folder that holds this project's lane folders. Empty means you must give `--folder`. Must be a full path, not inside the Pi on the Side install folder, with no folder named `ROMS` in it. | `"D:\\Lanes\\MyProject"` |
+| `lanesFolder` | `""` | The folder that holds this project's lane folders. Empty means you must give `--folder`. Must be a full path, not inside the Pi on the Side install folder, with no folder named `ROMS` in it. | `"<full path of a folder>"` |
 | `writer` | `""` | The writer model, exactly as `omp models` lists it. Empty means OMP's own `default` model. | `"test/writer-a"` |
 | `advisor` | `""` | The advisor model. Empty means OMP's own `advisor` model. `"off"` starts lanes with the advisor off. | `"test/advisor-a"` or `"off"` |
-| `advisorFollowUps` | `2` | How many follow-ups Pi on the Side may send per task to answer advisor notes. `0` turns follow-ups off (notes are still shown in `pots lane state`). A whole number from 0 to 5. | `1` |
+| `advisorFollowUps` | `2` | How many follow-ups Pi on the Side may send per task to answer advisor notes. `0` turns follow-ups off (notes are still shown in `pots lane state`). A whole number from 0 to 5; a larger number is refused, in the settings and in a lane's own record. | `1` |
 | `warnCost` | `""` | Default warning cost in dollars. Empty means no limit. | `"2.5"` |
 | `maxCost` | `""` | Default cost limit in dollars. Empty means no limit. | `"10"` |
 | `maxTime` | `""` | Default time limit such as `30m` or `2h`. Empty means no limit. | `"2h"` |
@@ -169,11 +170,11 @@ If the file is not valid (a setting that does not exist, a wrong type, a number 
 
 Examples:
 
-    pots lane new docs-fix --task D:\Tasks\fix-readme.md --writer test/writer-b
-    pots lane new docs-fix --task D:\Tasks\fix-readme.md --advisor test/advisor-b
-    pots lane new docs-fix --task D:\Tasks\fix-readme.md --no-advisor
+    pots lane new docs-fix --task <task file> --writer <provider>/<model>
+    pots lane new docs-fix --task <task file> --advisor <provider>/<model>
+    pots lane new docs-fix --task <task file> --no-advisor
 
-How the advisor choice reaches OMP: Pi on the Side writes a small settings file for the lane (`omp-overlay.yml`) and gives it to OMP with `--config` every time the lane starts or is restored. It never changes your own OMP settings. (The one exception in Pi on the Side is `pots doctor --fix-advisor --yes`, which you run yourself; see [Letting your advisor choice apply](lane-advisor.md#letting-your-advisor-choice-apply-pots-doctor---fix-advisor).) Two things in this are not yet confirmed by a test run with a real OMP: that OMP reads that file when a lane is resumed, and that OMP switches its advisor off or to another model because of it. `pots lane state` shows the model that really answered, so you can always see what happened. If OMP's advisor list pins a model, `pots lane new` adds a `Note:` line under `Advisor:` that says so.
+How the advisor choice reaches OMP: Pi on the Side writes a small settings file for the lane (`omp-overlay.yml`) and gives it to OMP with `--config` every time the lane starts or is restored. It never changes your own OMP settings. (The one exception in Pi on the Side is `pots doctor --fix-advisor --yes`, which you run yourself; see [Letting your advisor choice apply](lane-advisor.md#letting-your-advisor-choice-apply-pots-doctor---fix-advisor).) Two things in this are not yet confirmed by a test run with a real OMP: that OMP reads that file when a lane is resumed, and that OMP switches its advisor off or to another model because of it. The same is true of `--append-system-prompt` (the lane rules file) and `--session-id` (for the first short call). Pi on the Side checks that its own files were written and which session was saved, but it cannot see whether OMP used the rules or the settings. `pots lane state` shows what OMP really did: the model that really answered, and `advisor off was chosen, but OMP's advisor still answered (<model>)` when a lane started without an advisor still has one. If OMP's advisor list pins a model, `pots lane new` adds a `Note:` line under `Advisor:` that says so.
 
 ### Lane rules
 
@@ -208,7 +209,7 @@ When the advisor is off, the first bullet and the last sentence are left out.
 
 `--warn-cost`, `--max-cost` and `--max-time` are the same lane limits OMP's `start` takes. With none set (the default) a lane has no limit. They are kept for the lane, so `pots lane restore` uses them again; see [Continuing a stopped lane, and spending limits](operations.md#continuing-a-stopped-lane-and-spending-limits). Defaults for new lanes come from the `warnCost`, `maxCost` and `maxTime` settings.
 
-    pots lane new docs-fix --task D:\Tasks\fix-readme.md --max-cost 5 --max-time 2h
+    pots lane new docs-fix --task <task file> --max-cost 5 --max-time 2h
 
 ## All options
 
@@ -218,9 +219,9 @@ When the advisor is off, the first bullet and the last sentence are left out.
 | Option | Default | What it does | Example |
 | --- | --- | --- | --- |
 | `<name>` | none (required) | The lane's name: starts with a lowercase letter, then lowercase letters, digits and hyphens, at most 32 characters. Must not be on your lane list or be a closed lane you can still restore. | `docs-fix` |
-| `--task <file>` | none (required) | The task, a plain text file of 1 byte to 64 KB. It is copied at the start, so changing the original later changes nothing. | `--task D:\Tasks\fix-readme.md` |
-| `--folder <lanes folder>` | the `lanesFolder` setting | The folder for this project's lane folders. When the setting is empty, the folder you give is saved as the setting and the output says so. | `--folder D:\Lanes\MyProject` |
-| `--source <folder>` | none (the lane's folder starts empty) | Copies that folder into the lane's folder first, without `.git`, links or junctions. At most 50,000 files or 20 GB. | `--source D:\Projects\MyProject` |
+| `--task <file>` | none (required) | The task, a plain text file of 1 byte to 64 KB. It is copied at the start, so changing the original later changes nothing. A task file inside a folder named `ROMS` is refused before it is opened. | `--task <task file>` |
+| `--folder <lanes folder>` | the `lanesFolder` setting | The folder for this project's lane folders. When the setting is empty, the folder you give is saved as the setting and the output says so. | `--folder <lanes folder>` |
+| `--source <folder>` | none (the lane's folder starts empty) | Copies that folder into the lane's folder first, without `.git`, links or junctions. At most 50,000 files or 20 GB. A folder named `ROMS` anywhere inside it stops the copy. | `--source <source folder>` |
 | `--writer <model>` | the `writer` setting, else OMP's `default` model | The writer model, as `omp models` lists it. | `--writer test/writer-b` |
 | `--advisor <model>` | the `advisor` setting, else OMP's `advisor` model | The advisor model. | `--advisor test/advisor-b` |
 | `--no-advisor` | off (the advisor is on) | Starts the lane with the advisor off. Cannot be used with `--advisor`. | `--no-advisor` |
@@ -237,9 +238,9 @@ Exit codes: `0` the lane started and the task was sent; `1` a check failed or so
 
 ## When something is off or missing
 
-- **Advisor off** (`--no-advisor` or the setting `"off"`): the lane runs without notes and nothing is sent after it finishes. `pots lane state` says `advisor off`.
+- **Advisor off** (`--no-advisor` or the setting `"off"`): the lane runs without notes and nothing is sent after it finishes. `pots lane state` says `advisor off`. If OMP's advisor answered anyway, it says `advisor off was chosen, but OMP's advisor still answered (<model>)`.
 - **Advisor on a different model than you chose:** the lane keeps working. `pots lane state` says `OMP used another model` and names the model that answered, without guessing why. See [The advisor is not the model I chose](#the-advisor-is-not-the-model-i-chose).
-- **No network:** the lane is not started. The message `OMP did not save a new session for the lane...` shows what OMP said. Nothing is left behind except what the message lists.
+- **No network:** the lane is not started. The message `OMP did not save a new session for the lane...` says that OMP stopped and with which exit code; it never shows OMP's own words. Nothing is left behind except what the message lists.
 - **The lane is not idle yet:** the advisor follow-up waits; nothing is sent to a lane that is working.
 - **OMP's model list cannot be read:** no lane is started. Run `omp models` to see why.
 - **A model is not in OMP's list:** no lane is started; the message suggests close names.
@@ -264,19 +265,19 @@ Each entry has what you see, why, and what to do.
 
 ### No lanes folder is set
 
-- **What you see:** `No lanes folder is set, so no lane was started. Next: add --folder <a folder for this project's lanes>, for example --folder D:\Lanes\MyProject. It is remembered for next time.`
+- **What you see:** `No lanes folder is set, so no lane was started. Next: add --folder <a folder for this project's lanes>. It is remembered for next time.`
 - **Why:** you gave no `--folder` and the `lanesFolder` setting is empty.
 - **What to do:** add `--folder`. The first time, the folder is saved as your setting.
 
 ### The folder <work folder> already exists
 
-- **What you see:** `The folder D:\Lanes\MyProject\docs-fix already exists, so no lane was started and nothing in it was touched. Next: pick another lane name, or move that folder yourself.` (A leftover `docs-fix.starting` folder from an interrupted run gives the same message with that path.)
-- **Why:** Pi on the Side never reuses, empties or renames an existing folder.
-- **What to do:** pick another name, or move or delete the old folder yourself (a leftover `.starting` folder is safe to delete).
+- **What you see:** `The folder <lanes folder>\docs-fix already exists, so no lane was started and nothing in it was touched. Next: pick another lane name, or move that folder yourself.`
+- **Why:** Pi on the Side never reuses, empties or renames an existing folder. (While a start copies `--source`, it works in a folder named like `docs-fix.starting-<letters and digits>` that only that start uses. If a start is interrupted, that half-made copy can stay. It never blocks a new start, and it is safe to delete.)
+- **What to do:** pick another name, or move the old folder somewhere else yourself. The same name works again once the folder is gone from that place.
 
 ### The task file <file> could not be read
 
-- **What you see:** `The task file D:\Tasks\fix-readme.md could not be read (it must be a text file of at most 64 KB). No lane was started.`
+- **What you see:** `The task file <task file> could not be read (it must be a text file of at most 64 KB). No lane was started.`
 - **Why:** the file is missing, empty, a link or folder, larger than 64 KB, or not valid UTF-8 text.
 - **What to do:** save the task as a UTF-8 text file under 64 KB. For a longer task, put the details in a file in the project and name that file in the task.
 
@@ -306,9 +307,9 @@ Each entry has what you see, why, and what to do.
 
 ### OMP did not save a new session for the lane
 
-- **What you see:** `OMP did not save a new session for the lane, so no lane was started. Left behind: the lane folder D:\Lanes\MyProject\docs-fix. You can delete them; nothing else uses them. Next: run omp in D:\Lanes\MyProject\docs-fix once to see what OMP says, then try again. OMP said: <first 200 characters>` The "left behind" sentence can also say `Nothing was left behind.`
-- **Why:** the short call that creates the session failed (no network, a provider error, a quota or sign-in problem) or OMP saved no, or more than one, matching session. OMP's text is shown without any line that contains `key`, `token` or `secret`.
-- **What to do:** run `omp` in the folder named once to see what OMP says, fix it, delete the lane folder if you like, and try again.
+- **What you see:** `OMP did not save a new session for the lane, so no lane was started. OMP stopped with exit code 1. Nothing was left behind. Next: run omp in a terminal to see what OMP says, then start again.` The second sentence can also be `OMP did not finish within 2 minutes.` or `OMP did not finish normally.`, and is left out when OMP ended normally but no session could be matched. The third can say instead `Left behind: the lane folder <lanes folder>\docs-fix (it still holds files that this start did not make, or that could not be removed). Pi on the Side did not remove it. To start again, use another lane name.`
+- **Why:** the short call that creates the session failed (no network, a provider error, a quota or sign-in problem), or OMP saved no matching session, or more than one. Pi on the Side only uses a session it can prove is its own: the call must have ended with exit code 0, and the session must have the id Pi on the Side asked for, or be the one new session in the new folder. It never shows OMP's own text, because that text can contain keys or login lines.
+- **What to do:** run `omp` in a terminal to see what OMP says, fix it, and run the same command again. The failed start removed what it made, so the same lane name works. If a folder was left behind because it holds files that start did not make, use another lane name, or move that folder out of the way yourself first.
 
 ### Lane <name> was set up and its window opened, but it was not ready within a minute
 
@@ -337,14 +338,20 @@ Each entry has what you see, why, and what to do.
 ### Pi on the Side does not create lanes in or copy from a folder named ROMS
 
 - **What you see:** `Pi on the Side does not create lanes in or copy from a folder named ROMS, so no lane was started.`
-- **Why:** the lanes folder, the source folder or the task file is in, or under, a folder named `ROMS` (any capital letters, after links are followed). This is a fixed rule.
+- **Why:** the lanes folder, the source folder or the task file is in, or under, a folder named `ROMS` (any capital letters, after links are followed). The task file's path is checked before the file is opened. This is a fixed rule.
 - **What to do:** use a lanes folder, source and task file somewhere else.
+
+### The source folder holds a folder named ROMS
+
+- **What you see:** `The folder <source folder> holds a folder named ROMS, and Pi on the Side never copies one, so no lane was started. Next: pick a --source that has no folder named ROMS in it.` It ends with `Nothing was left behind.`
+- **Why:** a folder or file named `ROMS` (any capital letters) is somewhere inside the `--source` folder. Pi on the Side stops at it before going in, and removes the partial copy.
+- **What to do:** point `--source` at a folder that does not contain one.
 
 ### The lanes folder is inside the install folder, is not a full path, or does not exist
 
 - **What you see:** `The lanes folder <folder> is inside the Pi on the Side install folder, so no lane was started...`, or `... is not a full folder path ...`, or `The lanes folder <folder> and the folder around it do not exist ...`.
 - **Why:** the lanes folder must be a full path outside the install folder, and it, or the folder around it, must exist.
-- **What to do:** pick a folder such as `D:\Lanes\MyProject` and make the folder around it first.
+- **What to do:** pick a full folder path outside the install folder, and make the folder around it first.
 
 ### The source folder is not a folder, or is the lanes folder
 
@@ -354,7 +361,7 @@ Each entry has what you see, why, and what to do.
 
 ### The folder <source> is too big to copy for a lane
 
-- **What you see:** `The folder D:\Projects\MyProject is too big to copy for a lane (more than 50,000 files or 20 GB). No lane was started and the partial copy was removed.`
+- **What you see:** `The folder <source folder> is too big to copy for a lane (more than 50,000 files or 20 GB). No lane was started and the partial copy was removed.`
 - **Why:** a lane's starting copy is limited to 50,000 files or 20 GB.
 - **What to do:** copy a smaller folder, or start without `--source` and let the task say where the project is.
 
@@ -384,7 +391,7 @@ Each entry has what you see, why, and what to do.
 
 ## What it does not do
 
-- It never deletes a lane's folder, not on a failure, not with `pots lane close`, not when you uninstall.
+- A start that fails before the lane is on your list removes only what that start made itself (its own partial copy, a lanes folder it created, nothing else), and leaves a folder alone when it holds anything it did not make. Once a lane exists, Pi on the Side never deletes the lane's folder: not with `pots lane close`, not when you uninstall.
 - It never changes your OMP settings; the per-lane advisor choice lives in the lane's own private files in the install folder. The separate command `pots doctor --fix-advisor --yes` is the one exception, and only when you run it.
 - It never reads your credentials. It reads only OMP's list of models and its model roles, and from OMP's advisor record only the role, the provider, the model and the time. `pots doctor` also reads OMP's advisor list file `WATCHDOG.yml`, and nothing else in OMP's folder.
 - It does not pick models for you by price or quota; you choose, or OMP's own defaults are used.

@@ -10,6 +10,8 @@ import { scanSessionTail } from './lane-status.mjs';
 export const ADVISOR_FINISH_LINE = 'LANE-FINISHED';
 export const ADVISOR_GRACE_MS = 30000;
 export const ADVISOR_FIRST_NOTE_MS = 180000;
+// The most follow-ups per task that a setting or a lane record may ask for (docs/lane-starter.md, "The settings").
+export const MAX_FOLLOW_UPS = 5;
 export const ADVISOR_FILE = 'lane-advisor.json';
 export const FOLLOW_UP_PREFIX = 'Pi on the Side follow-up:';
 const MODEL_PART = /^[A-Za-z0-9_.:+@-]{1,120}$/;
@@ -24,7 +26,7 @@ export async function readStarterRecord(stateRoot) {
   try {
     const value = await readJson(starterRecordFile(stateRoot), 65536);
     const mode = value?.advisor?.mode;
-    if (value?.version !== 1 || typeof value.finishLine !== 'string' || !Number.isSafeInteger(value.followUps) || value.followUps < 0 ||
+    if (value?.version !== 1 || typeof value.finishLine !== 'string' || !Number.isSafeInteger(value.followUps) || value.followUps < 0 || value.followUps > MAX_FOLLOW_UPS ||
         !['on', 'off'].includes(mode) || typeof value.advisor.chosen !== 'string') return null;
     return value;
   } catch { return null; }
@@ -45,7 +47,7 @@ const DISPLAY = /advisor="([A-Za-z0-9 .-]{1,60})"/;
 export async function readAdvisorView(sessionFile, finishLine = ADVISOR_FINISH_LINE) {
   let partial = null;
   const view = lines => {
-    let lastAssistant = null, newestNoteAt = null, notesAfter = 0, notesTotal = 0, userAfter = false, taskAt = null, display = null;
+    let lastAssistant = null, notesTotal = 0, userAfter = false, taskAt = null, display = null; const saved = [];
     for (let i = lines.length - 1; i >= 0; i--) {
       let row; try { row = JSON.parse(lines[i]); } catch { continue; }
       const at = Date.parse(row?.timestamp);
@@ -53,7 +55,7 @@ export async function readAdvisorView(sessionFile, finishLine = ADVISOR_FINISH_L
       if (row.type === 'custom_message' && row.customType === 'advisor') {
         notesTotal++;
         if (display === null) display = typeof row.content === 'string' ? DISPLAY.exec(row.content.slice(0, 400))?.[1] ?? '' : '';
-        if (!lastAssistant) { notesAfter++; newestNoteAt ??= at; }
+        if (!lastAssistant) saved.push(at);
       } else if (row.type === 'message' && row.message?.role === 'assistant' && row.message.stopReason === 'stop' && !lastAssistant) {
         lastAssistant = { at, finished: endsFinished(textOf(row.message.content), finishLine) };
       } else if (row.type === 'message' && row.message?.role === 'user') {
@@ -62,7 +64,9 @@ export async function readAdvisorView(sessionFile, finishLine = ADVISOR_FINISH_L
         if (taskAt === null && !body.startsWith(FOLLOW_UP_PREFIX) && body !== 'continue') taskAt = at;
       }
     }
-    partial = { lastAssistant, notesAfter, newestNoteAt, notesTotal, userAfter, taskAt, display: display || null };
+    // A note is new only when it was saved after the finishing reply and its own time is later than the reply's: a note that is merely saved later does not count.
+    const fresh = lastAssistant ? saved.filter(time => time > lastAssistant.at) : saved;
+    partial = { lastAssistant, notesAfter: fresh.length, newestNoteAt: fresh.length ? Math.max(...fresh) : null, notesTotal, userAfter, taskAt, display: display || null };
     return lastAssistant && taskAt !== null ? partial : undefined;
   };
   try { return (await scanSessionTail(sessionFile, view)) ?? partial; } catch { return null; }
@@ -91,7 +95,8 @@ export async function readAdvisorModel(sessionFile, view) {
 }
 
 const iso = ms => new Date(ms).toISOString();
-const sentFor = (state, view) => state?.taskAt === (view?.taskAt ? iso(view.taskAt) : '') && Number.isSafeInteger(state?.sent) ? state.sent : 0;
+// A follow-up whose delivery was not confirmed but may have happened (`pending`, written just before it was queued) counts as sent, so a crash cannot let one go uncounted.
+const sentFor = (state, view) => state?.taskAt === (view?.taskAt ? iso(view.taskAt) : '') && Number.isSafeInteger(state?.sent) ? state.sent + (state.pending === true ? 1 : 0) : 0;
 // What to do now. Pure: no files, no clock.
 // none: nothing to do. waiting / quiet: finished and no note yet (less / more than ADVISOR_FIRST_NOTE_MS ago). hold: a note is still fresh.
 // send: ask the lane to answer the notes. limit: the follow-ups for this task are used up.
@@ -107,18 +112,22 @@ const stateFile = root => path.join(root, 'control', ADVISOR_FILE);
 export async function readAdvisorState(root) {
   try {
     const value = await readJson(stateFile(root), 4096);
-    if (value?.version === 1 && typeof value.taskAt === 'string' && Number.isSafeInteger(value.sent) && typeof value.reportedFinishAt === 'string') return value;
+    if (value?.version === 1 && typeof value.taskAt === 'string' && Number.isSafeInteger(value.sent) && typeof value.reportedFinishAt === 'string') return { ...value, pending: value.pending === true };
   } catch { /* none yet */ }
-  return { version: 1, taskAt: '', sent: 0, reportedFinishAt: '', lastAct: '' };
+  return { version: 1, taskAt: '', sent: 0, reportedFinishAt: '', lastAct: '', pending: false };
 }
 export const writeAdvisorState = (root, state) => writeJson(stateFile(root), state);
-export const advisorStateFor = (state, view) => ({ ...state, taskAt: view?.taskAt ? iso(view.taskAt) : '', sent: sentFor(state, view) });
+export const advisorStateFor = (state, view) => ({ ...state, taskAt: view?.taskAt ? iso(view.taskAt) : '', sent: sentFor(state, view), pending: false });
 
 const plural = count => `${count} note(s)`;
 // The words `pots lane state` adds for the advisor. undefined when there is nothing to say (a lane without a starter record and without an advisor record).
 export async function advisorBrief({ root, sessionFile, now = Date.now() }) {
   const record = await readStarterRecord(root);
-  if (record?.advisor.mode === 'off') return 'advisor off';
+  if (record?.advisor.mode === 'off') {
+    // The lane asked OMP to run without the advisor, but that is OMP's to honor: a note or an advisor record in the session shows it did not.
+    const ran = await readAdvisorModel(sessionFile);
+    return ran ? `advisor off was chosen, but OMP's advisor still answered (${ran.model ?? `"${ran.display}"`})` : 'advisor off';
+  }
   const view = await readAdvisorView(sessionFile, record?.finishLine), found = await readAdvisorModel(sessionFile, view);
   if (!record && !found) return undefined;
   const chosen = record?.advisor.chosen;

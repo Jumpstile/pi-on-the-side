@@ -59,6 +59,7 @@ The advisor words, exactly:
 | You see | It means |
 | --- | --- |
 | `advisor off` | The lane was started with the advisor off. |
+| `advisor off was chosen, but OMP's advisor still answered (<model>)` | The lane was started with the advisor off, but OMP did not stay off: the session holds a note or a record from the advisor. Pi on the Side only asks OMP to turn it off; it cannot make it. |
 | `advisor: no notes yet` | The lane was started with `pots lane new` and the advisor has not written anything yet. |
 | `advisor <model>` | This model answered. You chose it, or chose nothing. |
 | `advisor <model> (you chose <other>; OMP used another model)` | A different model answered than the one you chose. Pi on the Side does not say why. |
@@ -86,7 +87,7 @@ To fix it:
 
     pots doctor --fix-advisor
 
-This only looks. It prints the file, the advisor's name, and the one line it would remove, for example (made-up names):
+This only looks and writes nothing. `pots doctor --fix-advisor --dry-run` means exactly the same, and either one may be run inside a lane. It prints the file, the advisor's name, and the one line it would remove, for example (made-up names):
 
     OMP's advisor list pins the advisor "Main advisor" to test/advisor-a.
     ...
@@ -100,20 +101,21 @@ To make the change:
 What it does, and nothing more:
 
 - It saves a copy of the file next to it, named `WATCHDOG.yml.pots-backup-<date and time>`. That copy is never deleted by Pi on the Side, also not by `pots uninstall`.
-- It removes that one `model:` line. The advisor keeps its name, its notes record and every other setting. Line endings and comments stay as they are.
+- It removes the whole `model:` line, including a comment written on that same line. The advisor keeps its name, its notes record and every other setting. Line endings and every other comment stay as they are.
+- It reads the file again just before it replaces it. If anyone changed the file since it was first read, it changes nothing and leaves both your version and the saved copy alone; run the command again. A very small gap remains between that last look and the replacement, so this is not a promise that saving the file at that exact moment is safe: do not edit `WATCHDOG.yml` while the command runs.
 - It reads the file back to check the change.
 
 The change applies when a lane or an OMP session starts or is restored. To undo it, copy the saved file back over `WATCHDOG.yml`.
 
-It changes nothing, and says why, when the file is larger than 64 KB, is a link, is read-only, uses a layout it does not read, when two turned-on advisors each name a model, or when both `WATCHDOG.yml` and `WATCHDOG.yaml` are there. It opens only that one file. It never opens OMP's `config.yml` or any login file: it asks OMP for its advisor setting with `omp config get modelRoles --json`.
+It changes nothing, and says why, when the file is larger than 64 KB, is a link, is in a folder that is a link or is inside one (a symbolic link or a junction), is read-only, uses a layout it does not read, when two turned-on advisors each name a model, or when both `WATCHDOG.yml` and `WATCHDOG.yaml` are there. It also changes nothing when OMP does not answer `omp config path` with one full path to an existing folder (or to its `config.yml`): it does not try another folder then. It opens only that one file. It never opens OMP's `config.yml` or any login file: it asks OMP for its advisor setting with `omp config get modelRoles --json`.
 
 It does not look at an advisor list inside a project (`WATCHDOG.yml` or `.omp\WATCHDOG.yml` in the project folder or a folder above it). If a project has one, OMP uses it first for an advisor with the same name; edit that file yourself.
 
-It cannot be run from inside a lane, and no assistant tool can run it.
+The preview (with or without `--dry-run`) is allowed inside a lane, because it writes nothing. The change (`--yes`) cannot be made from inside a lane, and no assistant tool can run either one.
 
 ## When something is off or missing
 
-- **Advisor off:** the line says `advisor off` for a lane started with `--no-advisor`. For any other lane, the `advisor ...` part is left out when there is no advisor record.
+- **Advisor off:** the line says `advisor off` for a lane started with `--no-advisor`, unless the session shows that OMP's advisor answered anyway; then it says so (see the table above). For any other lane, the `advisor ...` part is left out when there is no advisor record.
 - **Advisor on another model:** the line shows the model that answered and says `OMP used another model` when you chose a different one. A fallback shows up as the fallback model. It does not say that a fallback happened or why. See "The advisor is not the model I chose" below.
 - **No network:** `pots lane state` works without a network. It only reads files on your PC. It never talks to a model.
 - **Lane not idle:** the line still shows. The state part says what the lane is doing (for example `busy`). The advisor part shows the last answer saved so far, and no follow-up is sent while the lane is working.

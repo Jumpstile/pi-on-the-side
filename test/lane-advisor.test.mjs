@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { ADVISOR_FIRST_NOTE_MS, ADVISOR_GRACE_MS, advisorBrief, advisorStep, endsFinished, readAdvisorModel, readAdvisorView } from '../src/lane-advisor.mjs';
+import { ADVISOR_FIRST_NOTE_MS, ADVISOR_GRACE_MS, advisorBrief, advisorStep, endsFinished, readAdvisorModel, readAdvisorView, readStarterRecord } from '../src/lane-advisor.mjs';
 
 const T0 = Date.parse('2026-12-09T12:00:00.000Z'), at = ms => new Date(T0 + ms).toISOString();
 const assistant = (ms, text) => ({ type: 'message', timestamp: at(ms), message: { role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text }] } });
@@ -27,9 +27,37 @@ test('advisorStep asks for the follow-up only when the lane is idle, finished, h
   assert.equal(step({ record: null }), 'none', 'a lane that was not started with pots lane new is never asked');
   assert.equal(step({ state: { taskAt: at(0), sent: 2 } }), 'limit');
   assert.equal(step({ state: { taskAt: at(-5000), sent: 2 } }), 'send', 'a new task starts the count again');
+  assert.equal(step({ state: { taskAt: at(0), sent: 1, pending: true } }), 'limit', 'a follow-up that may have reached the lane but was never counted still counts toward the limit');
+  assert.equal(step({ state: { taskAt: at(0), sent: 1, pending: false } }), 'send');
+  assert.equal(step({ state: { taskAt: at(-5000), sent: 1, pending: true } }), 'send', 'a new task starts the count again');
   const none = { view: { notesAfter: 0, newestNoteAt: null, notesTotal: 0 } };
   assert.equal(step({ ...none, now: T0 + 1000 + ADVISOR_FIRST_NOTE_MS - 1 }), 'waiting');
   assert.equal(step({ ...none, now: T0 + 1000 + ADVISOR_FIRST_NOTE_MS }), 'quiet');
+});
+
+test('a note counts as new only when its own time is after the finish, not when it was merely saved after it', async t => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'lane-advisor-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const session = path.join(dir, 's1.jsonl');
+  // The note is stamped before the reply that finished at 1000 ms, but it sits after that reply in the file.
+  await fs.writeFile(session, jsonl([user(0, 'task'), assistant(1000, 'Report.\nLANE-FINISHED'), note(500)]));
+  const view = await readAdvisorView(session);
+  assert.deepEqual([view.notesAfter, view.newestNoteAt, view.notesTotal], [0, null, 1]);
+  assert.equal(advisorStep({ view, idle: true, now: T0 + 1000 + ADVISOR_FIRST_NOTE_MS, state: { taskAt: at(0), sent: 0 }, record }).act, 'quiet', 'no follow-up for a note that is older than the finish');
+  await fs.appendFile(session, jsonl([note(1500)]));
+  const fresh = await readAdvisorView(session);
+  assert.deepEqual([fresh.notesAfter, fresh.newestNoteAt, fresh.notesTotal], [1, T0 + 1500, 2]);
+});
+
+test('a lane record can never ask for more follow-ups than the documented 5', async t => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'lane-advisor-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const state = path.join(dir, 'sessions', 'state'), start = path.join(dir, 'lane-starter', 'lanes', 'state');
+  await fs.mkdir(start, { recursive: true });
+  for (const [followUps, kept] of [[0, true], [5, true], [6, false], [1000000, false], [-1, false], [1.5, false]]) {
+    await fs.writeFile(path.join(start, 'record.json'), JSON.stringify({ ...record, followUps }));
+    assert.equal((await readStarterRecord(state)) !== null, kept, `followUps ${followUps}`);
+  }
 });
 
 test('the finish line counts only as the last line of the reply, with emphasis marks ignored', () => {
@@ -79,5 +107,6 @@ test('pots lane state words: model used versus chosen, unanswered notes with fol
   await fs.writeFile(path.join(state, 'control', 'lane-advisor.json'), JSON.stringify({ version: 1, taskAt: at(0), sent: 2, reportedFinishAt: '', lastAct: 'sent' }));
   assert.equal(await advisorBrief({ root: state, sessionFile: session, now: T0 + 100000 }), 'advisor test/advisor-b (you chose test/advisor-a; OMP used another model), 1 note(s) not answered yet - follow-ups used 2 of 2');
   await fs.writeFile(path.join(start, 'record.json'), JSON.stringify({ ...record, advisor: { mode: 'off', chosen: '' } }));
-  assert.equal(await advisorBrief({ root: state, sessionFile: session }), 'advisor off');
+  assert.equal(await advisorBrief({ root: state, sessionFile: session }), "advisor off was chosen, but OMP's advisor still answered (test/advisor-b)", 'OMP did not turn the advisor off: the line says so');
+  assert.equal(await advisorBrief({ root: state, sessionFile: bare }), 'advisor off', 'no advisor record and no note: it is off');
 });

@@ -242,7 +242,7 @@ async function advisorRowsSafe(deps, root) {
   try { return advisorRows(await checkAdvisor(await rosterDeps(deps))); }
   catch (error) { await logProblem(root, 'The advisor list check failed: ' + (error?.message ?? error), deps.now); return []; }
 }
-// `pots doctor --fix-advisor` shows the change; with --yes it makes it. Exit 1 when the file cannot be checked or changed safely.
+// `pots doctor --fix-advisor` (also with --dry-run) shows the change and writes nothing; with --yes it makes it. Exit 1 when the file cannot be checked or changed safely.
 async function fixAdvisor(deps, apply) {
   if (apply && insideLane(writeOf(deps))) { deps.stderr(ROSTER_MESSAGES.INSIDE_LANE); return 1; }
   const found = await checkAdvisor(await rosterDeps(deps));
@@ -513,11 +513,13 @@ async function start(target, confirm, deps, { restore = false, limits: given = [
     if (hold || !active()) return hold ?? { ok: false };
     return queueAndConfirm('continue', pid, active);
   };
-  // The advisor follow-up: the same guards as continue, for the one OMP this wrapper runs.
-  const sendFollowUp = async text => {
+  // The advisor follow-up: the same guards as continue, for the one OMP this wrapper runs. `beforeQueue` runs once they have passed and before anything is queued.
+  const sendFollowUp = async (text, beforeQueue) => {
     if (!currentPid || pendingRestart || !await laneSessionRunning(store, currentPid) || await planBusy(store, cancelledRecoveryIds)) return { ok: false, skipped: true };
     const hold = await recoveryHold();
-    return hold ? { ...hold, skipped: true } : queueAndConfirm(text, currentPid, () => true);
+    if (hold) return { ...hold, skipped: true };
+    await beforeQueue();
+    return queueAndConfirm(text, currentPid, () => true);
   };
   const continueWhenReady = async (pid, active) => {
     const deadline = performance.now() + deps.restartWaitMs;
@@ -565,9 +567,12 @@ async function start(target, confirm, deps, { restore = false, limits: given = [
     if (state.reportedFinishAt === finishAt && ['quiet', 'limit', 'failed'].includes(state.lastAct)) return undefined;
     if (step.act === 'quiet' || step.act === 'limit') return done(step.act, {});
     if (step.act !== 'send') return undefined;
-    const result = await sendFollowUp(followUpText(step.notes));
+    // The count on disk says "may have been sent" before the follow-up is queued, so a crash or a failed write after the lane really got it can only count it twice, never zero times.
+    // It becomes a real count only when the queue confirms the delivery. A follow-up that was not delivered is not counted; one whose outcome is unknown stays counted.
+    const result = await sendFollowUp(followUpText(step.notes), () => writeAdvisorState(settings.root, { ...state, pending: true }));
     if (result.ok) { failures = 0; return done('sent', { sent: state.sent + 1 }); }
     if (result.skipped || result.held) return undefined;
+    await writeAdvisorState(settings.root, { ...state, pending: false }).catch(() => {});
     if (failedAt !== finishAt) { failedAt = finishAt; failures = 0; }
     return ++failures >= 2 ? done('failed', {}) : undefined;
   };
@@ -652,7 +657,7 @@ async function dispatch(argv, deps) {
   if (command === 'upgrade' && only(['--details'])) return upgrade(flags, deps);
   if (command === 'doctor') {
     if (!flags.length) return doctor(deps);
-    if (flags.includes('--fix-advisor') && only(['--fix-advisor', '--yes'])) return fixAdvisor(deps, flags.includes('--yes'));
+    if (flags.includes('--fix-advisor') && only(['--fix-advisor', '--dry-run', '--yes']) && !(flags.includes('--dry-run') && flags.includes('--yes'))) return fixAdvisor(deps, flags.includes('--yes'));
     deps.stderr(ROSTER_MESSAGES.USAGE); return 2;
   }
   if (command === 'status' && !flags.filter(flag => flag !== '--details').length && flags.length <= 1) return status(flags, deps);

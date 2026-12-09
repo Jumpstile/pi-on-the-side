@@ -22,11 +22,13 @@ const REASONS = {
   noname: result => `the advisor entry on line ${result.line} has no name`,
   many: () => 'more than one turned-on advisor names its own model',
   firstline: result => `the model is on the first line of the advisor's entry (line ${result.line})`,
+  agentpath: () => 'OMP did not give one folder path for its agent folder (omp config path)',
+  linkdir: result => `the folder ${clean(result.detail, 200)} is a link, so the advisor list may really be in another folder`,
 };
 const reasonText = result => REASONS[result.reason](result);
 
 export const ROSTER_MESSAGES = Object.freeze({
-  USAGE: 'Usage: pots doctor [--fix-advisor [--yes]]. See docs/lane-advisor.md.',
+  USAGE: 'Usage: pots doctor [--fix-advisor [--dry-run | --yes]]. See docs/lane-advisor.md.',
   INSIDE_LANE: "This was run from inside an OMP lane, and a lane may not change OMP's settings, so nothing was changed. Next: run it from a normal PowerShell window.",
   OK_NO_PIN: () => "OMP's advisor list (WATCHDOG.yml) does not pin a model, so OMP's advisor setting is used.",
   OK_SAME: (name, model) => `OMP's advisor list (WATCHDOG.yml) pins the advisor "${name}" to ${model}, the same as OMP's advisor setting. A model you choose with pots lane new --advisor is still not used. Next: run pots doctor --fix-advisor to see the change that allows it.`,
@@ -43,6 +45,7 @@ export const ROSTER_MESSAGES = Object.freeze({
   CHECK_BUG: 'Nothing was changed: the change could not be checked, which is a bug in Pi on the Side. Please report it.',
   READ_ONLY: 'Nothing was changed: the file is read-only.',
   CHANGED: 'Nothing was changed: the file changed while it was being checked. Run the command again.',
+  CHANGED_LATE: backup => `Nothing was changed: the file was changed by something else while the fix was being made, so it was left exactly as it is now. Next: run pots doctor --fix-advisor again. The copy ${backup} was not touched and can be deleted.`,
   NO_BACKUP: code => `Nothing was changed: a backup file could not be made (${code}).`,
   NO_REPLACE: (code, backup) => `Nothing was changed: the file could not be replaced (${code}). It is as it was. The copy ${backup} can be deleted.`,
   UNCONFIRMED: (file, backup) => `NOT WORKING: the change to ${file} could not be confirmed. The old file is saved as ${backup}.\nNext: open ${file} and check it. To undo, copy ${backup} back over it.`,
@@ -56,6 +59,9 @@ const code = error => error?.code ?? 'error';
 // ---- OMP's agent folder ------------------------------------------------------------------------------------------------------
 export async function findAgentFolder({ env = {}, home, run, executable, fs = fsPromises }) {
   if (executable && run) {
+    // OMP says where its agent folder is. One full path to a folder (or to its config.yml or config.yaml) is believed. Any other answer
+    // (a label, several lines, an error, a path that is not there) is unreadable and no other folder is tried, so a change can never
+    // land in a different folder than the one OMP uses.
     try {
       const answer = await run(executable, ['config', 'path'], { timeout: 20000 });
       const line = answer.code === 0 ? String(answer.stdout ?? '').trim() : '';
@@ -63,10 +69,20 @@ export async function findAgentFolder({ env = {}, home, run, executable, fs = fs
         if ((await fs.stat(line).catch(() => null))?.isDirectory()) return { folder: line, how: 'omp' };
         if (/config\.ya?ml$/i.test(line) && (await fs.stat(line).catch(() => null))?.isFile()) return { folder: path.dirname(line), how: 'omp' };
       }
-    } catch { /* fall through to the next rule */ }
+    } catch { /* an error is an unreadable answer */ }
+    return { folder: null, how: 'unreadable' };
   }
   if (env.PI_CODING_AGENT_DIR && path.isAbsolute(env.PI_CODING_AGENT_DIR)) return { folder: env.PI_CODING_AGENT_DIR, how: 'env' };
   return { folder: path.join(home, '.omp', 'agent'), how: 'home' };
+}
+
+// The first folder from `folder` up to the root that is a link (a symlink or a Windows junction), or null when the whole path is plain.
+// A file in a folder reached through a link is really somewhere else, so such a folder is refused.
+async function viaLink(fs, folder) {
+  for (let dir = path.resolve(folder); ; dir = path.dirname(dir)) {
+    if ((await fs.lstat(dir)).isSymbolicLink()) return dir;
+    if (path.dirname(dir) === dir) return null;
+  }
 }
 
 // ---- The parser ---------------------------------------------------------------------------------------------------------------
@@ -167,6 +183,7 @@ const unsure = (base, reason, extra = {}) => ({ ...base, state: 'unsure', reason
 // Reads the one roster file. Never writes.
 async function readRoster(deps, folder) {
   const fs = deps.fs ?? fsPromises, base = { folder, file: null, bytes: null, sha256: null, eol: null, entry: null, pinnedCount: 0, fixable: false, reason: null, line: null, role: null };
+  if (folder === null) return unsure(base, 'agentpath');
   const found = [];
   for (const name of ROSTER_NAMES) {
     const file = path.join(folder, name);
@@ -177,6 +194,9 @@ async function readRoster(deps, folder) {
   if (found.length > 1) return unsure(base, 'both');
   const { file, stat } = found[0], at = { ...base, file };
   if (stat.isSymbolicLink()) return unsure(at, 'link');
+  let linked;
+  try { linked = await viaLink(fs, folder); } catch (error) { return unsure(at, 'read', { detail: code(error) }); }
+  if (linked) return unsure(at, 'linkdir', { detail: linked });
   if (!stat.isFile()) return unsure(at, 'notfile');
   if (stat.size > ROSTER_MAX_BYTES) return unsure(at, 'size');
   let bytes;
@@ -221,7 +241,7 @@ function settled(result) {
   const M = ROSTER_MESSAGES;
   if (result.state === 'none') return { code: 0, text: M.NOTHING_NONE(result.folder) };
   if (result.state === 'no-pin') return { code: 0, text: M.NOTHING_NO_PIN(path.basename(result.file)) };
-  if (!result.fixable) return { code: 1, text: M.REFUSED(reasonText(result), result.file ?? result.folder) };
+  if (!result.fixable) return { code: 1, text: M.REFUSED(reasonText(result), result.file ?? result.folder ?? "OMP's agent folder") };
   return null;
 }
 
@@ -236,6 +256,15 @@ export function previewText(result) {
 
 // ---- The change ---------------------------------------------------------------------------------------------------------------
 const stampOf = ms => new Date(ms).toISOString().replace(/[-:]/g, '').replace(/\.\d+/, '');
+
+// The roster is still the same plain file with exactly the bytes the change was made from, and its folder is still not reached through a link.
+async function stillSame(fs, file, bytes) {
+  try {
+    const stat = await fs.lstat(file);
+    if (stat.isSymbolicLink() || !stat.isFile() || stat.size > ROSTER_MAX_BYTES || await viaLink(fs, path.dirname(file))) return false;
+    return (await fs.readFile(file)).equals(bytes);
+  } catch { return false; }
+}
 
 export async function applyFix(deps, result) {
   const M = ROSTER_MESSAGES, fs = deps.fs ?? fsPromises, answer = settled(result);
@@ -256,14 +285,8 @@ export async function applyFix(deps, result) {
   if (!same) return fail(M.CHECK_BUG);
   // 3. Read-only file.
   if ((result.mode & 0o200) === 0) return fail(M.READ_ONLY);
-  // 4. Re-read: still the same plain file with the same bytes.
-  let current;
-  try {
-    const stat = await fs.lstat(file);
-    if (stat.isSymbolicLink() || !stat.isFile() || stat.size > ROSTER_MAX_BYTES) return fail(M.CHANGED);
-    current = await fs.readFile(file);
-    if (crypto.createHash('sha256').update(current).digest('hex') !== result.sha256) return fail(M.CHANGED);
-  } catch { return fail(M.CHANGED); }
+  // 4. Re-read before the backup: still the same plain file with exactly the same bytes.
+  if (!await stillSame(fs, file, result.bytes)) return fail(M.CHANGED);
   // 5. Backup, never overwritten.
   const stamp = stampOf((deps.now ?? Date.now)()); let backup = null, lastError = 'EEXIST';
   for (const suffix of ['', ...[2, 3, 4, 5, 6, 7, 8, 9].map(n => `-${n}`)]) {
@@ -277,6 +300,9 @@ export async function applyFix(deps, result) {
   try {
     await fs.writeFile(temp, newBytes, { flag: 'wx', mode: 0o600 });
     if (process.platform !== 'win32') await fs.chmod(temp, (await fs.lstat(file)).mode & 0o777);
+    // The last look, right before the replacement: if anyone saved the file since it was read, their version stays and nothing is replaced.
+    // A very small gap remains between this look and the rename. It cannot be closed without a lock or a conditional replace, so this is not a promise of full safety.
+    if (!await stillSame(fs, file, result.bytes)) { await fs.rm(temp, { force: true }).catch(() => {}); return fail(M.CHANGED_LATE(backup)); }
     await fs.rename(temp, file);
   } catch (error) {
     await fs.rm(temp, { force: true }).catch(() => {});
