@@ -203,7 +203,7 @@ export async function initialize(root) {
 }
 
 // A command lock is held for one read and one write; one older than the second limit was left by a crash.
-const COMMAND_LOCK_MS = 60 * 1000;
+export const COMMAND_LOCK_MS = 60 * 1000;
 // A finished ticket never changes again, so once seen finished it is not read again by the scans that run every 2 seconds.
 const FINISHED_TICKETS = new Set();
 export class Store {
@@ -290,7 +290,7 @@ export class Store {
     return path.join(this.config.root, 'control', `command-${id}${receipt ? '.receipt' : ''}.json`);
   }
   // A command is saved as a ticket (request file, then its first receipt) at once, whatever the lane is doing. Every caller holds the
-  // controller lock (withController), so the order number cannot be handed out twice.
+  // write lock (withWriter), so the order number cannot be handed out twice.
   async requestCommand(id, command, proofId) {
     await this.ready();
     const parsed = parseCommand(command);

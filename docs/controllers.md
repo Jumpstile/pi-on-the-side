@@ -1,64 +1,30 @@
-# Advanced: one directing controller per session
+# Who may send work to a lane
 
-This page explains the optional private file that lets one local assistant send or cancel tasks. Keep it private; never paste its contents into chat.
+Any assistant on this PC (Claude, Codex, ChatGPT) and the `pots` command in a normal PowerShell window can queue tasks, send commands, switch models, cancel and answer questions for any lane. There is no credential file to find and nothing to set up.
 
-The OMP supervisor lock prevents duplicate bridge workers. Controller ownership
-separately prevents cooperating assistant clients from issuing conflicting
-enqueue/cancel writes. Status and receipts remain shared and read-only.
-The same connections registry can be used by multiple clients; different named
-sessions may have different owners. No broker, service or network port is added.
+One rule stays: nothing running inside an OMP lane may send work to any lane. A lane's OMP has `OMP_BRIDGE_CONFIG` set, and everything it runs inherits it, so a write from there is refused with "This was run from inside an OMP lane, and a lane may not send tasks or commands to any lane, so nothing was changed." Send it from your assistant or from a normal PowerShell window instead. Reading status is never refused.
 
-## First setup and handoff
-
-Generate one credential file per directing client in a private local folder
-outside the source, state, project and connections directories. Never paste its
-contents into a prompt or share it between advisors.
-
-```powershell
-node bin/bridge.mjs controller-create "C:\Private Bridge\claude-controller.json"
-node bin/bridge.mjs controller-create "C:\Private Bridge\dottie-controller.json"
-node bin/bridge.mjs controller-acquire "C:\Private Bridge\example-state" "C:\Private Bridge\claude-controller.json"
-```
-
-For the clients `pots install` registers itself (Claude Code, the ChatGPT desktop app / Codex, and Claude Desktop), you do not set anything by hand: Setup picks exactly one directing assistant (Claude Code first, then ChatGPT / Codex, then Claude Desktop), gives it the private credential file path as `OMP_BRIDGE_CONTROLLER`, and leaves any other registered assistant as a read-only viewer. The one exception: if Claude Code is installed but its settings file cannot be read, Setup cannot tell who holds the write access, so it leaves the other assistants exactly as they are, nobody new gets write access, and the install result says so; fix Claude Code, then run `pots install` again. For any other client, set `OMP_BRIDGE_CONTROLLER` in that client's launcher to its credential file.
-Claude Desktop's reviewed package exposes the optional **Private write-access file** setting. Leave it empty when Claude Code or the ChatGPT app / Codex is the directing assistant; if Claude Desktop is your only assistant, select the **Permission file** path listed by `pots install --details`. Leaving it unset allows reads but refuses enqueue/cancel, and an adapter without the credential never connects newly saved sessions by itself. Do not add the key to tool arguments. The tool names, exact named-session selection and plan schemas are unchanged.
-
-For local CLI queue/enqueue/cancel/abort, set the variable for the current
-PowerShell window only:
-
-```powershell
-$env:OMP_BRIDGE_CONTROLLER = "C:\Private Bridge\claude-controller.json"
-```
-
-To hand off, stop the old advisor from issuing requests, read status/receipts,
-and give the new advisor the exact connection name and outstanding plan IDs.
-Then explicitly transfer that saved session:
-
-```powershell
-node bin/bridge.mjs controller-handoff "C:\Private Bridge\example-state" "C:\Private Bridge\claude-controller.json" "C:\Private Bridge\dottie-controller.json"
-```
-
-The new client uses its own credential. The old one is fenced even if its
-stdio process remains alive. A handoff racing an admitted write is refused
-while the write lock is held; retry only the handoff after reviewing the result.
-Handoff neither interrupts nor restarts OMP and changes no plans, cancellation
-records, receipts, saved history or provider/model. Queued work may continue;
-in-flight work stays in flight. An identical MCP enqueue retry
-keeps its original ID and returns its existing state; it never resubmits that ID.
-CLI `queue` always creates a fresh ID and is not an idempotent retry interface.
-Never turn an uncertain request into a fresh-ID duplicate.
-
-## Sending a task into a running lane without taking the controller
-
-Every lane that Setup connected is owned by one credential: the private file Setup made (the **Permission file** shown by `pots install --details`, `credentials\controller.json` in the install folder). The directing assistant's adapter and the adapter that connects new sessions use it. A status-only client needs no credential. So a coordinator that made its own credential with `controller-create` is refused (`controller-acquire` and `queue` say the lane is owned by a different credential), and the owner is deliberately never replaced automatically, because that would cut off the assistant that holds it.
-
-To queue a task from another program on this PC, share the owner's file instead of moving the owner:
+Each write takes a short per-lane write lock, `controller-<session-id>.lock` in the lane's state folder, so two writers cannot collide. The lock records when it was taken. A lock older than 60 seconds was left by a crash and is removed on the next write; a fresh one gives "controller write busy", and you try again in a moment.
 
 ```powershell
 pots lane send <lane-name> "<task>"
 ```
 
-It finds the install's own credential file itself, even when `OMP_BRIDGE_CONTROLLER` points at another file, and applies the same checks as `pots queue`. It exits with 3 and a warning when no OMP is running for the lane (the task waits). To use another command with that file, set `OMP_BRIDGE_CONTROLLER` to it. To move the owner for good, use `controller-handoff` above; every client still using the old file is then cut off. When a lane is owned by another credential, the message names the lane and gives these two ways forward.
+queues one task into a running lane by its name. It exits with 3 and a warning when no OMP is running for the lane (the task waits).
+
+The `bridge_status` tool shows `controller: { mode: 'open' }` for every lane; it reads no file, so a damaged controller file can never fail a status call.
+
+## Only for going back to 1.0.16
+
+Version 1.0.16 needed a private credential file and an owner record for every write. This version no longer does, but it still makes the install's `credentials\controller.json` and the owner record `controller-<session-id>.json` in each lane's state folder, and it does not change them, so rolling back to 1.0.16 keeps working. The commands below are kept for that case. Keep the credential file private; never paste its contents into chat.
+
+```powershell
+node bin/bridge.mjs controller-create "C:\Private Bridge\claude-controller.json"
+node bin/bridge.mjs controller-acquire "C:\Private Bridge\example-state" "C:\Private Bridge\claude-controller.json"
+node bin/bridge.mjs controller-handoff "C:\Private Bridge\example-state" "C:\Private Bridge\claude-controller.json" "C:\Private Bridge\dottie-controller.json"
+```
+
+A handoff changes the owner record only; it changes no plans, receipts, saved history or provider/model, and an identical MCP enqueue retry keeps its original ID and returns its existing state. CLI `queue` always creates a fresh ID and is not an idempotent retry interface. Never turn an uncertain request into a fresh-ID duplicate.
 
 ## OMP commands for a lane (slash commands)
 
@@ -70,7 +36,7 @@ pots lane command-status <lane-name> [<command-id>]
 pots lane command-cancel <lane-name> <command-id>
 ```
 
-The assistant tool `bridge_command` does the same (send, check by id, cancel). Sending and cancelling need the controller credential; reading a status does not. A command is saved at once as a ticket, even while the lane is busy, and the lane runs its tickets one at a time, in the order they were sent. Each ticket shows one status (waiting, running, done, refused, failed, cancelled or timed out) with a short reason in plain words; `command-status <lane-name> <command-id>` adds the technical details. A ticket that no lane picks up within 5 minutes, or that waits more than 24 hours (5 minutes for a model change), is timed out and never runs later. A command is never sent again once the lane has taken it; after an OMP restart it reads failed. At most 64 commands can wait for one lane. `pots lane list` and `bridge_lanes_status` show the command that is running or waiting first, and a failed one counts as needing attention.
+The assistant tool `bridge_command` does the same (send, check by id, cancel). Sending and cancelling need no credential (a lane's own OMP is refused); reading a status never does. A command is saved at once as a ticket, even while the lane is busy, and the lane runs its tickets one at a time, in the order they were sent. Each ticket shows one status (waiting, running, done, refused, failed, cancelled or timed out) with a short reason in plain words; `command-status <lane-name> <command-id>` adds the technical details. A ticket that no lane picks up within 5 minutes, or that waits more than 24 hours (5 minutes for a model change), is timed out and never runs later. A command is never sent again once the lane has taken it; after an OMP restart it reads failed. At most 64 commands can wait for one lane. `pots lane list` and `bridge_lanes_status` show the command that is running or waiting first, and a failed one counts as needing attention.
 
 Only a fixed list is accepted: `/model`, `/switch`, `/effort`, `/compact`, `/handoff`, `/clear`, `/fresh`, `/retry`, `/shake`, `/modelpreset switch`, `/plan`, `/vibe`, `/goal`, `/loop`, `/fast`, `/slow`, `/ultrafast`, `/rename`, and the skill (`/skill:<name>`), prompt and extension commands that the lane's OMP lists. A command takes any words after it that OMP itself accepts for it, as one line of at most 4,000 characters with no control characters; a command that OMP does not let take words (`/clear`, `/fresh`, `/retry`) takes none, because OMP would send those words to the model. `/compact`, `/handoff`, `/clear` and every command that changes the conversation wait for the current task to end; small settings (`/effort`, `/switch`, `/fast`, `/slow`, `/ultrafast`, `/rename`) may run at once. Queued tasks wait behind a conversation-changing command, but new tasks are still accepted. Never sent, with the reason shown: commands that open a menu (for example `/model` or `/effort` with no value), that start or switch the OMP session (`/new`, `/resume`, `/exit` and the like, which would cut the lane off), that ask a question in the lane window, that only show something there, `/bridge`, and every other built-in command. A built-in is added only on the owner's word.
 
@@ -116,52 +82,15 @@ This boundary matches OMP 19.4.1: `sendUserMessage` skips command handling; `get
 
 ## Files and failure behavior
 
-The credential contains a random 256-bit key. The state root contains
-`controller-<session-id>.json` with version 1, exact session ID and SHA-256 key
-digest; no assistant display name establishes identity. The record persists
-across adapter restarts. Acquisition is explicit and exclusive: repeated
-acquisition by the same credential is idempotent; another credential is refused.
-Only the current capability can explicitly hand off to a recipient capability.
+The state root holds `controller-<session-id>.json` (the 1.0.16 owner record: version 1, exact session ID and the SHA-256 digest of the credential's key; no assistant display name establishes identity) and, only while a write runs, `controller-<session-id>.lock`. Writes in this version read neither the credential nor the owner record. The lock is exclusive (`wx`), holds `{ pid, at }`, and is held through the whole mutation. A contender is refused rather than silently queued. A lock older than 60 seconds (or an unreadable one whose file is older than 60 seconds) is removed once and the write retried. A lock that is a folder or a link is refused and left alone.
 
-Each write checks ownership before creating the exclusive
-`controller-<session-id>.lock`, rechecks inside it, and holds it through the entire
-mutation. Acquisition and handoff use the same cross-process gate. A contender
-is refused rather than silently queued. Normal completion releases only its
-temporary gate; ownership remains. A crash can leave that gate present. No
-heartbeat, timeout takeover, PID-based stealing or automatic recovery exists.
-
-After a crash, stop all directing clients for that session and establish that no
-writer is still active. Preserve a backup and review plans/receipts and uncertain
-outcomes locally. Only then may the owner manually remove the stale **controller
-write lock**; do not remove ownership or the separate supervisor lock to make
-errors disappear (the one exception is a lost credential file, below). Resume with the same credential, or hand off explicitly.
-A missing/lost credential or malformed ownership fails closed and requires
-offline owner review. This release deliberately has no force-takeover command.
-If a session already has a controller and its credential file is lost, the only way
-back is by hand, after the same review: close every assistant that uses the session, copy
-`controller-<session-id>.json` from its state folder to a safe place, delete it (and a stale
-controller write lock, if one is left), then run `controller-create` and `controller-acquire` again. Plans and receipts stay as they are.
-No recovery should replay an uncertain plan. Atomic rename/fsync has the same
-filesystem/power-loss limitations as existing durable receipts.
+After a crash, a writer that finds a fresh lock reports it busy; wait a minute and try again. No recovery replays an uncertain plan. Atomic rename/fsync has the same filesystem/power-loss limitations as existing durable receipts.
 
 ## Compatibility and actual trust boundary
 
-Updated CLI/MCP entrypoints refuse legacy unauthenticated writes. Old directory
-clients reject the added ownership entries as an incompatible setup; do not mix
-old writers with this protocol. Direct core Store calls, old advanced config-file
-writers, native OMP prompts/tools, and manually edited files are outside this
-adapter boundary. The supervisor can still consume already approved queued
-plans; it does not need the advisor credential. `/bridge enable|disable|status`
-and quiet in-process lifecycle remain unchanged.
+Direct core Store calls, old advanced config-file writers, native OMP prompts/tools, and manually edited files are outside this adapter boundary. The supervisor can still consume already approved queued plans. `/bridge enable|disable|status` and quiet in-process lifecycle remain unchanged.
 
-This coordinates trusted same-user clients; it is not authentication against a
-malicious process running as the Windows account. Such a process can read keys,
-share a credential, edit ownership, call native OMP or bypass adapter code.
-Sharing one credential intentionally makes two clients indistinguishable; use
-separate credentials and one directing client at a time. Private folder ACLs
-remain the security boundary; Unix mode bits do not establish Windows ACLs.
-Native host approvals and provider quotas still apply. Ownership does not grant
-Dottie a native connector, carry assistant chat history, or change the OMP model.
+This keeps trusted same-user clients from colliding and keeps a lane's own model from sending work to lanes. It is not authentication against a process running as the Windows account: such a process can write the queue folders directly, and it can remove `OMP_BRIDGE_CONFIG` from its environment to look like a normal window. Private folder ACLs remain the security boundary; Unix mode bits do not establish Windows ACLs. Native host approvals and provider quotas still apply.
 
 ## Local validation
 

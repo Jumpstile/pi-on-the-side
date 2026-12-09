@@ -18,7 +18,7 @@ authorized local terminal / local assistant
         configured OMP model provider
 ```
 
-The CLI and state store contain no provider/network code. The OMP extension supplies the runtime adapter. Assistants with approved local execution can read the same queue; writes also require explicit controller ownership. Remote assistants cannot access it merely because an API or MCP is available in their product. The optional stdio MCP adapter (`bin/mcp.mjs`, [desktop adapter](desktop.md)) uses explicitly pinned setups. [Controller ownership](controllers.md) adds a local capability digest and exclusive write gate; plan and receipt schemas stay unchanged.
+The CLI and state store contain no provider/network code. The OMP extension supplies the runtime adapter. Assistants with approved local execution can read the same queue; writes need no credential, and a process inside an OMP lane is refused. Remote assistants cannot access it merely because an API or MCP is available in their product. The optional stdio MCP adapter (`bin/mcp.mjs`, [desktop adapter](desktop.md)) uses explicitly pinned setups. [Controller ownership](controllers.md) adds a local capability digest and exclusive write gate; plan and receipt schemas stay unchanged.
 
 ## Filesystem wire format
 
@@ -80,7 +80,7 @@ Fence acquisition and API submission retain their existing 2.5-second and five-s
 
 ## Optional stdio MCP API
 
-`bin/mcp.mjs` serves MCP 2025-06-18 as newline-delimited JSON-RPC 2.0 on stdin/stdout for the setup or named connections folder in `OMP_BRIDGE_STATE` ([desktop adapter](desktop.md)). `bridge_enqueue` calls `Store.enqueue` with a one-step, 24-hour (the wait counts), `continueAfterEnd:false` plan; `bridge_cancel` calls `Store.abort`. Both writes require the locally configured `OMP_BRIDGE_CONTROLLER` capability to own the target session, and run within its exclusive controller write gate. `bridge_status` and `bridge_receipt` remain shared reads. Acquisition and handoff are local CLI actions, not tools. No display-name identity or tool-supplied key is accepted.
+`bin/mcp.mjs` serves MCP 2025-06-18 as newline-delimited JSON-RPC 2.0 on stdin/stdout for the setup or named connections folder in `OMP_BRIDGE_STATE` ([desktop adapter](desktop.md)). `bridge_enqueue` calls `Store.enqueue` with a one-step, 24-hour (the wait counts), `continueAfterEnd:false` plan; `bridge_cancel` calls `Store.abort`. Both writes need no credential, are refused inside an OMP lane, and run within the exclusive controller write lock. `bridge_status` and `bridge_receipt` remain shared reads. Acquisition and handoff are local CLI actions, not tools. No display-name identity or tool-supplied key is accepted.
 
 - Lifecycle: `initialize` (params: string `protocolVersion`, object `capabilities`, `clientInfo` with string `name` and `version`) is accepted once per process; tools are served only after `notifications/initialized`; `ping` works at any time; notifications never act.
 - Identity: every call revalidates the setup folder and saved session header; the first valid call pins session ID, project folder, saved session file and executable for the process lifetime, and any later change is refused.

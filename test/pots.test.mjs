@@ -637,19 +637,18 @@ test('pots status says in plain words that a queued task never started, and name
   assert.ok(out.includes('A queued task was not started because the lane stayed busy until its time limit ran out. Queue it again when the lane is free. (' + id + ')'), out);
 });
 
-test('pots lane send queues into a lane by name with the install credential even when another credential is set; pots queue with that other credential says who owns the lane and what to do', async t => {
+test('pots lane send queues into a lane by name, and pots queue also works when OMP_BRIDGE_CONTROLLER names some other credential', async t => {
   const w = await world(t, 2), root = path.dirname(path.dirname(w.managed));
   const { connections } = JSON.parse(await fs.readFile(path.join(root, 'connections', 'connections.json'), 'utf8')), [lane] = connections;
   const foreign = path.join(w.base, 'coordinator-controller.json');
   await createCredential(foreign);
-  const sent = await w.pots(['lane', 'send', lane.name, 'finish the report'], { controllerFile: foreign });
+  const sent = await w.pots(['lane', 'send', lane.name, 'finish the report'], { env: { OMP_BRIDGE_CONTROLLER: foreign } });
   assert.equal(sent.code, 3, 'queued, but no OMP is running for it here: the exit code says so');
   assert.match(sent.out, new RegExp(`^Queued task [0-9a-f-]{36} for lane ${lane.name}\\.$`));
   assert.equal((await fs.readdir(path.join(lane.root, 'plans'))).length, 1);
-  const refused = await w.pots(['queue', lane.root, 'finish the report'], { controllerFile: foreign });
-  assert.equal(refused.code, 1);
-  assert.match(refused.err, /owned by a different controller credential.*Permission file.*pots lane send <lane-name>.*controller-handoff/);
-  assert.equal((await fs.readdir(path.join(lane.root, 'plans'))).length, 1, 'the refused task was not queued');
+  const other = await w.pots(['queue', lane.root, 'finish the report'], { env: { OMP_BRIDGE_CONTROLLER: foreign } });
+  assert.equal(other.code, 3);
+  assert.equal((await fs.readdir(path.join(lane.root, 'plans'))).length, 2, 'both tasks were queued');
   assert.match((await w.pots(['lane', 'send', 'nolane', 'x'])).err, /There is no lane called nolane/);
 });
 

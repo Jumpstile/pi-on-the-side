@@ -170,7 +170,7 @@ test('normal automatic setup uses the managed updater and preserves state across
   assert.equal(first.updateChannel, 'published stable and prerelease'); assert.deepEqual(first.mcpArguments, ['mcp']);
   const before = await snapshot(first.sessions[0].stateFolder), key = await fs.readFile(first.credentialFile);
   const bytes = await bundle('99.0.0'), transport = fakeGh([release('99.0.0', bytes, { prerelease: true })], { '99.0.0': bytes });
-  const update = await w.call(['start', first.sessions[0].stateFolder, '--confirm-offline'], { managed, gh: transport.gh, controllerFile: first.credentialFile });
+  const update = await w.call(['start', first.sessions[0].stateFolder, '--confirm-offline'], { managed, gh: transport.gh });
   assert.equal(update.code, 0, update.err); assert.equal(update.json.started, false);
   assert.equal(update.json.update.status, 'activated'); assert.equal(update.json.update.current, '99.0.0');
   assert.equal(w.launches.length, 0, 'activation exits without loading the old code into OMP');

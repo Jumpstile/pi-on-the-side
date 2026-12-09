@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { withController } from './controller.mjs';
+import { withWriter } from './controller.mjs';
 import { isFinishedView, parseCommand, say, INFLIGHT_MS } from './commands.mjs';
 import { UUID, isModelSelector } from './control.mjs';
 import { laneIsBusy, laneSessionRunning, planBusy, readDiagnostic } from './lane-status.mjs';
@@ -9,17 +9,17 @@ const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 // Saves one command as a ticket, whatever the lane is doing. A refusal (or a full list) writes nothing. The same id sent again with the
 // same command is the same ticket (`duplicate`), so a retry never makes two.
-export async function sendCommand(store, line, { controllerFile, id = crypto.randomUUID(), proofId } = {}) {
+export async function sendCommand(store, line, { env, id = crypto.randomUUID(), proofId } = {}) {
   const parsed = parseCommand(line);
   if (!parsed.ok) return { sent: false, key: parsed.key, cmd: parsed.cmd };
   let duplicate;
   try {
-    duplicate = await withController(store, controllerFile, async () => {
+    duplicate = await withWriter(store, async () => {
       const prior = await store.commandRequest(id).catch(error => { if (error.code === 'ENOENT') return null; throw error; });
       if (!prior) { await store.requestCommand(id, line, proofId); return false; }
       if (prior.command !== line || prior.proofId !== proofId) return 'id-used';
       return await store.commandReceipt(id) ? true : 'incomplete-ticket';
-    });
+    }, { env });
   } catch (error) {
     if (error?.message === 'command queue full') return { sent: false, key: 'queue-full', cmd: parsed.cmd };
     throw error;
@@ -28,10 +28,10 @@ export async function sendCommand(store, line, { controllerFile, id = crypto.ran
   return { sent: true, id, cmd: parsed.cmd, duplicate, busy: !duplicate && parsed.entry.when === 'idle' && await laneIsBusy(store) };
 }
 // Cancels a ticket that has not started. `row` is how it reads afterwards.
-export async function cancelTicket(store, id, controllerFile) {
+export async function cancelTicket(store, id, { env } = {}) {
   if (!UUID.test(id)) return { found: false };
   let result;
-  try { result = await withController(store, controllerFile, () => store.cancelCommand(id)); }
+  try { result = await withWriter(store, () => store.cancelCommand(id), { env }); }
   catch (error) { if (error?.message === 'unknown command id') return { found: false }; throw error; }
   return { found: true, cancelled: result.cancelled, row: await ticketRow(store, id) };
 }
@@ -54,7 +54,7 @@ export async function waitForTicket(store, id, { waitMs = 60000, pollMs = 250, u
 // never retried. Returns { ok: true } or { ok: false, text } (plain words, with the next step); typing goes back to how it was found.
 // The switch-on record carries an end time, so if this process is killed in the middle the lane stops typing by itself.
 const STAYS_OFF = ' Next: look at the lane window, then run the check again.';
-export async function proveTyping({ store, controllerFile, otherModel, version, queueTask, pollMs = 500, waitMs = {} }) {
+export async function proveTyping({ store, env, otherModel, version, queueTask, pollMs = 500, waitMs = {} }) {
   const wait = { fresh: 40000, model: 60000, task: 300000, compact: INFLIGHT_MS + 60000, clear: 60000, window: 10000, draft: 4000, ...waitMs };
   const problem = text => ({ ok: false, text });
   if (!isModelSelector(otherModel)) return problem('The check needs a second model. Next: run pots lane command-typing <lane name> prove --other-model <a model name different from the one the lane runs>.');
@@ -66,7 +66,7 @@ export async function proveTyping({ store, controllerFile, otherModel, version, 
   if (otherModel === current) return problem('That model is the one the lane already runs, so a model change would prove nothing. Next: give a different model name with --other-model.');
   const proofId = crypto.randomUUID(), sent = [], steps = [];
   const send = async line => {
-    const result = await sendCommand(store, line, { controllerFile, proofId });
+    const result = await sendCommand(store, line, { env, proofId });
     if (!result.sent) return null;
     sent.push(result.id);
     return result.id;
@@ -78,12 +78,12 @@ export async function proveTyping({ store, controllerFile, otherModel, version, 
     return receipt?.route === 'typed' ? receipt : null;
   };
   const until = Date.now() + 2 * Object.values(wait).reduce((sum, ms) => sum + ms, 0);
-  const before = await withController(store, controllerFile, async () => {
+  const before = await withWriter(store, async () => {
     const state = await store.typedCommands();
     if (state.enabled && state.reason === 'proving') return null;
     await store.setTypedCommands(true, version, 'proving', until, proofId);
     return state;
-  });
+  }, { env });
   if (!before) return problem('A typing check is already running on this lane.');
   try {
     // 1. A draft in the input box: the command must wait, then run once the box is clear.
@@ -142,9 +142,9 @@ export async function proveTyping({ store, controllerFile, otherModel, version, 
     return { ok: true, steps };
   } finally {
     await store.setProofDraft(false).catch(() => {});
-    await withController(store, controllerFile, async () => {
+    await withWriter(store, async () => {
       if ((await store.typedCommands()).proofId === proofId) await store.setTypedCommands(before.enabled && before.ompVersion === version, version, 'owner');
       for (const id of sent) await store.cancelCommand(id);
-    });
+    }, { env });
   }
 }

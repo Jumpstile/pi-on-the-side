@@ -3,7 +3,8 @@
 ## 1.0.17
 
 - Claude Code and Codex installed with npm on Windows are now found and used (the `.cmd` command), and a plain script with no extension is never picked.
-- New `pots lane send <name> "<task>"` queues a task into a lane by its name, using the install's own controller credential, so another program on the PC can send a follow-up to a running lane without taking the controller away from the assistant that holds it. When a lane is owned by a different credential, the message now names the lane and says how to share or move it.
+- New `pots lane send <name> "<task>"` queues a task into a lane by its name, so another program on the PC can send a follow-up to a running lane.
+- Any of your assistants can now send tasks, commands and answers to a lane with no setup: the controller credential file is no longer needed. A lane still cannot send work to lanes.
 - The assistant's lane list is no longer fixed when the assistant starts: a lane made later the same day is accepted at once, and an unknown lane name is answered with the lanes that exist.
 - A plan that did not complete now shows why in the lane status (for example, the lane was closed before OMP reported the task finished).
 - A lane that is closed while idle is reported as closed (nothing was running, nothing to restore) instead of lost, and a lane whose last task completed is never told to be restored.

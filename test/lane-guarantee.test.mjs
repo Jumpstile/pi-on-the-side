@@ -161,7 +161,7 @@ async function modelLane(t) {
   const events = async () => (await fs.readFile(path.join(row.state, 'control', 'lane-events.jsonl'), 'utf8').catch(() => '')).split('\n').filter(Boolean).map(line => JSON.parse(line));
   const status = async () => (await lanesStatus([{ name: 'lane', loaded: await loadSetup(row.state) }])).lanes[0];
   const rpc = async () => {
-    const server = createServer({ stateRoot: row.state, controllerFile, modelTiming: { tries: TIMING.modelTries, retryDelayMs: TIMING.modelRetryMs, modelWaitMs: TIMING.modelWaitMs, modelPollMs: TIMING.modelPollMs } });
+    const server = createServer({ stateRoot: row.state, modelTiming: { tries: TIMING.modelTries, retryDelayMs: TIMING.modelRetryMs, modelWaitMs: TIMING.modelWaitMs, modelPollMs: TIMING.modelPollMs } });
     let seq = 0; const call = (method, params) => server.handle(JSON.stringify({ jsonrpc: '2.0', id: ++seq, method, params }));
     await call('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'fixture', version: '1' } });
     await server.handle(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }));
@@ -275,7 +275,7 @@ test('bridge_enqueue with a model queues only after OMP proves it, never twice, 
 test('a task that cannot be confirmed stored is a loud failed start, not a silent success', async t => {
   const f = await modelLane(t), bridge = fakeBridge(f.current.store);
   t.after(() => bridge.stop());
-  await assert.rejects(startLaneTask({ store: f.current.store, model: 'writer/big-1', controllerFile: f.controllerFile, ...TIMING, enqueue: async () => crypto.randomUUID() }),
+  await assert.rejects(startLaneTask({ store: f.current.store, model: 'writer/big-1', ...TIMING, enqueue: async () => crypto.randomUUID() }),
     /prompt delivery not confirmed; lane start failed/);
   assert.equal((await f.events()).find(row => row.event === 'start_failed').reason, 'prompt_not_delivered');
   assert.equal((await f.status()).needsAttention, true);
@@ -290,7 +290,7 @@ test('a task that was stored is not reported as a failed start because listing t
     await store.enqueue({ version: 1, id, sessionId: store.config.sessionId, expiresAt: Date.now() + 60000, steps: [{ prompt: 'x', continueAfterEnd: false }] });
     failures = 2; return id;
   };
-  const result = await startLaneTask({ store, model: 'writer/big-1', controllerFile: f.controllerFile, ...TIMING, enqueue });
+  const result = await startLaneTask({ store, model: 'writer/big-1', ...TIMING, enqueue });
   assert.equal(result.started, true);
   assert.equal((await f.events()).some(row => row.event === 'start_failed'), false);
 });
@@ -299,7 +299,7 @@ test('a task the queue itself refuses (full queue, text it does not accept) show
   const f = await modelLane(t), bridge = fakeBridge(f.current.store);
   t.after(() => bridge.stop());
   for (const reason of ['queue capacity reached', 'invalid step']) {
-    await assert.rejects(startLaneTask({ store: f.current.store, model: 'writer/big-1', controllerFile: f.controllerFile, ...TIMING, enqueue: async () => { throw new Error(reason); } }), { message: reason });
+    await assert.rejects(startLaneTask({ store: f.current.store, model: 'writer/big-1', ...TIMING, enqueue: async () => { throw new Error(reason); } }), { message: reason });
   }
   assert.equal((await f.events()).some(row => row.event === 'start_failed'), false);
 });
@@ -307,7 +307,7 @@ test('a task the queue itself refuses (full queue, text it does not accept) show
 test('a queue write that fails at the disk leaves a failed-start row, and a plan list that cannot be read at all says the task may have been queued', async t => {
   const f = await modelLane(t), bridge = fakeBridge(f.current.store), store = f.current.store;
   t.after(() => bridge.stop());
-  const start = enqueue => startLaneTask({ store, model: 'writer/big-1', controllerFile: f.controllerFile, ...TIMING, enqueue });
+  const start = enqueue => startLaneTask({ store, model: 'writer/big-1', ...TIMING, enqueue });
   await assert.rejects(start(async () => { throw Object.assign(new Error('disk full'), { code: 'ENOSPC' }); }), { code: 'ENOSPC' });
   assert.deepEqual((await f.events()).filter(row => row.event === 'start_failed').map(row => row.reason), ['prompt_not_delivered']);
   const ids = store.ids.bind(store); let blind = false; store.ids = async () => { if (blind) throw new Error('busy'); return ids(); };

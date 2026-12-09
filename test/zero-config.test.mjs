@@ -352,7 +352,7 @@ test('choosing another client on a later run moves the write credential, tells t
   assert.equal(entry.env.OMP_BRIDGE_CONTROLLER, undefined, 'Claude Code no longer holds the write credential');
   assert.equal(entry.env.OMP_BRIDGE_STATE, path.join(w.root, 'connections'), 'but it stays connected');
   assert.match(await read(w.codexFile).then(String), /OMP_BRIDGE_CONTROLLER/, 'the ChatGPT desktop app / Codex directs now');
-  assert.ok(result.summary.some(line => /Claude Code is now a read-only viewer, which cannot send or cancel tasks, because ChatGPT desktop app \(Codex\) directs now/.test(line)));
+  assert.ok(result.summary.some(line => /Claude Code is now an assistant that can send and cancel tasks, because ChatGPT desktop app \(Codex\) directs now/.test(line)));
   assert.ok(result.backupFolder && (await json(path.join(result.backupFolder, 'claude-code-connection.json'))).previous.env.OMP_BRIDGE_CONTROLLER === credential, 'the earlier entry was kept');
   const deps = { platform: 'win32', registry: { read: async id => w.registry.get(id) ?? null, remove: async id => w.registry.delete(id), list: async () => [...w.registry.values()].map(row => row.root) },
     processes: async () => [], permissions: w.deps.permissions, recover: async root => { const target = root + '-recovered'; await fs.rename(root, target); return target; },

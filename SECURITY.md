@@ -18,14 +18,10 @@ The install downloads no Node.js or OMP and adds no inbound listener. The one-li
 
 To report a security concern privately, use the "Report a vulnerability" button on the Security tab of this repository and describe a minimal synthetic reproducer. Do not include credentials or private session artifacts in public issues. No bounty program is promised.
 
-# Controller coordination
+# Who may send work
 
-CLI/MCP enqueue, cancellation and review require a locally generated capability
-that explicitly owns the target session. An exclusive filesystem gate serializes
-those writes with ownership acquisition/handoff across processes. Reads stay
-shared; crashed gates and lost credentials fail closed without timed takeover.
-This is collision prevention for trusted same-user clients, not a sandbox or
-defense against another process running as the Windows account. Sharing a key,
-old advanced writers, direct Store calls, manual file edits and native OMP
-commands can bypass this boundary. Stop old writers before rollout; never use
-handoff to replay a failed or malformed plan. [Protocol and recovery](docs/controllers.md).
+Any process running as you may send tasks, commands, cancels and answers: no credential file is needed, because a credential protects nothing the Windows account cannot already do. A process running inside an OMP lane is refused (a lane's OMP has `OMP_BRIDGE_CONFIG` set and what it runs inherits it), so a lane's own model cannot send work to lanes. An exclusive filesystem lock serializes writes across processes; a lock left by a crash is cleared after 60 seconds. Reads stay shared.
+This is collision prevention and a lane guard for trusted same-user clients, not a sandbox or
+defense against another process running as the Windows account, which can clear that variable, call the
+state files directly or use native OMP commands. Never use a handoff to replay a failed or malformed plan; the
+controller commands remain only for going back to 1.0.16. [Protocol and recovery](docs/controllers.md).

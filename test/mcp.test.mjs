@@ -45,7 +45,7 @@ async function fixture(t) {
   const controllerFile = path.join(base, 'controller.json');
   await createCredential(controllerFile);
   await acquireController(new Store(await readJson(path.join(state, 'config.json'))), controllerFile);
-  const server = createServer({ stateRoot: state, controllerFile, now: () => NOW });
+  const server = createServer({ stateRoot: state, now: () => NOW });
   let next = 1;
   const rpc = async (method, params, id = next++) => server.handle(JSON.stringify({ jsonrpc: '2.0', id, method, ...(params === undefined ? {} : { params }) }));
   const call = (name, args) => rpc('tools/call', { name, ...(args === undefined ? {} : { arguments: args }) });
@@ -298,7 +298,7 @@ test('bridge_lane_watch_lines returns at most 100 lines and says "more" while li
   assert.deepEqual(ok(await f.call('bridge_lane_watch_lines')), { lines: ['default ' + row(101)] }, 'the last line comes next, and "more" is gone');
 });
 
-test('only the directing coordinator can refresh its marker without changing plans or receipts', async t => {
+test('any adapter can refresh the marker without changing plans or receipts', async t => {
   const f = await fixture(t);
   await f.ready();
   const marker = path.join(f.state, 'control', 'coordinator-active.json');
@@ -307,8 +307,7 @@ test('only the directing coordinator can refresh its marker without changing pla
   await notify(readonly, 'notifications/initialized');
   const rejected = await readonly.handle(JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call',
     params: { name: 'bridge_coordinator_heartbeat', arguments: {} } }));
-  assert.equal(toolError(rejected), 'controller credential required');
-  await assert.rejects(fs.stat(marker), { code: 'ENOENT' });
+  assert.deepEqual(ok(rejected), { active: true, expiresAt: NOW + 180000 });
   assert.deepEqual(ok(await f.call('bridge_coordinator_heartbeat')), { active: true, expiresAt: NOW + 180000 });
   assert.deepEqual(await readJson(marker), { version: 1, updatedAt: NOW });
   for (const directory of ['plans', 'receipts']) assert.deepEqual(await fs.readdir(path.join(f.state, directory)), []);
@@ -838,15 +837,14 @@ test('bridge_command saves a command in the lane\'s plain words, returns the sam
   assert.match(retry.reason, /not saved all the way/);
 });
 
-test('bridge_command needs the controller to send or cancel, and a saved command stays readable without it', async t => {
+test('bridge_command sends, cancels and reads with no credential', async t => {
   const f = await fixture(t), id = crypto.randomUUID();
-  const sender = createServer({ stateRoot: f.state, controllerFile: f.controllerFile, now: () => NOW }), reader = createServer({ stateRoot: f.state, now: () => NOW });
+  const sender = createServer({ stateRoot: f.state, now: () => NOW }), reader = createServer({ stateRoot: f.state, now: () => NOW });
   const send = (server, args) => server.handle(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'bridge_command', arguments: args } }));
   for (const server of [sender, reader]) { await server.handle(JSON.stringify({ jsonrpc: '2.0', id: 0, method: 'initialize', params: INIT })); await notify(server, 'notifications/initialized'); }
-  assert.equal(toolError(await send(reader, { id, command: '/compact' })), 'controller credential required');
-  assert.equal(ok(await send(sender, { id, command: '/compact' })).status, 'waiting');
-  assert.equal(toolError(await send(reader, { id, cancel: true })), 'controller credential required');
-  assert.equal(ok(await send(reader, { id })).status, 'waiting');
+  assert.equal(ok(await send(reader, { id, command: '/compact' })).status, 'waiting');
+  assert.equal(ok(await send(sender, { id })).status, 'waiting');
+  assert.equal(ok(await send(reader, { id, cancel: true })).status, 'cancelled');
 });
 
 const enqueueOne = (store, id) => store.enqueue({ version: 1, id, sessionId, expiresAt: NOW + 60000, steps: [{ prompt: 'fixture task', continueAfterEnd: false }] });

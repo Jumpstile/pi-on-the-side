@@ -1,6 +1,6 @@
 import {uninstall,UNINSTALL_ERRORS,REVIEW,reviewText} from './uninstall.mjs';
 import { registerConnection, closeConnection, closeFinishedConnections, laneOverview, savedLaneState, readConnections, loadConnections, loadConnectionsTidy, CONNECTION_ERRORS, MAX_CONNECTIONS } from './connections.mjs';
-import { createCredential, acquireController, handoffController, withController, withoutControllerSecret, controllerText, CONTROLLER_ERRORS } from './controller.mjs';
+import { createCredential, acquireController, handoffController, withWriter, withoutControllerSecret, controllerText, CONTROLLER_ERRORS } from './controller.mjs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import crypto from 'node:crypto';
@@ -32,7 +32,7 @@ const COMMANDS = 'Pi on the Side! commands:\n' +
   '  pots lane close --finished  take every finished lane off the list at once (one lane always stays)\n' +
   '  pots lane list   show each lane on the list as running, finished, or stopped by an error (such as a rate limit) with when to try again, what automatic recovery did, and the lanes you can bring back; tell a stopped lane to continue with pots lane retry <name>\n' +
   '  pots lane command <name> "<command>"  send an OMP command such as "/compact" to a lane; it is saved at once and runs in order (--wait shows the result); pots lane command-status <name> [<id>], command-cancel <name> <id> and command-typing <name> on|off|prove --other-model <model> go with it\n' +
-  '  pots lane send <name> "<task>"  queue one task into a lane by its name, with the install\'s own controller credential (the owner stays the same)\n' +
+  '  pots lane send <name> "<task>"  queue one task into a lane by its name\n' +
   '  pots lane state <name> [<more names>]  show only those lanes: state, model, last plan result and last event time\n' +
   '  pots instructions  print the text to paste into ChatGPT\n' +
   '  pots --version   show the version\n' +
@@ -93,7 +93,10 @@ export const QUEUE_REFUSED = { 'queue capacity reached': 'The queue for this pro
   'invalid step': 'The task text was not accepted, so the task was not queued. Next: use 1 to 6000 characters and no control characters other than tabs and new lines, then try again.' };
 const ALREADY_CANCELLED = 'Cancelling this task was already recorded earlier, so nothing more was needed. ' + CANCEL_NOTE;
 // One fresh ID, one prompt, no continuation.
-const queuePrompt = (store, prompt, deps, expiresInMs = QUEUE_LIMIT_MS) => withController(store, controllerFileOf(deps), () => store.enqueue({ version: 1, id: crypto.randomUUID(), sessionId: store.config.sessionId,
+// Every write: any assistant or window may send; a process inside an OMP lane is refused (see withWriter).
+const writeOf = deps => deps.env ?? process.env;
+const write = (store, deps, operation) => withWriter(store, operation, { env: writeOf(deps) });
+const queuePrompt = (store, prompt, deps, expiresInMs = QUEUE_LIMIT_MS) => write(store, deps, () => store.enqueue({ version: 1, id: crypto.randomUUID(), sessionId: store.config.sessionId,
   expiresAt: deps.now() + expiresInMs, steps: [{ prompt, continueAfterEnd: false }] })).catch(e => { throw e?.constructor === Error && Object.hasOwn(QUEUE_REFUSED, e.message) ? new Error(QUEUE_REFUSED[e.message]) : e; });
 // A lane that cannot be continued, and the limits that were not understood, in plain words.
 const LANE_STILL_RUNNING = 'This lane is still running in an OMP window, so nothing was changed. Next: if the assistant says the lane is stopped, run /bridge status in that window; if the bridge is not running there, fix what it says and run /bridge enable. Otherwise let it finish or close that window, then run this command again.';
@@ -138,9 +141,6 @@ export function shownText(error) {
 
 // `pots` is bridge.mjs run from the fixed launcher, so the install folder is two levels above it.
 const installRoot = deps => { if (!deps.managed) throw new Error(NOT_INSTALLED); return path.dirname(path.dirname(path.resolve(deps.managed))); };
-// The one place the controller credential file is found: OMP_BRIDGE_CONTROLLER if set, otherwise a managed install's own credentials\controller.json.
-// A command run inside a lane must not pick up the controller file, even if both settings are present.
-const controllerFileOf = deps => deps.env?.OMP_BRIDGE_CONFIG ? undefined : deps.controllerFile ?? (deps.managed ? path.join(installRoot(deps), 'credentials', 'controller.json') : undefined);
 const packageVersion = async () => (await readJson(path.join(CHECKOUT, 'package.json'))).version;
 // What `pots upgrade` says when it could not upgrade: the plain note, then the one thing the person can do (or that there is none).
 const UPGRADE_NEXT = { 'gh-missing': 'Next: install the GitHub CLI (gh), then run pots upgrade again.', 'auth-missing': 'Next: run gh auth login, then run pots upgrade again.',
@@ -296,7 +296,7 @@ const WATCH_NOTES = { running: 'Lane watcher on: idle, busy, result-file and pro
   off: 'Lane watcher off.', disabled: 'Lane watcher is turned off in lane-watch.json.',
   invalid: 'Lane watcher off: lane-watch.json is invalid. OMP starts without it.', failed: 'Lane watcher could not start. OMP starts without it.',
   recover: 'Automatic recovery on: a lane stopped by a rate limit or another model error is asked to continue once the wait is over, and a lane that stops answering is closed, restored and asked to continue (at most 3 times per stall, 10 minutes apart).',
-  noRecover: 'Automatic recovery off: this lane has no controller credential file, so stalls are only reported.' };
+};
 // A connections folder (several lanes) or one saved-state folder (one lane).
 async function watchRows(target, deps) {
   const folder = path.resolve(target);
@@ -343,7 +343,6 @@ const DEFAULTS = {
   io: fs,
   // Set only by a managed install's launcher (never by argv or environment).
   managed: undefined,
-  controllerFile: process.env.OMP_BRIDGE_CONTROLLER,
   // After an upgrade the new version finishes its own setup (scheduled task, assistant connections, self-test): the same install command, on the new code.
   reinstall: managed => new Promise(resolve => execFile(process.execPath, [path.join(managed, 'bridge.mjs'), 'install'], { windowsHide: true, timeout: 600000, maxBuffer: 1 << 20 },
     (error, stdout, stderr) => resolve({ ok: !error, text: String(stdout).trim() || String(stderr).trim() }))),
@@ -458,10 +457,8 @@ async function start(target, confirm, deps, { restore = false, limits: given = [
   for (const note of extra.notes) deps.stderr(note);
   if (!restore || given.length) await writeJson(limitsFile(settings), { version: 1, limits }).catch(() => deps.stderr(LIMITS_NOT_SAVED));
   deps.stderr(restore ? "Continuing the stopped lane in this terminal. Use OMP's own controls to interrupt or exit." : "Starting OMP in this terminal. Use OMP's own controls to interrupt or exit; queue from another terminal.");
-  // Automatic recovery needs the controller credential file (the same private file `pots queue` uses); without it the watcher only reports.
-  // It is read here only when a "continue" is queued; the lane's OMP never gets it. The one process that is ever closed is the one started just below, with this lane's session file in its arguments.
-  const credential = controllerFileOf(deps);
-  const mayRecover = Boolean(credential) && await exists(credential);
+  // Automatic recovery queues "continue" the same way `pots queue` does, from this wrapper (never from the lane's OMP, which is refused).
+  // The one process that is ever closed is the one started just below, with this lane's session file in its arguments.
   const store = current.store, pause = ms => new Promise(resolve => setTimeout(resolve, ms));
   let stopChild = null, pendingRestart = null, followUp = null;
   const cancelledRecoveryIds = new Set();
@@ -476,7 +473,7 @@ async function start(target, confirm, deps, { restore = false, limits: given = [
     if (hold || !active()) return hold ?? { ok: false };
     const prompt = 'continue', verify = pid !== undefined;
     const queuedAt = Date.now();
-    const id = await queuePrompt(store, prompt, { ...deps, controllerFile: credential }, verify ? deps.continueWaitMs : undefined);
+    const id = await queuePrompt(store, prompt, deps, verify ? deps.continueWaitMs : undefined);
     if (!verify) return { ok: true };
     const text = planStepText(id, 0, prompt), deadline = performance.now() + deps.continueWaitMs;
     while (active()) {
@@ -486,7 +483,7 @@ async function start(target, confirm, deps, { restore = false, limits: given = [
       await pause(Math.min(left, deps.recoverPollMs));
     }
     // Retire only this launcher's own task. An active receipt still blocks another queue attempt.
-    await withController(store, credential, () => store.abort(id));
+    await write(store, deps, () => store.abort(id));
     cancelledRecoveryIds.add(id);
     return { ok: false };
   };
@@ -503,7 +500,7 @@ async function start(target, confirm, deps, { restore = false, limits: given = [
     }
     return { ok: false };
   };
-  const recover = !mayRecover ? undefined : async action => {
+  const recover = async action => {
     if (action === 'continue') return sendContinue();
     const stop = stopChild;
     if (!stop) return { ok: false };
@@ -527,7 +524,7 @@ async function start(target, confirm, deps, { restore = false, limits: given = [
   // window or Startup entry. It can never block or fail the launch.
   const watch = await deps.watch({ root: settings.root, sessionId: settings.sessionId, sessionFile: launch.sessionFile, cwd: settings.cwd, recover, sampleCpu: laneChildCpu }).catch(() => ({ status: 'failed', setChildPid() {}, stop: async () => {} }));
   deps.stderr(WATCH_NOTES[watch.status] ?? WATCH_NOTES.failed);
-  if (watch.status === 'running') deps.stderr(mayRecover ? WATCH_NOTES.recover : WATCH_NOTES.noRecover);
+  if (watch.status === 'running') deps.stderr(WATCH_NOTES.recover);
   let code, attempt = null;
   try {
     for (;;) {
@@ -622,19 +619,18 @@ async function dispatch(argv, deps) {
     for (const lane of await laneBriefs(rows, names)) deps.stdout(lane.model === undefined ? `${lane.lane}: ${lane.state}` : `${lane.lane}: ${lane.state}; model ${lane.model ?? 'unknown'}; last plan ${lane.lastPlan}; last event ${lane.lastEvent ?? 'none'}`);
     return 0;
   }
-  // Queues one task into a running lane by its name. It always uses the install's own credential (the file the directing assistant and the status tool share), so it works even when
-  // OMP_BRIDGE_CONTROLLER points at a different file; the lane's owner is never changed.
+  // Queues one task into a running lane by its name.
   if (command === 'lane' && target === 'send' && argv.length === 4) {
     requireNode();
     const name = argv[2], loaded = await findLane(name, deps);
     if (!loaded) { deps.stderr(say('no-lane', { lane: name.slice(0, 40) })); return 1; }
     const store = loaded.loaded.store;
     await requireModelProven(store);
-    deps.stdout(`Queued task ${await queuePrompt(store, argv[3], { ...deps, controllerFile: path.join(installRoot(deps), 'credentials', 'controller.json') })} for lane ${name}.`);
+    deps.stdout(`Queued task ${await queuePrompt(store, argv[3], deps)} for lane ${name}.`);
     if (!await laneSessionRunning(store)) { deps.stderr(NOT_RUNNING_WARNING); return 3; }
     return 0;
   }
-  // The safe retry: one "continue" task queued the normal way (same controller credential as pots queue), only for a running lane that stopped by an error and whose wait is over. Nothing is ever sent by itself.
+  // The safe retry: one "continue" task queued the normal way (same as pots queue), only for a running lane that stopped by an error and whose wait is over. Nothing is ever sent by itself.
   if (command === 'lane' && target === 'retry' && argv.length === 3) {
     requireNode();
     const name = argv[2], loaded = await findLane(name, deps);
@@ -658,9 +654,9 @@ async function dispatch(argv, deps) {
     if (!name || !shapes[target]) { deps.stderr(`Use: pots lane ${target} <lane name> ${{ command: '"<command>" [--wait]', 'command-status': '[<command id>]', 'command-cancel': '<command id>', 'command-typing': 'on | off | prove --other-model <model name>' }[target]}`); return 2; }
     const loaded = await findLane(name, deps);
     if (!loaded) { deps.stderr(say('no-lane', { lane: name.slice(0, 40) })); return 1; }
-    const store = loaded.loaded.store, controllerFile = controllerFileOf(deps);
+    const store = loaded.loaded.store, env = writeOf(deps);
     if (target === 'command') {
-      const sent = await sendCommand(store, options[0], { controllerFile });
+      const sent = await sendCommand(store, options[0], { env });
       if (!sent.sent) { deps.stderr(say(sent.key, { cmd: sent.cmd, lane: name })); return sent.key === 'queue-full' ? 1 : 2; }
       deps.stdout(`${say(sent.busy ? 'saved-busy' : 'saved', { cmd: sent.cmd, lane: name })}\nCommand id: ${sent.id}`);
       if (options[1] !== '--wait') return 0;
@@ -681,7 +677,7 @@ async function dispatch(argv, deps) {
       return 0;
     }
     if (target === 'command-cancel') {
-      const result = await cancelTicket(store, options[0], controllerFile);
+      const result = await cancelTicket(store, options[0], { env });
       if (!result.found) { deps.stderr(say('no-command', { lane: name })); return 1; }
       if (result.cancelled) { deps.stdout(say('cancelled')); return 0; }
       deps.stderr(say('cancel-too-late', { cmd: result.row?.command ?? '' }));
@@ -689,7 +685,7 @@ async function dispatch(argv, deps) {
     }
     // command-typing: typing commands into the lane window is off until the check below has passed for this OMP version.
     const version = await deps.detect(loaded.loaded.launch.executable), proofFile = path.join(installRoot(deps), 'typed-commands-proof.json');
-    const record = await store.typedCommands(), setTyping = (enabled, reason) => withController(store, controllerFile, () => store.setTypedCommands(enabled, version ?? record.ompVersion ?? '', reason));
+    const record = await store.typedCommands(), setTyping = (enabled, reason) => write(store, deps, () => store.setTypedCommands(enabled, version ?? record.ompVersion ?? '', reason));
     if (options[0] === 'off') { await setTyping(false, 'owner'); deps.stdout(`Typing is off for lane ${name}.`); return 0; }
     const proof = await readJson(proofFile).catch(() => null), proven = Boolean(version) && proof?.version === 1 && proof.ompVersion === version &&
       ['guard', 'model', 'compact', 'clear'].every(step => Array.isArray(proof.steps) && proof.steps.includes(step));
@@ -700,7 +696,7 @@ async function dispatch(argv, deps) {
       return 0;
     }
     if (!version) { deps.stderr('This lane\'s OMP could not be identified, so the check was not run. Next: check that OMP starts, then run it again.'); return 1; }
-    const result = await proveTyping({ store, controllerFile, otherModel: options[2], version, queueTask: prompt => queuePrompt(store, prompt, deps), ...deps.proofTiming });
+    const result = await proveTyping({ store, env, otherModel: options[2], version, queueTask: prompt => queuePrompt(store, prompt, deps), ...deps.proofTiming });
     if (!result.ok) { deps.stderr(`The typing check did not pass. ${result.text}`); return 1; }
     await writeJson(proofFile, { version: 1, ompVersion: version, at: deps.now(), steps: result.steps });
     deps.stdout(`The typing check passed for ${version}. The check did not change whether typing is on. Next: run pots lane command-typing ${name} on to switch it on for a lane.`);
@@ -815,7 +811,7 @@ async function dispatch(argv, deps) {
     case 'command': {
       if (rest.length < 2) usage();
       const store = await storeFor(target, deps.now), id = rest[0], commandText = rest.slice(1).join(' ');
-      deps.stdout(await withController(store, controllerFileOf(deps), () => store.requestCommand(id, commandText)));
+      deps.stdout(await write(store, deps, () => store.requestCommand(id, commandText)));
       return 0;
     }
     case 'command-status': {
@@ -827,7 +823,7 @@ async function dispatch(argv, deps) {
     case 'command-cancel': {
       arity(1);
       const store = await storeFor(target, deps.now);
-      deps.stdout(JSON.stringify(await withController(store, controllerFileOf(deps), () => store.cancelCommand(rest[0])), null, 2));
+      deps.stdout(JSON.stringify(await write(store, deps, () => store.cancelCommand(rest[0])), null, 2));
       return 0;
     }
     case 'model': {
@@ -850,7 +846,7 @@ async function dispatch(argv, deps) {
       }
       // With a model the task is queued only after OMP has proven the switch (retried up to modelTries times);
       // any other outcome queues nothing.
-      const started = await startLaneTask({ store, model: laneTask ? rest[0] : rest[2], enqueue, controllerFile: controllerFileOf(deps),
+      const started = await startLaneTask({ store, model: laneTask ? rest[0] : rest[2], enqueue, env: writeOf(deps),
         tries: deps.modelTries, retryDelayMs: deps.modelRetryMs, modelWaitMs: deps.modelWaitMs, modelPollMs: deps.modelPollMs });
       if (laneTask) {
         if (!started.started) throw new Error(started.model.state === 'invalid' ? 'invalid model id' : 'model switch not verified; task not sent');
@@ -879,8 +875,8 @@ async function dispatch(argv, deps) {
     case 'cancel': case 'abort': {
       arity(1);
       const store = await storeFor(target, deps.now);
-      // A mistyped id (no such plan) and a second cancel (already recorded) are said so in plain words; the controller check still comes first.
-      const done = await withController(store, controllerFileOf(deps), () => store.abort(rest[0]).then(() => false, async e => {
+      // A mistyped id (no such plan) and a second cancel (already recorded) are said so in plain words.
+      const done = await write(store, deps, () => store.abort(rest[0]).then(() => false, async e => {
         if (e.code === 'ENOENT' || e.message === 'invalid record identity') throw new Error(NO_SUCH_TASK);
         if (e.code === 'EEXIST' && await store.cancelled(rest[0])) return true;
         throw e;
@@ -899,7 +895,7 @@ async function dispatch(argv, deps) {
       const store = new Store(config(await readJson(path.resolve(target))), deps.now);
       await store.ready();
       const input = await readJson(path.resolve(rest[0]));
-      deps.stdout(await withController(store, controllerFileOf(deps), () => store.enqueue(input)));
+      deps.stdout(await write(store, deps, () => store.enqueue(input)));
       if (!await laneSessionRunning(store)) { deps.stderr(NOT_RUNNING_WARNING); return 3; }
       return 0;
     }

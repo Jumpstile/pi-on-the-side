@@ -34,7 +34,7 @@ async function world(t, count) {
 }
 // The assistant adapter over the connections folder, as an assistant holds it. `sync` is what bin/mcp.mjs passes when the adapter holds the credential.
 async function adapter(report, sync) {
-  const server = createServer({ stateRoot: report.connectionsFolder, controllerFile: report.credentialFile, now: () => Date.now(), sync });
+  const server = createServer({ stateRoot: report.connectionsFolder, now: () => Date.now(), sync });
   let next = 1;
   const rpc = (method, params) => server.handle(JSON.stringify({ jsonrpc: '2.0', id: next++, method, ...(params === undefined ? {} : { params }) }));
   await rpc('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'fixture', version: '0' } });

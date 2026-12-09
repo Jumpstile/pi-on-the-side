@@ -77,8 +77,8 @@ const fromEnv = (env, key) => isAbsolutePath(env?.[key]) ? env[key] : null;
 export const claudeLocations = ({ home, env }) => { const dir = fromEnv(env, 'CLAUDE_CONFIG_DIR'); return { folder: dir ?? path.join(home, '.claude'), json: path.join(dir ?? home, '.claude.json') }; };
 const codexHome = ({ home, env }) => fromEnv(env, 'CODEX_HOME') ?? path.join(home, '.codex');
 const role = director => director
-  ? 'the directing assistant, which can send and cancel tasks'
-  : 'a read-only viewer, which cannot send or cancel tasks';
+  ? 'the directing assistant'
+  : 'an assistant that can send and cancel tasks';
 
 // ---------------------------------------------------------------- file helpers
 

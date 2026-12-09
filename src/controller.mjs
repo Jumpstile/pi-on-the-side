@@ -1,7 +1,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { plain, readJson, unlinkRetry, writeJson } from './control.mjs';
+import { plain, readJson, unlinkRetry, writeJson, COMMAND_LOCK_MS } from './control.mjs';
 
 // The private controller credential file is named by OMP_BRIDGE_CONTROLLER. A program that runs OMP, or anything OMP runs, is given an
 // environment without it, so no lane (and no tool a lane uses) can learn where the file is. Windows names are not case sensitive.
@@ -14,18 +14,14 @@ const CREDENTIAL_LINKED_FOLDER = 'The path of the controller credential file goe
 const CREDENTIAL_UNREADABLE = 'The controller credential file could not be opened right now (Windows or a scanner may be holding it), so nothing was changed. Next: try again in a moment. Do not make a new credential for this.';
 // Thrown for the write lock or the owner record of a session when it is a folder or a link: Setup never makes either.
 export const CONTROLLER_RECORD_NOT_FILE = 'A controller file in the session\'s state folder (controller-<session id>.json or controller-<session id>.lock) is a folder or a link, not the plain file Pi on the Side makes, so nothing was changed. Next: if you made that folder or link, move it away (not what it points to), then try again.';
+export const LANE_WRITE_REFUSED = 'This was run from inside an OMP lane, and a lane may not send tasks or commands to any lane, so nothing was changed. Next: send it from your assistant or from a normal PowerShell window.';
 export const CONTROLLER_ERRORS = ['controller credential required', 'invalid controller credential',
   'invalid controller ownership', 'controller not acquired', 'another controller owns this session',
-  'controller write busy; offline review required if interrupted', CONTROLLER_EXISTS, CREDENTIAL_MISSING, CREDENTIAL_NOT_FILE, CREDENTIAL_LINKED_FOLDER, CREDENTIAL_UNREADABLE, CONTROLLER_RECORD_NOT_FILE];
+  'controller write busy; offline review required if interrupted', CONTROLLER_EXISTS, CREDENTIAL_MISSING, CREDENTIAL_NOT_FILE, CREDENTIAL_LINKED_FOLDER, CREDENTIAL_UNREADABLE, CONTROLLER_RECORD_NOT_FILE, LANE_WRITE_REFUSED];
 // What a person is shown for the two credential errors (the short values above stay as they are for the MCP adapter and tests).
 const CREDENTIAL_NEXT = 'Next: set OMP_BRIDGE_CONTROLLER to the full path of the credential file, or make one with controller-create and attach it with controller-acquire.';
-// Another credential owns the session: who that normally is, and the two ways forward. Nothing here takes the controller from its owner.
-export const ownedElsewhereText = lane => `${lane ? 'Lane ' + lane + ' is' : 'This lane is'} owned by a different controller credential than the one used, so nothing was changed. ` +
-  'A lane that Setup connected is owned by the credential file Setup made (the "Permission file" shown by pots install --details; credentials\\controller.json in the install folder), which the directing assistant and the status tool already use. ' +
-  'Next: to share it, queue with pots lane send <lane-name> "<task>", or point OMP_BRIDGE_CONTROLLER at that file; the owner stays the same. ' +
-  'To move it to another credential, use controller-handoff <state-folder> <current-credential-file> <new-credential-file>; that cuts off every client still using the old file, so do it only when you mean to.';
 const CONTROLLER_TEXT = {
-  'another controller owns this session': ownedElsewhereText(),
+  'another controller owns this session': 'This session is owned by a different controller credential than the one used, so nothing was changed. Next: use the credential that owns it, or move it with controller-handoff <state-folder> <current-credential-file> <new-credential-file>; that cuts off every client still using the old file, so do it only when you mean to.',
   'controller credential required': 'No controller credential file was given, so nothing was changed. ' + CREDENTIAL_NEXT,
   'invalid controller credential': 'The controller credential file path or contents are not valid, so nothing was changed. ' + CREDENTIAL_NEXT,
 };
@@ -35,6 +31,14 @@ const HEX = /^[a-f0-9]{64}$/;
 const digest = key => crypto.createHash('sha256').update(key).digest('hex');
 const files = store => ({ owner: path.join(store.config.root, `controller-${store.config.sessionId}.json`),
   lock: path.join(store.config.root, `controller-${store.config.sessionId}.lock`) });
+
+// Any assistant or window on this PC may send work; the one refusal is a process inside an OMP lane (OMP_BRIDGE_CONFIG is set on a lane's OMP and inherited by what it runs).
+// Windows names are not case sensitive.
+export const insideLane = env => Object.entries(env ?? {}).some(([name, value]) => name.toUpperCase() === 'OMP_BRIDGE_CONFIG' && value);
+export async function withWriter(store, operation, { env = process.env } = {}) {
+  if (insideLane(env)) fail(LANE_WRITE_REFUSED);
+  return locked(store, operation);
+}
 
 // Local capability, never supplied as a tool argument or inferred from the
 // assistant's display name. The private file/ACL is the trust boundary.
@@ -64,15 +68,32 @@ const matches = (value, key) => {
   if (value.controller !== key) fail('another controller owns this session');
 };
 
-// Shared by CLI and each independent MCP process. Hold wx across ownership
-// recheck AND the entire mutation, so handoff cannot overtake an admitted write.
-// Never reclaim a stale lock or release ownership on process exit/timeout.
+// Shared by CLI and each independent MCP process. The lock is held across the whole mutation. It records who took it and when; one older than
+// COMMAND_LOCK_MS was left by a crash (an unreadable one is judged by its file time) and is removed once, so a crash never blocks a lane for good.
+const lockIsStale = async file => {
+  const value = await readJson(file).catch(() => null);
+  if (Number.isFinite(value?.at)) return Date.now() - value.at > COMMAND_LOCK_MS;
+  return fs.lstat(file).then(stat => Date.now() - stat.mtimeMs > COMMAND_LOCK_MS, () => false);
+};
 async function locked(store, operation) {
   await store.ready();
   const file = files(store).lock;
   let handle;
-  try { handle = await fs.open(file, 'wx', 0o600); }
-  catch (e) { if (e.code === 'EEXIST') fail('controller write busy; offline review required if interrupted'); throw e; }
+  for (let again = true; !handle; again = false) {
+    try { handle = await fs.open(file, 'wx', 0o600); }
+    catch (e) {
+      if (e.code !== 'EEXIST') throw e;
+      try { await plain(file); } catch (error) { if (/^linked /.test(error.message)) fail(CONTROLLER_RECORD_NOT_FILE); if (error.code !== 'ENOENT') throw error; }
+      if (!again || !await lockIsStale(file)) fail('controller write busy; offline review required if interrupted');
+      // Move the stale lock aside first: of two writers that found the same one, only one rename can succeed. If what was moved turns out
+      // to be a live lock that a faster writer had just made, put it back and report busy.
+      const aside = `${file}.${crypto.randomUUID()}.stale`;
+      try { await fs.rename(file, aside); } catch (error) { if (error.code === 'ENOENT') continue; throw error; }
+      if (!await lockIsStale(aside)) { await fs.link(aside, file).catch(() => {}); await unlinkRetry(aside); fail('controller write busy; offline review required if interrupted'); }
+      await unlinkRetry(aside);
+    }
+  }
+  try { await handle.writeFile(JSON.stringify({ pid: process.pid, at: Date.now() })); } catch { /* an empty lock is judged by its file time */ }
   try { return await operation(); }
   finally { await handle.close(); await unlinkRetry(file); }
 }
@@ -88,7 +109,7 @@ export async function acquireController(store, file) {
     return { acquired: true, alreadyOwned: current !== null };
   });
 }
-export async function withController(store, file, operation) {
+async function withController(store, file, operation) {
   const key = await credential(file);
   await store.ready();
   matches(await owner(store), key); // conflicting clients do not even create a lock

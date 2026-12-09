@@ -45,7 +45,7 @@ See [Start here](docs/release-quickstart.md), [other local clients](docs/client-
 ## One bridge for every session
 
 - **`pots install` connects every saved session it finds**, newest first, at most 64 at once. Projects connected earlier keep their places. If more are saved than fit, `pots install --details` says how many were left out, and `pots status` says that 64 is the limit. Connecting one more session by name (for example `setup-auto --session`) when 64 are listed takes finished lanes off the list by itself; see [when the lane list is full](docs/operations.md#when-the-lane-list-is-full).
-- **Later sessions connect themselves.** The assistant adapter looks for newly saved sessions at most every 30 seconds and connects them, but only when it holds the controller credential and runs from the full install (the small Claude Desktop extension package has no installer code and never does this; run `pots install` again to connect a new session there). A read-only adapter (no credential) never connects anything by itself.
+- **Later sessions connect themselves.** The assistant adapter looks for newly saved sessions at most every 30 seconds and connects them, but only when it holds the controller credential and runs from the full install (the small Claude Desktop extension package has no installer code and never does this; run `pots install` again to connect a new session there). An adapter without the install's credential never connects anything by itself, but it can still send work.
 - **Each project stays separate.** It has its own queue, plans, receipts and controller record under `sessions\<id>`, and its own launcher folder under `launchers\<name>` with `Start-OMP.ps1`. Changes you make to a `Start-OMP.ps1` are not kept: when its folder is complete, the next `pots install` puts Setup's version back and keeps your copy in `backups`; a lone edited script is never touched, and the install stops and names it.
 - **One fixed program path:** `<install folder>\runtime\current\bridge.mjs` runs the current version, whatever it is. Scripts may call it forever.
 - **Nothing you own is replaced.** `pots install` never overwrites or deletes a file it did not make.
@@ -85,7 +85,7 @@ Setup connects what it finds, with no question:
 - **Claude Code:** registers the `omp-session-bridge` tool server through Claude Code's own `claude mcp add --scope user` and writes the `pi-on-the-side` Claude skill under your Claude folder.
 - **ChatGPT desktop app / Codex:** adds one marked `omp-session-bridge` block to `.codex\config.toml` in your home folder, with write approval set to writes; the rest of the file is kept byte for byte.
 - **Claude Desktop:** adds one `omp-session-bridge` entry to `claude_desktop_config.json` in its `Claude` folder under `%APPDATA%`; every other setting in that file is kept.
-- **Directing assistant:** exactly one (Claude Code first, then ChatGPT / Codex, then Claude Desktop) gets the private write-access file; any other is a read-only viewer. The one exception: if Claude Code is installed but its settings file cannot be read, Setup cannot tell who holds the write access, so it leaves the other assistants exactly as they are (nobody new is given it) and the install result says so. Fix Claude Code, then run `pots install` again.
+- **Directing assistant:** exactly one (Claude Code first, then ChatGPT / Codex, then Claude Desktop) gets the install's credential file path, which only lets its adapter connect sessions saved later; every connected assistant can send and cancel work. The one exception: if Claude Code is installed but its settings file cannot be read, Setup cannot tell who holds the write access, so it leaves the other assistants exactly as they are (nobody new is given it) and the install result says so. Fix Claude Code, then run `pots install` again.
 - **Never overwritten:** a same-named entry Setup did not create, an unreadable file or a damaged marker is reported with the single fix instead.
 
 The one thing no program can do for you: ChatGPT keeps custom instructions in your account settings, so `pots instructions` prints the text and you paste it once into Settings > Personalization > Custom instructions. The Claude and Codex registration locations were not tried against a real Claude or Codex install.
@@ -139,15 +139,7 @@ Status shows the bound session and local lock ownership; it does not prove a des
 
 ### Controller and local commands
 
-A second terminal remains optional for local queue/status/cancel commands. Before writing, explicitly establish controller ownership once and select its credential for this terminal:
-
-```powershell
-node bin/bridge.mjs controller-create "C:\Private Bridge\example-controller.json"
-node bin/bridge.mjs controller-acquire "C:\Private Bridge\example-state" "C:\Private Bridge\example-controller.json"
-$env:OMP_BRIDGE_CONTROLLER = "C:\Private Bridge\example-controller.json"
-```
-
-Each directing assistant uses a different credential. Explicit local handoff changes ownership without changing the OMP session, history, provider/model or existing plan IDs. Competing writes are refused; read-only status stays shared. No timeout takes ownership, and a crashed writer requires offline review. This coordinates trusted same-user clients rather than defending against a malicious Windows-account process. [Details and crash recovery](docs/controllers.md).
+A second terminal remains optional for local queue/status/cancel commands. Writing needs no credential and no setup: any assistant or normal PowerShell window may send work. A process running inside an OMP lane is refused. Competing writes are refused while one is in progress, and a write lock left by a crash clears itself after 60 seconds. This coordinates trusted same-user clients rather than defending against a malicious Windows-account process. [Details and crash recovery](docs/controllers.md).
 
 Then use:
 

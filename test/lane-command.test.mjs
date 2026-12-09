@@ -29,7 +29,7 @@ async function world(t) {
   const credential = path.join(base, 'controller.json');
   await createCredential(credential); await acquireController(store, credential);
   const out = [], err = [];
-  const deps = { ...quiet, stdout: text => out.push(text), stderr: text => err.push(text), managed: path.join(root, 'runtime', 'current'), controllerFile: credential,
+  const deps = { ...quiet, stdout: text => out.push(text), stderr: text => err.push(text), managed: path.join(root, 'runtime', 'current'),
     modelWaitMs: 400, modelPollMs: 20, now: Date.now };
   const run = async (args, over = {}) => { out.length = err.length = 0; const code = await main(args, { ...deps, ...over }); return { code, out: out.join('\n'), err: err.join('\n') }; };
   const diagnostic = idle => writeJson(path.join(state, 'control', 'dispatch-diagnostic.json'), { version: 1, observedAt: Date.now(), supervisorClosed: false, supervisorLockHeld: true,

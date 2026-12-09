@@ -92,10 +92,9 @@ test('queue, status and cancel work on a setup folder through the real CLI witho
   assert.equal((await run('controller-create', credential)).code, 0);
   assert.equal((await run('controller-acquire', f.state, credential)).code, 0);
   const env = { ...process.env, OMP_BRIDGE_CONTROLLER: credential };
-  const unauthenticated = await run('command', f.state, '00000000-0000-4000-8000-000000000098', '/model openai-codex/gpt-6-luna');
-  clean(unauthenticated, controllerText('controller credential required'));
   const commandId = '00000000-0000-4000-8000-000000000099';
-  const command = await runWith(env, 'command', f.state, commandId, '/model', 'openai-codex/gpt-6-luna');
+  // No credential is needed to send a command.
+  const command = await run('command', f.state, commandId, '/model', 'openai-codex/gpt-6-luna');
   assert.equal(command.code, 0, command.output);
   assert.equal(command.output.trim(), commandId);
   const duplicate = await runWith(env, 'command', f.state, commandId, '/model', 'openai-codex/gpt-6-luna');

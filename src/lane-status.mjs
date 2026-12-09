@@ -3,7 +3,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { isModelSelector, LaneEvents, plain, readJson, UUID } from './control.mjs';
 import { COMMANDS, isFinishedView, say } from './commands.mjs';
-import { withController } from './controller.mjs';
+import { withWriter } from './controller.mjs';
 import { exists } from './setup.mjs';
 import { readWatchState } from './lane-watch.mjs';
 
@@ -193,10 +193,10 @@ export const withRecovery = (text, rec, now) => rec ? `${text} (${recoveryWords(
 // Asks the running lane to switch models and waits for OMP's own report of the running model.
 // Only `verified` is success. Every other outcome (unknown or ambiguous name, mismatch, nothing
 // observed, no reply in time) is a failure and the caller must not send a task.
-export async function switchModel(store, requested, { controllerFile, modelWaitMs = 60000, modelPollMs = 250 } = {}) {
+export async function switchModel(store, requested, { env, modelWaitMs = 60000, modelPollMs = 250 } = {}) {
   if (!isModelSelector(requested)) return { verified: false, state: 'invalid', requested: String(requested), observation: 'Give one model name or provider/id exactly as OMP lists it (no spaces).' };
   const id = crypto.randomUUID();
-  await withController(store, controllerFile, () => store.requestCommand(id, `/model ${requested}`));
+  await withWriter(store, () => store.requestCommand(id, `/model ${requested}`), { env });
   const deadline = Date.now() + modelWaitMs;
   let receipt = await store.commandReceipt(id);
   while (['queued', 'dispatching'].includes(receipt?.state) && Date.now() < deadline) {
@@ -206,7 +206,7 @@ export async function switchModel(store, requested, { controllerFile, modelWaitM
   let note;
   if (receipt?.state === 'queued') {
     // Never leave a switch pending that could fire after the caller has given up.
-    await withController(store, controllerFile, () => store.cancelCommand(id));
+    await withWriter(store, () => store.cancelCommand(id), { env });
     receipt = await store.commandReceipt(id);
     if (receipt?.state === 'cancelled') note = 'No reply from the lane in time (not running, busy or bridge disabled); the request was cancelled.';
     else if (receipt?.state === 'queued') note = 'No reply from the lane in time, and the cancel could not be recorded, so the request may still be sent. Check the lane status.';
@@ -283,13 +283,13 @@ export const NOT_RUNNING_WARNING = 'Warning: this lane\'s session is not running
 // send the task only after OMP proves it, then confirm the task was stored. Every failure leaves a `start_failed` lane row, except the queue's
 // own refusals (full, text not accepted): those are the reason itself and nothing was lost. `enqueue` stores the task and returns its plan id.
 const RETRY_STATES = new Set(['mismatch', 'returned-unverified']);
-export async function startLaneTask({ store, model, enqueue, controllerFile, tries = 6, retryDelayMs = 1000, ...timing }) {
+export async function startLaneTask({ store, model, enqueue, env, tries = 6, retryDelayMs = 1000, ...timing }) {
   let result, attempts = 0;
   const events = new LaneEvents(store.config.root, store.config.sessionId);
   const failed = async reason => { events.record('start_failed', { reason }); await events.flush(); };
   do {
     if (attempts) await new Promise(resolve => setTimeout(resolve, retryDelayMs));
-    result = await switchModel(store, model, { controllerFile, ...timing });
+    result = await switchModel(store, model, { env, ...timing });
   } while (!result.verified && RETRY_STATES.has(result.state) && ++attempts < tries);
   if (!result.verified) {
     if (result.state !== 'invalid') await failed('model_unverified');

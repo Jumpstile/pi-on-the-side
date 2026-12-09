@@ -107,7 +107,7 @@ Rules for every action: at most 3 tries per stall, at least 10 minutes apart. Th
 
 A command or model change that is already waiting holds back the try before the watcher closes the lane. The watcher does not restart a lane while it works on a command it accepted (for up to 15 minutes).
 
-The lane's own window does the work; no extra watcher stays running. On Windows, short checks look for working or surviving tool processes. The launcher reads the same private controller credential file that `pots queue` uses only when it queues or cancels `continue`; the lane never gets it.
+The lane's own window does the work; no extra watcher stays running. On Windows, short checks look for working or surviving tool processes. The launcher queues or cancels `continue` the same way `pots queue` does, from the launcher process; the lane's own OMP is refused if it tries to send work. Automatic recovery is always on for a lane started by `pots`, and it needs no credential file.
 
 A restore keeps the `--max-time` and cost limits the lane was started with. Limits typed with `pots lane restore` replace them.
 

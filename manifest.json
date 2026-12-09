@@ -42,7 +42,7 @@
     },
     {
       "name": "bridge_coordinator_heartbeat",
-      "description": "Refresh the directing coordinator marker for one explicit lane using its existing controller capability. Suppresses resume watchdog launches for 180 seconds; never reviews or replays work."
+      "description": "Refresh the directing coordinator marker for one explicit lane. Suppresses resume watchdog launches for 180 seconds; never reviews or replays work."
     },
     {
       "name": "bridge_enqueue",
@@ -58,7 +58,7 @@
     },
     {
       "name": "bridge_command",
-      "description": "Send one OMP command that starts with a slash (for example /compact) to a lane, check one by its id, or cancel one that has not started. Only commands on a fixed allow-list are accepted; plain text is never sent as a command. It is saved at once even when the lane is busy and runs in order. Requires the existing controller capability."
+      "description": "Send one OMP command that starts with a slash (for example /compact) to a lane, check one by its id, or cancel one that has not started. Only commands on a fixed allow-list are accepted; plain text is never sent as a command. It is saved at once even when the lane is busy and runs in order."
     },
     {
       "name": "bridge_ask_read",
@@ -66,7 +66,7 @@
     },
     {
       "name": "bridge_ask_answer",
-      "description": "Answer the question a lane is waiting on, by control name, using the existing controller capability. The reply carries the lane's receipt of the answer."
+      "description": "Answer the question a lane is waiting on, by control name. The reply carries the lane's receipt of the answer."
     }
   ],
   "compatibility": {
@@ -81,7 +81,7 @@
     "controller_file": {
       "type": "file",
       "title": "Optional private write-access file",
-      "description": "This file lets the assistant send or cancel tasks for the selected OMP session. The install creates and acquires it. Other directing assistants need their own file and an explicit handoff. Leave blank for read-only checks. Never share its contents.",
+      "description": "Not needed any more. Leave blank.",
       "required": false
     },
     "state_root": {

@@ -6,7 +6,6 @@ import os from 'node:os';
 import crypto from 'node:crypto';
 import { main } from '../src/cli.mjs';
 import { identity, laneOverview } from '../src/connections.mjs';
-import { acquireController, createCredential } from '../src/controller.mjs';
 import { planStepText, readJson, Store, writeJson } from '../src/control.mjs';
 import { laneNotice, lanesStatus, NO_REPLY_MS, readRecovery, readSessionTail, RECOVERY_FILE, RECOVER_GAP_MS, STOP_WAIT_MS } from '../src/lane-status.mjs';
 import { createLaneWatch, createWatchMachine, readNewWatchLines, refundRecovery, stepWatchMachine, validateWatchSettings } from '../src/lane-watch.mjs';
@@ -149,10 +148,8 @@ test('a lane that is not running is never flagged from an old session', async t 
 test('pots lane retry sends nothing while the limit runs or when the lane waits for a question, and one "continue" once it is over', async t => {
   const now = Date.now(), out = [], err = [];
   const run = async (f, argv = ['lane', 'retry', 'lane-a']) => {
-    const controllerFile = path.join(f.dir, 'controller.json');
-    await createCredential(controllerFile); await acquireController(new Store(f.loaded.store.config), controllerFile);
     out.length = 0; err.length = 0;
-    return main(argv, { ...quiet, managed: path.join(f.dir, 'install', 'runtime', 'current'), controllerFile, stdout: x => out.push(x), stderr: x => err.push(x) });
+    return main(argv, { ...quiet, managed: path.join(f.dir, 'install', 'runtime', 'current'), stdout: x => out.push(x), stderr: x => err.push(x) });
   };
   const waiting = await lane(t, { events: [idle], rows: [user(now - 5 * MINUTE), rateLimited(now - 60000)] });
   assert.equal(await run(waiting), 1);
@@ -430,11 +427,9 @@ test('an activation-only restore uses the remaining tries and asks the owner eve
 });
 
 // A lane started through `bridge start` with a fake OMP. `recover` is what the lane's watcher is given; `stops` lists the OMP processes it closed.
-async function started(t, { credential = true, args = [], launch, continueWaitMs = 1000 } = {}) {
+async function started(t, { args = [], launch, continueWaitMs = 1000 } = {}) {
   const f = await lane(t, { running: false }), specs = [], errors = [], run = { recover: undefined, stops: [], endFirst: () => {}, releases: [] };
-  const controllerFile = path.join(f.dir, 'controller.json');
-  await createCredential(controllerFile); await acquireController(new Store(f.loaded.store.config), controllerFile);
-  const deps = { ...quiet, stderr: text => errors.push(text), controllerFile: credential ? controllerFile : undefined, recoverPollMs: 10, restartWaitMs: 2000, continueWaitMs,
+  const deps = { ...quiet, stderr: text => errors.push(text), recoverPollMs: 10, restartWaitMs: 2000, continueWaitMs,
     lease: async () => ({ held: [], unknown: [] }),
     watch: async options => { run.recover = options.recover; return { status: 'running', setChildPid() {}, stop: async () => {} }; },
     launch: spec => {
@@ -515,10 +510,10 @@ test('an OMP that ends by itself or that the owner closed is never restored, and
   assert.deepEqual(s.run.stops, []);
 });
 
-test('a lane without the controller credential file recovers nothing and says so', async t => {
-  const s = await started(t, { credential: false });
-  assert.equal(s.run.recover, undefined);
-  assert.match(s.errors.join('\n'), /Automatic recovery off: this lane has no controller credential file/);
+test('a lane started where no credential file exists still has automatic recovery on', async t => {
+  const s = await started(t);
+  assert.equal(typeof s.run.recover, 'function');
+  assert.match(s.errors.join('\n'), /Automatic recovery on:/);
   assert.equal(await s.end(), 0);
 });
 

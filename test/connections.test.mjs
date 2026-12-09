@@ -86,7 +86,7 @@ async function twoLanes(t, count = 2) {
     lanes.push({ name, root, session });
   };
   for (const name of ['alpha', 'beta', 'gamma'].slice(0, count)) await add(name);
-  const server = createServer({ stateRoot: hub, controllerFile });
+  const server = createServer({ stateRoot: hub });
   let seq = 0;
   const rpc = (method, params) => server.handle(JSON.stringify({ jsonrpc: '2.0', id: ++seq, method, params }));
   await rpc('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'fixture', version: '1' } });

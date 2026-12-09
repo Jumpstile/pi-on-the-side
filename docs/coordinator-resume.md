@@ -48,7 +48,7 @@ Uninstall pauses this helper before removal and waits for its owned lock to clos
 
 ## Heartbeat and launch conditions
 
-`bridge_lanes_status` remains read-only. The separate `bridge_coordinator_heartbeat` tool refreshes one setup's `control/coordinator-active.json` through the current controller capability. It accepts no path, credentials or task content. Named-connection mode requires an explicit `connection`; repeat for every lane directed by this coordinator.
+`bridge_lanes_status` remains read-only. The separate `bridge_coordinator_heartbeat` tool refreshes one setup's `control/coordinator-active.json` with no credential needed. It accepts no path, credentials or task content. Named-connection mode requires an explicit `connection`; repeat for every lane directed by this coordinator.
 
 Refresh at the start of each cycle and at least every 120 seconds during long coordinator processing. The marker is fresh for 180 seconds. This is liveness evidence, not a lease, identity check or authority transfer. A crashed coordinator becomes eligible only after its marker expires. A marker dated up to 5 minutes ahead (a clock set back a little) counts as now. Malformed, dated further ahead, linked or unreadable state suppresses launches instead of guessing; `pots doctor` then names the marker file to delete.
 

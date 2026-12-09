@@ -1,5 +1,5 @@
 import path from 'node:path';
-import { withController, controllerStatus, ownedElsewhereText, CONTROLLER_ERRORS } from './controller.mjs';
+import { withWriter, CONTROLLER_ERRORS } from './controller.mjs';
 import { NAME, CONNECTION_ERRORS, readConnections, loadConnections, loadConnectionsTidy, say as plainSay } from './connections.mjs';
 import { ASK_ERRORS, askAnswer, askRead, askReceipt, MODEL_SELECTOR, isModelSelector, plan, QUEUE_LIMIT_MS, readJson, TERMINAL, UUID } from './control.mjs';
 import { CANCEL_NOTE, diagnostic, exists, FIXED, loadSetup, MESSAGES } from './setup.mjs';
@@ -15,8 +15,8 @@ import { readNewWatchLines, WATCH_ERRORS } from './lane-watch.mjs';
 // receipts, add finite one-prompt plans, send commands from the fixed allow-list of OMP commands (never as text for the model) and
 // cancel future steps and commands that have not started. It cannot pick
 // an unregistered session, path, continuation, deadline, review, recovery or launch. Nothing
-// here listens on a network or starts OMP. A local controller capability file
-// is read only at the write boundary; it is never exposed as a tool argument.
+// here listens on a network or starts OMP. Any assistant on this PC may
+// write; a process inside an OMP lane is refused at the write boundary (withWriter).
 const PROTOCOL_VERSION = '2025-06-18';
 const SERVER_INFO = Object.freeze({ name: 'omp-session-bridge', version: '1.0.16' });
 const MAX_FRAME = 64 * 1024;
@@ -45,7 +45,7 @@ export const TOOLS = Object.freeze([
     description: 'Print only the lane watcher lines (IDLE, BUSY, RESULT, GONE, ERROR, EXPIRED) that were not shown before, for every registered lane, then mark them as shown. At most 100 lines come back per call: when "more" is true, more lines can be fetched, so call again right away until it is gone. A lane named in "unreadable" never keeps "more" on, because calling again cannot help it. An ERROR line means the watcher could not read its files: check that lane locally. An EXPIRED line means a queued task was not started because its time ran out: tell the user to queue it again. An empty list means nothing changed: stop without further calls. Reads local files only; no model, network or task text. It does not review, replay or change any receipt.',
     inputSchema: closed(), annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false } },
   { name: 'bridge_coordinator_heartbeat', title: 'Mark coordinator active',
-    description: 'Refresh the current directing coordinator marker for this lane. Requires the existing controller capability. Refresh each active lane every cycle and at least every 120 seconds while processing; suppresses watchdog launches for 180 seconds. Does not change task authority or review receipts.',
+    description: 'Refresh the current directing coordinator marker for this lane. Refresh each active lane every cycle and at least every 120 seconds while processing; suppresses watchdog launches for 180 seconds. Does not change task authority or review receipts.',
     inputSchema: closed(), annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false } },
   { name: 'bridge_enqueue', title: 'Send one approved task',
     description: 'Send one task you approve to the selected OMP session. It expires after 24 hours (waiting behind a long task counts) and never starts follow-on work automatically. Provider availability and OMP approvals still apply. Provide a fresh plan ID; retrying identical content returns the existing plan.',
@@ -60,7 +60,7 @@ export const TOOLS = Object.freeze([
     description: "Cancel future bridge steps before they start. This cannot stop work OMP has accepted; use OMP's own controls for that.",
     inputSchema: closed({ id: ID }, ['id']), annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false } },
   { name: 'bridge_command', title: 'Send an OMP command to a lane',
-    description: 'Send one OMP command that starts with a slash (for example "/compact") to the selected lane, check one by its id, or cancel one that has not started. Only commands on the fixed allow-list are accepted; anything else is refused with the reason, and plain text is never sent as a command. The command is saved at once even when the lane is busy, runs in the order sent, and the reply carries its status: waiting, running, done, refused, failed, cancelled or timed out, with a plain reason. Provide a fresh id; sending the same id and command again returns the same ticket. Requires the existing controller capability to send or cancel.',
+    description: 'Send one OMP command that starts with a slash (for example "/compact") to the selected lane, check one by its id, or cancel one that has not started. Only commands on the fixed allow-list are accepted; anything else is refused with the reason, and plain text is never sent as a command. The command is saved at once even when the lane is busy, runs in the order sent, and the reply carries its status: waiting, running, done, refused, failed, cancelled or timed out, with a plain reason. Provide a fresh id; sending the same id and command again returns the same ticket.',
     inputSchema: closed({ id: ID, command: { type: 'string', minLength: 2, maxLength: 4096, pattern: '^/', description: 'One line, for example "/compact" or "/effort high". No control characters.' },
       cancel: { type: 'boolean', const: true, description: 'Cancel the command with this id if it has not started.' } }, ['id']),
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false } },
@@ -72,6 +72,8 @@ export const TOOLS = Object.freeze([
     inputSchema: closed({ id: ID, answer: { type: 'object', description: 'Control name mapped to its answer, for example {"color":"blue","notes":"free text"}.', additionalProperties: { oneOf: [{ type: 'string' }, { type: 'number' }, { type: 'boolean' }, { type: 'array', items: { type: 'string' } }] } } }, ['id', 'answer']),
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false } },
 ]);
+// What bridge_status says about who may send work. No file is read, so a damaged controller file can never fail a status call.
+const OPEN_WRITES = { mode: 'open', note: 'Any assistant on this PC may send work; lanes may not.' };
 const SIGNATURES = new Map([['bridge_status', ''], ['bridge_lanes_status', ''], ['bridge_lane_state', 'lanes'], ['bridge_lane_watch_lines', ''], ['bridge_coordinator_heartbeat', ''], ['bridge_enqueue', ['id,prompt', 'id,model,prompt']], ['bridge_receipt', 'id'], ['bridge_cancel', 'id'], ['bridge_command', ['command,id', 'id', 'cancel,id']], ['bridge_ask_read', ''], ['bridge_ask_answer', 'answer,id']]);
 const single = (id, sessionId, prompt, expiresAt) => ({ version: 1, id, sessionId, expiresAt, steps: [{ prompt, continueAfterEnd: false }] });
 
@@ -265,7 +267,7 @@ const watchLines = async (rows, now) => {
   return { lines, ...(more ? { more: true } : {}), ...(problems.length ? { unreadable: problems } : {}) };
 };
 // `modelTiming` (tries, retry delay, wait) exists for tests; production uses the defaults.
-export function createServer({ stateRoot, controllerFile, now = Date.now, modelTiming = {}, sync } = {}) {
+export function createServer({ stateRoot, env = process.env, now = Date.now, modelTiming = {}, sync } = {}) {
   // Lifecycle: 'new' -> 'initializing' (initialize answered) -> 'ready'
   // (notifications/initialized received). Tools are served only when ready.
   let phase = 'new';
@@ -276,8 +278,8 @@ export function createServer({ stateRoot, controllerFile, now = Date.now, modelT
       // Verify-then-send: the switch (several controller writes) happens first and the task is stored only after
       // OMP proves the model. A retry of an existing plan id skips the switch and reports the existing plan.
       let queued;
-      const started = await startLaneTask({ store: loaded.store, model: args.model, controllerFile, ...modelTiming,
-        enqueue: async () => { queued = await withController(loaded.store, controllerFile, () => OPERATIONS.bridge_enqueue(loaded, { id: args.id, prompt: args.prompt }, now)); return args.id; } });
+      const started = await startLaneTask({ store: loaded.store, model: args.model, env, ...modelTiming,
+        enqueue: async () => { queued = await withWriter(loaded.store, () => OPERATIONS.bridge_enqueue(loaded, { id: args.id, prompt: args.prompt }, now), { env }); return args.id; } });
       if (!started.started) fail('model switch not verified; task not sent');
       return { ...queued, model: { requested: started.model.requested, resolved: started.model.resolved ?? null, actual: started.model.actual ?? null, state: 'verified' } };
     }
@@ -286,25 +288,25 @@ export function createServer({ stateRoot, controllerFile, now = Date.now, modelT
       const words = row => ({ id: row.id, command: row.command, status: row.status, reason: say(row.reason, { cmd: row.command, lane }), details: { state: row.state, ...(row.observation ? { observation: row.observation } : {}) } });
       const unknown = { id, status: 'unknown', reason: say('no-command', { lane }) };
       if (cancel) {
-        const result = await cancelTicket(store, id, controllerFile);
+        const result = await cancelTicket(store, id, { env });
         return result.found ? { ...words(result.row), reason: say(result.cancelled ? 'cancelled' : 'cancel-too-late', { cmd: result.row.command, lane }) } : unknown;
       }
       if (command === undefined) { const row = await ticketRow(store, id); return row ? words(row) : unknown; }
-      const sent = await sendCommand(store, command, { controllerFile, id });
+      const sent = await sendCommand(store, command, { env, id });
       if (!sent.sent) return { id, ...(sent.cmd ? { command: sent.cmd } : {}), status: 'refused', reason: say(sent.key, { cmd: sent.cmd, lane }) };
       const row = await ticketRow(store, id);
       return { ...words(row), ...(sent.duplicate ? { duplicate: true } : { reason: say(sent.busy ? 'saved-busy' : 'saved', { cmd: sent.cmd, lane }) }) };
     }
     if (name === 'bridge_ask_answer') {
-      await withController(loaded.store, controllerFile, () => OPERATIONS[name](loaded, args, now));
+      await withWriter(loaded.store, () => OPERATIONS[name](loaded, args, now), { env });
       const receipt = await askReceipt(loaded.store.config.root, args.id, modelTiming.askWaitMs ?? 3000);
       return { id: args.id, answerQueued: true, receipt, note: receipt ? 'The lane used the answer.' : 'No receipt yet: read bridge_ask_read again shortly. A lane that is not running never uses the answer.' };
     }
     if (name === 'bridge_enqueue' || name === 'bridge_cancel' || name === 'bridge_coordinator_heartbeat') {
-      return withController(loaded.store, controllerFile, () => OPERATIONS[name](loaded, args, now));
+      return withWriter(loaded.store, () => OPERATIONS[name](loaded, args, now), { env });
     }
     const result = await OPERATIONS[name](loaded, args, now);
-    return name === 'bridge_status' ? { ...result, controller: await controllerStatus(loaded.store) } : result;
+    return name === 'bridge_status' ? { ...result, controller: OPEN_WRITES } : result;
   };
   // The pinned root is revalidated on every call. The first valid setup's
   // session and launch identity is pinned for this process: a later, even
@@ -319,7 +321,7 @@ export function createServer({ stateRoot, controllerFile, now = Date.now, modelT
     return loaded;
   };
   // One bridge for every OMP session on this PC: a session saved after setup is bound automatically (only by an adapter that
-  // holds the controller credential), and the list of connections is read fresh on every call.
+  // holds the install's controller credential, kept so a 1.0.16 rollback still finds an owner record), and the list of connections is read fresh on every call.
   const refresh = async () => { try { await sync?.(); } catch { /* the sessions already bound keep working */ } };
   const listedTools = async () => {
     await refresh();
@@ -365,7 +367,7 @@ export function createServer({ stateRoot, controllerFile, now = Date.now, modelT
       if (params.name === 'bridge_lane_watch_lines') return reply(id, text(await watchLines([{ name: 'default', loaded: await configured() }], now)));
       return reply(id, text(await operate(params.name, await configured(), args)));
     }
-    catch (e) { return reply(id, text({ error: e?.message === 'another controller owns this session' ? ownedElsewhereText(args.connection) : diagnostic(e, ALLOWED) }, true)); }
+    catch (e) { return reply(id, text({ error: diagnostic(e, ALLOWED) }, true)); }
   }
   async function dispatch(line) {
     let message;
@@ -422,7 +424,7 @@ export function serve({ input = process.stdin, output = process.stdout, errors =
   const say = message => { if (!said.has(message)) { said.add(message); errors.write('omp-session-bridge mcp: ' + message + '\n'); } };
   const stateRoot = env.OMP_BRIDGE_STATE;
   if (typeof stateRoot !== 'string' || !path.isAbsolute(stateRoot) || stateRoot !== path.resolve(stateRoot)) say(MESSAGES.notConfigured);
-  const server = createServer({ stateRoot, controllerFile: env.OMP_BRIDGE_CONTROLLER, sync: sessionSync });
+  const server = createServer({ stateRoot, env, sync: sessionSync });
   let parts = [], size = 0, discarding = false, pending = 0, blocked = false, backlog = null, stopped = false;
   const outbox = [];
   const flush = () => {

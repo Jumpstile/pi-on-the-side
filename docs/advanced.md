@@ -12,13 +12,10 @@ node bin/bridge.mjs init C:\PrivateBridge\state
 {"sessionId":"00000000-0000-4000-8000-000000000001","cwd":"C:\\Projects\\example","root":"C:\\PrivateBridge\\state"}
 ```
 
-Before any write, create a separate private controller credential, explicitly
-acquire this config's session with `controller-acquire <config-file> <credential-file>`,
-and set `OMP_BRIDGE_CONTROLLER` for the current CLI process (a managed install's
-own `credentials\controller.json` is used automatically when the variable is not
-set; the variable overrides it). Advanced enqueue
-and abort enforce the same ownership gate as directory CLI and MCP;
-status/launch-plan do not acquire ownership. See [controllers](controllers.md).
+Writing needs no credential: any normal PowerShell window or assistant may enqueue or abort, and a process
+running inside an OMP lane is refused. Advanced enqueue
+and abort take the same write lock as directory CLI and MCP;
+status/launch-plan take none. See [controllers](controllers.md).
 
 ```powershell
 node bin/bridge.mjs launch-plan local-config.json C:\PrivateSessions\example.jsonl

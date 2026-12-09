@@ -471,7 +471,7 @@ async function controller(t) {
   // Every wait ends the moment its answer is there; the long limit only matters on a PC that is busy elsewhere. Only the no-reply test waits for it to run out (it passes a short one).
   const run = async (argv, modelWaitMs = 60000) => {
     let out = '', err = '';
-    const code = await main(argv, { controllerFile: credential, stdout: text => { out += text; }, stderr: text => { err += text; }, modelWaitMs, modelPollMs: 5, modelRetryMs: 5 });
+    const code = await main(argv, { stdout: text => { out += text; }, stderr: text => { err += text; }, modelWaitMs, modelPollMs: 5, modelRetryMs: 5 });
     return { code, out, err };
   };
   return { store, configFile, credential, run, answer: value => { answer = value; } };
@@ -521,7 +521,7 @@ test('model command exit status follows OMP\'s proof, and a refused name relays 
   const refused = await c.run(['model', c.configFile, 'nope']);
   assert.equal(refused.code, 1);
   assert.match(JSON.parse(refused.out).observation, /OMP reports: fixture-a\/model-start/);
-  const invalid = await switchModel(c.store, 'two words', { controllerFile: c.credential });
+  const invalid = await switchModel(c.store, 'two words');
   assert.deepEqual([invalid.verified, invalid.state], [false, 'invalid']);
 });
 

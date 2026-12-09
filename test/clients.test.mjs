@@ -153,7 +153,7 @@ test('fresh machine: Claude Code, Claude Desktop, Codex and the Claude skill are
   const result = await w.go();
   assert.deepEqual(statuses(result), ['Claude Code/connection:configured', 'Claude Desktop/connection:configured',
     'Claude Code/instructions:configured', CODEX + '/connection:configured']);
-  assert.match(byClient(result, 'Claude Desktop').message, /read-only viewer.*next time Claude Desktop is opened\.$/);
+  assert.match(byClient(result, 'Claude Desktop').message, /can send and cancel tasks.*next time Claude Desktop is opened\.$/);
   assert.deepEqual(result.needsYou, []);
   assert.deepEqual(result.claudeCode, { exe: w.exes['claude.exe'] });
   // Claude Code: exact vector, then the CLI-written entry.
@@ -161,15 +161,15 @@ test('fresh machine: Claude Code, Claude Desktop, Codex and the Claude skill are
     '--env', 'OMP_BRIDGE_STATE=' + w.connections, '--env', 'OMP_BRIDGE_CONTROLLER=' + w.credential,
     '--transport', 'stdio', SERVER_NAME, '--', w.node, w.launcher, 'mcp'] }]);
   assert.deepEqual(await readDoc(w.claudeJson), { mcpServers: { [SERVER_NAME]: w.ccEntry(w.launcher, true) } });
-  // Claude Desktop keeps its own settings and gains our entry, as a read-only viewer.
+  // Claude Desktop keeps its own settings and gains our entry, without the credential path.
   assert.deepEqual(await readDoc(w.desktopFile), { theme: 'dark', mcpServers: { other: { command: 'desktop-other', env: { TOKEN: 'secret-desktop-token' } }, [SERVER_NAME]: w.dEntry(w.launcher, false) } });
   // Codex: exact TOML block, read-only.
   assert.equal(await read(w.codexFile), w.block(w.launcher, false) + '\n');
   // Skill.
   assert.equal(await read(w.skillFile), HEAD + INSTRUCTIONS);
   assert.deepEqual(await credentialHolders(w), ['code']);
-  assert.match(byClient(result, 'Claude Code').message, /directing assistant, which can send and cancel tasks/);
-  assert.match(byClient(result, CODEX).message, /read-only viewer, which cannot send or cancel tasks/);
+  assert.match(byClient(result, 'Claude Code').message, /as the directing assistant\./);
+  assert.match(byClient(result, CODEX).message, /an assistant that can send and cancel tasks/);
   // Records of what Setup owns outside its folder, for the uninstaller.
   assert.deepEqual(result.owned, [{ kind: 'claude-desktop', file: w.desktopFile }, { kind: 'claude-skill', file: w.skillFile, sha256: sha(HEAD + INSTRUCTIONS) }, { kind: 'codex', file: w.codexFile, sha256: sha(w.block(w.launcher, false)) }]);
   // Backup records hold only our (absent) previous part.
@@ -429,7 +429,7 @@ test('the credential goes to exactly one assistant, the first present of Claude 
     const holder = combo[0] === '1' ? 'code' : combo[2] === '1' ? 'codex' : combo[1] === '1' ? 'desktop' : null;
     assert.deepEqual(await credentialHolders(w), holder ? [holder] : [], 'presence ' + combo);
     for (const entry of result.items.filter(i => i.status === 'configured' && i.what === 'connection')) {
-      const reader = /read-only viewer/.test(entry.message);
+      const reader = !/the directing assistant/.test(entry.message);
       assert.equal(!reader, { code: 'Claude Code', codex: CODEX, desktop: 'Claude Desktop' }[holder] === entry.client, 'role text ' + combo + ' ' + entry.client);
     }
   }
@@ -585,7 +585,7 @@ test('invalid options are rejected before anything is read or written', async t 
 const again = (w, over) => { w.backup = fakeBackup(); return w.go(over); };
 
 // Write access follows the directing assistant: a later run with another client choice must not leave it with two.
-test('choosing another client later moves the write credential: the earlier director keeps its connection as a read-only viewer', async t => {
+test('choosing another client later moves the write credential: the earlier director keeps its connection without the credential path', async t => {
   const w = await world(t, { desktop: false });
   await w.go();
   assert.deepEqual(await credentialHolders(w), ['code']);
@@ -594,7 +594,7 @@ test('choosing another client later moves the write credential: the earlier dire
   assert.deepEqual(await readDoc(w.claudeJson), { mcpServers: { [SERVER_NAME]: w.ccEntry(w.launcher, false) } }, 'Claude Code stays connected, read-only');
   assert.equal(await read(w.codexFile), w.block(w.launcher, true) + '\n');
   assert.equal(byClient(second, 'Claude Code').status, 'updated');
-  assert.match(byClient(second, 'Claude Code').message, /read-only viewer.*because ChatGPT desktop app \(Codex\) directs now/);
+  assert.match(byClient(second, 'Claude Code').message, /can send and cancel tasks.*because ChatGPT desktop app \(Codex\) directs now/);
   assert.deepEqual(second.needsYou, []);
   assert.deepEqual(second.claudeCode, { exe: w.exes['claude.exe'] }, 'the changed Claude Code registration is reported so it can be tracked again');
   assert.deepEqual(w.backup.records.get('claude-code-connection.json'), { file: w.claudeJson, existed: true, previous: w.ccEntry(w.launcher, true) });
@@ -603,7 +603,7 @@ test('choosing another client later moves the write credential: the earlier dire
   assert.deepEqual(await credentialHolders(w), ['code']);
   assert.equal(await read(w.codexFile), w.block(w.launcher, false) + '\n');
   assert.equal(byClient(third, CODEX).status, 'updated');
-  assert.match(byClient(third, CODEX).message, /read-only viewer.*because Claude Code directs now/);
+  assert.match(byClient(third, CODEX).message, /can send and cancel tasks.*because Claude Code directs now/);
 });
 
 test('the earlier director is changed only when it is exactly what Setup wrote; anything else is kept and listed', async t => {
@@ -680,7 +680,7 @@ test('Claude Desktop does not keep write access when a later run connects only C
   const result = await again(w, { clients: 'chatgpt' });
   assert.deepEqual(await credentialHolders(w), ['codex'], 'exactly one holder after the change');
   assert.deepEqual((await readDoc(w.desktopFile)).mcpServers[SERVER_NAME], w.dEntry(w.launcher, false), 'Claude Desktop stays connected, read-only');
-  assert.match(byClient(result, 'Claude Desktop').message, /read-only viewer.*because ChatGPT desktop app \(Codex\) directs now/);
+  assert.match(byClient(result, 'Claude Desktop').message, /can send and cancel tasks.*because ChatGPT desktop app \(Codex\) directs now/);
 
   const x = await world(t, { code: false, desktop: true, codex: false });
   await x.go({ clients: 'claude' });
@@ -702,7 +702,7 @@ test('Codex does not keep write access when a later run connects only Claude and
   const result = await again(w, { clients: 'claude' });
   assert.deepEqual(await credentialHolders(w), ['desktop'], 'exactly one holder after the change');
   assert.equal(await read(w.codexFile), w.block(w.launcher, false) + '\n', 'Codex stays connected, read-only');
-  assert.match(byClient(result, CODEX).message, /read-only viewer.*because Claude Desktop directs now/);
+  assert.match(byClient(result, CODEX).message, /can send and cancel tasks.*because Claude Desktop directs now/);
 
   const x = await world(t, { code: false, desktop: true, codex: true });
   await x.go({ clients: 'chatgpt' });
