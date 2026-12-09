@@ -334,7 +334,7 @@ test('coordinator reader: prints each new line once, hides START/STOP, peek does
   await again.stop();
 });
 
-test('coordinator reader: several lanes merge by time; a watcher that died without a trace gets exactly one GONE reason=lost', async t => {
+test('coordinator reader: several lanes merge by time; a watcher that died without a trace while idle gets exactly one GONE reason=closed', async t => {
   const a = await lane(t), b = await lane(t);
   const wa = a.make({ watcherPid: 111 }), wb = b.make({ watcherPid: 222 });
   await wa.start(); await wb.start();
@@ -344,7 +344,7 @@ test('coordinator reader: several lanes merge by time; a watcher that died witho
   const alive = pid => pid === 222; // alpha's wrapper was killed
   const out = await readNewWatchLines(rows, { alive, now: () => T0 + 30000 });
   assert.deepEqual(out.lines.map(line => `${line.split(' ')[0]} ${line.split(' ')[3]}`), ['alpha IDLE', 'bravo IDLE', 'alpha GONE']);
-  assert.match(out.lines.find(line => line.includes('GONE')), /^alpha \S+ 3 GONE pid=4242 reason=lost$/);
+  assert.match(out.lines.find(line => line.includes('GONE')), /^alpha \S+ 3 GONE pid=4242 reason=closed - closed while idle: nothing was running, so there is nothing to restore$/);
   assert.equal((await readWatchState(a.root)).state, 'gone');
   assert.deepEqual((await readNewWatchLines(rows, { alive, now: () => T0 + 60000 })).lines, [], 'reported once only');
   assert.deepEqual((await readWatchStates(rows)).map(row => [row.connection, row.state]), [['alpha', 'gone'], ['bravo', 'idle']]);
@@ -732,4 +732,13 @@ test('coordinator reader: a call never returns more lines than the cap, even whe
     if (!out.more && !out.unsaved.length) break;
   }
   assert.deepEqual([...seen].sort(), [...expected].sort(), 'every line came exactly once');
+});
+
+test('coordinator reader: a watcher that died without a trace while the lane was working is still reason=lost', async t => {
+  const a = await lane(t), wa = a.make({ watcherPid: 111 });
+  await wa.start();
+  await a.emit('busy');
+  await wa.tick();
+  const out = await readNewWatchLines([{ name: 'alpha', loaded: a.loaded }], { alive: () => false, now: () => T0 + 30000 });
+  assert.match(out.lines.find(line => line.includes('GONE')), /^alpha \S+ \d+ GONE pid=4242 reason=lost$/);
 });

@@ -26,7 +26,7 @@ const PLAN = 'aaaaaaaa-1111-4111-8111-111111111111';
 const PLAN2 = 'bbbbbbbb-2222-4222-8222-222222222222';
 const INIT = Object.freeze({ protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'fixture', version: '0' } });
 const SECRET = 'S3NT1N3L-private-prompt';
-const TOOLS = ['bridge_status', 'bridge_lanes_status', 'bridge_lane_watch_lines', 'bridge_coordinator_heartbeat', 'bridge_enqueue', 'bridge_receipt', 'bridge_cancel', 'bridge_command', 'bridge_ask_read', 'bridge_ask_answer'];
+const TOOLS = ['bridge_status', 'bridge_lanes_status', 'bridge_lane_state', 'bridge_lane_watch_lines', 'bridge_coordinator_heartbeat', 'bridge_enqueue', 'bridge_receipt', 'bridge_cancel', 'bridge_command', 'bridge_ask_read', 'bridge_ask_answer'];
 
 async function fixture(t) {
   const base = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'omp bridge mcp ')));
@@ -155,12 +155,14 @@ test('tools/list exposes closed schemas and truthful read/write annotations', as
     assert.equal(tool.inputSchema.additionalProperties, false);
     assert.equal(typeof tool.description, 'string');
   }
-  const [status, lanes, watchLines, heartbeat, enqueue, receipt, cancel] = tools;
+  const [status, lanes, laneState, watchLines, heartbeat, enqueue, receipt, cancel] = tools;
   assert.deepEqual(Object.keys(status.inputSchema.properties), []);
   assert.deepEqual(Object.keys(lanes.inputSchema.properties), []);
   assert.deepEqual(Object.keys(watchLines.inputSchema.properties), []);
   assert.deepEqual(enqueue.inputSchema.required.sort(), ['id', 'prompt']);
   assert.equal(enqueue.inputSchema.properties.prompt.maxLength, 6000);
+  assert.deepEqual(laneState.inputSchema.required, ['lanes']);
+  assert.equal(laneState.annotations.readOnlyHint, true);
   assert.deepEqual(receipt.inputSchema.required, ['id']);
   assert.deepEqual(cancel.inputSchema.required, ['id']);
   assert.equal(status.annotations.readOnlyHint, true);
@@ -845,4 +847,49 @@ test('bridge_command needs the controller to send or cancel, and a saved command
   assert.equal(ok(await send(sender, { id, command: '/compact' })).status, 'waiting');
   assert.equal(toolError(await send(reader, { id, cancel: true })), 'controller credential required');
   assert.equal(ok(await send(reader, { id })).status, 'waiting');
+});
+
+const enqueueOne = (store, id) => store.enqueue({ version: 1, id, sessionId, expiresAt: NOW + 60000, steps: [{ prompt: 'fixture task', continueAfterEnd: false }] });
+const receiptOf = (id, state, reason, updatedAt) => ({ version: 1, id, sessionId, state, ...(reason ? { reason } : {}), nextStep: 0, updatedAt, outcomes: [], taskSuccess: 'unverified', automaticReplay: false });
+const laneRows = (f, rows) => fs.writeFile(path.join(f.state, 'control', 'lane-events.jsonl'), rows.map((row, i) => JSON.stringify({ version: 1, seq: i + 1, time: NOW - 1000 + i, pid: process.pid, sessionId, ...row }) + '\n').join(''));
+
+test('a plan that failed shows why in the lane status, in plain words', async t => {
+  const f = await fixture(t);
+  await f.ready();
+  const store = new Store(await readJson(path.join(f.state, 'config.json')), () => NOW);
+  await enqueueOne(store, PLAN);
+  await store.save(receiptOf(PLAN, 'failed', 'supervisor_shutdown', NOW));
+  await laneRows(f, [{ event: 'plan_done', planId: PLAN, state: 'failed', reason: 'supervisor_shutdown' }, { event: 'idle' }]);
+  const lane = ok(await f.call('bridge_lanes_status')).lanes[0];
+  assert.deepEqual([lane.lastPlanState, lane.lastPlanReason], ['failed', 'the lane was closed before OMP reported the task finished']);
+});
+
+test('a lane whose last plan completed is never called stopped, even when an older plan was left marked as running', async t => {
+  const f = await fixture(t);
+  await f.ready();
+  const store = new Store(await readJson(path.join(f.state, 'config.json')), () => NOW);
+  await enqueueOne(store, PLAN); await enqueueOne(store, PLAN2);
+  await store.save(receiptOf(PLAN, 'waiting', undefined, NOW - 5000));
+  await store.save(receiptOf(PLAN2, 'completed', undefined, NOW));
+  await laneRows(f, [{ event: 'plan_done', planId: PLAN2, state: 'completed' }, { event: 'idle' }]); // no supervisor lock: OMP was closed after the work
+  const lane = ok(await f.call('bridge_lanes_status')).lanes[0];
+  assert.equal(lane.lastPlanState, 'completed');
+  assert.equal(lane.stopped, undefined, 'nothing to restore');
+  assert.equal(lane.next, undefined);
+  assert.equal(lane.lastPlanReason, undefined);
+});
+
+test('bridge_lane_state answers for the named lanes only: state, model, last plan result with its reason, last event time', async t => {
+  const f = await fixture(t);
+  await f.ready();
+  const store = new Store(await readJson(path.join(f.state, 'config.json')), () => NOW);
+  await enqueueOne(store, PLAN);
+  await store.save(receiptOf(PLAN, 'failed', 'restart', NOW));
+  await laneRows(f, [{ event: 'plan_done', planId: PLAN, state: 'failed', reason: 'restart' }, { event: 'idle' }]);
+  const { lanes } = ok(await f.call('bridge_lane_state', { lanes: ['default', 'nolane'] }));
+  assert.deepEqual(lanes, [
+    { lane: 'default', state: 'idle', model: null, lastPlan: 'failed (OMP was closed or restarted while the task was running)', lastEvent: new Date(NOW - 999).toISOString() },
+    { lane: 'nolane', state: 'not on the lane list' }]);
+  for (const bad of [{}, { lanes: [] }, { lanes: ['Bad Name'] }, { lanes: ['default'], connection: 'default' }]) assert.equal((await f.call('bridge_lane_state', bad)).error?.code, -32602, JSON.stringify(bad));
+  assert.equal(JSON.stringify(lanes).includes(sessionId), false, 'the assistant is never given the OMP session id');
 });

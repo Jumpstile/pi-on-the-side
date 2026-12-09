@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.0.17
+
+- Claude Code and Codex installed with npm on Windows are now found and used (the `.cmd` command), and a plain script with no extension is never picked.
+- New `pots lane send <name> "<task>"` queues a task into a lane by its name, using the install's own controller credential, so another program on the PC can send a follow-up to a running lane without taking the controller away from the assistant that holds it. When a lane is owned by a different credential, the message now names the lane and says how to share or move it.
+- The assistant's lane list is no longer fixed when the assistant starts: a lane made later the same day is accepted at once, and an unknown lane name is answered with the lanes that exist.
+- A plan that did not complete now shows why in the lane status (for example, the lane was closed before OMP reported the task finished).
+- A lane that is closed while idle is reported as closed (nothing was running, nothing to restore) instead of lost, and a lane whose last task completed is never told to be restored.
+- `pots status` and the status tools now remove, on their own, a connection whose saved OMP session was deleted. Only that connection entry is removed; saved sessions and lane files are never touched, and a connection whose session still exists is kept.
+- New short status for only the lanes you name: `pots lane state <name> ...` and the `bridge_lane_state` tool show each lane's state, model, last task result and last event time.
+
 ## 1.0.16
 
 - If pots uninstall cannot finish, nothing is removed and pots keeps working.

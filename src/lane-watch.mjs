@@ -273,6 +273,7 @@ const NOTICE_KINDS = { STOPPED: 'stopped', QUESTION: 'question', NOTRESPONDING: 
 const watchWords = (row, name, now) => NOTICE_KINDS[row.kind]
   ? ' - ' + noticeWords({ kind: NOTICE_KINDS[row.kind], reason: row.fields.reason, retryAt: Date.parse(row.fields.retry) || undefined, since: Date.parse(row.fields.since) }, now, name)
   : row.kind === 'RECOVER' ? ` - recovering by itself: ${row.fields.action === 'restart' ? "closing the lane's OMP process, restoring it and asking it to continue" : 'asking it to continue'} (try ${row.fields.count} of ${MAX_RECOVERIES})`
+  : row.kind === 'GONE' && row.fields.reason === 'closed' ? ' - closed while idle: nothing was running, so there is nothing to restore'
   : row.kind === 'OWNERNEEDED' ? ` - automatic recovery stopped after ${row.fields.count} tries; the owner is needed` : '';
 
 // ---- Log files ---------------------------------------------------------------------
@@ -497,7 +498,7 @@ async function readCursor(directory) {
 // lane's cursor unless `peek`. At most `max` lines per call: when more are waiting, at most
 // `max` are returned, in log order, and each cursor stops right after what was returned, so no line
 // is ever skipped and the rest arrives on the next call. A lane whose watcher died without
-// a trace (the wrapper was killed) gets one GONE reason=lost line, appended here.
+// a trace (the wrapper was killed) gets one GONE line, appended here: reason=closed when the lane was idle (nothing was running), reason=lost otherwise.
 // A lane whose files cannot be read is named in `unreadable`; a lane whose place cannot be saved is named in `unsaved`.
 // The other lanes are still shown.
 export async function readNewWatchLines(rows, { peek = false, now = Date.now, alive = isProcessAlive, max = WATCH_LIMITS.outputLines } = {}) {
@@ -510,8 +511,8 @@ export async function readNewWatchLines(rows, { peek = false, now = Date.now, al
     const lost = () => state && state.state !== 'gone' && !alive(state.watcherPid);
     const addGone = async write => {
       // A call that wrote this line but could not save the state left it as the last line: only the state is saved again, so the line is never written twice.
-      const last = log.rows.at(-1), written = last?.kind === 'GONE' && last.fields.reason === 'lost';
-      const row = written ? last : { time: now(), seq: log.maxSeq + 1, kind: 'GONE', fields: { pid: state.pid ?? undefined, reason: 'lost' } };
+      const last = log.rows.at(-1), written = last?.kind === 'GONE' && ['lost', 'closed'].includes(last.fields.reason);
+      const row = written ? last : { time: now(), seq: log.maxSeq + 1, kind: 'GONE', fields: { pid: state.pid ?? undefined, reason: state.state === 'idle' ? 'closed' : 'lost' } };
       const raw = written ? last.raw : formatWatchLine(row);
       if (write) {
         if (!written) await appendLogLine(directory, raw);

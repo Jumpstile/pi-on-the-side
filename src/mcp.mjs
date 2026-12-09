@@ -1,10 +1,10 @@
 import path from 'node:path';
-import { withController, controllerStatus, CONTROLLER_ERRORS } from './controller.mjs';
-import { NAME, CONNECTION_ERRORS, readConnections, loadConnections } from './connections.mjs';
+import { withController, controllerStatus, ownedElsewhereText, CONTROLLER_ERRORS } from './controller.mjs';
+import { NAME, CONNECTION_ERRORS, readConnections, loadConnections, loadConnectionsTidy, say as plainSay } from './connections.mjs';
 import { ASK_ERRORS, askAnswer, askRead, askReceipt, MODEL_SELECTOR, isModelSelector, plan, QUEUE_LIMIT_MS, readJson, TERMINAL, UUID } from './control.mjs';
 import { CANCEL_NOTE, diagnostic, exists, FIXED, loadSetup, MESSAGES } from './setup.mjs';
 import { isOmpVersion } from './host.mjs';
-import { lanesStatus, LANE_ERRORS, requireModelProven, startLaneTask } from './lane-status.mjs';
+import { lanesStatus, laneBriefs, LANE_ERRORS, requireModelProven, startLaneTask } from './lane-status.mjs';
 import { refreshCoordinatorHeartbeat } from './coordinator-heartbeat.mjs';
 import { COMMAND_IN_TASK, say } from './commands.mjs';
 import { cancelTicket, sendCommand, ticketRow } from './lane-command.mjs';
@@ -37,6 +37,10 @@ export const TOOLS = Object.freeze([
   { name: 'bridge_lanes_status', title: 'Check all lane states',
     description: 'Read a compact, content-free status for every registered lane, including recent transitions, queue state, attention flags and whether a visible coordinator wake-up is recommended. Never reviews or replays unknown receipts.',
     inputSchema: closed(), annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false } },
+  { name: 'bridge_lane_state', title: 'Check named lanes briefly',
+    description: 'Short answer for only the lanes you name: each lane\'s state, model, last plan result (with the reason when it did not complete) and the time of its last event, in plain words. Use it instead of bridge_lanes_status when you only need to know about a few lanes. Read-only; no task text.',
+    inputSchema: closed({ lanes: { type: 'array', minItems: 1, maxItems: 64, items: { type: 'string', pattern: NAME.source }, description: 'Exact lane names.' } }, ['lanes']),
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false } },
   { name: 'bridge_lane_watch_lines', title: 'Read new lane watcher lines',
     description: 'Print only the lane watcher lines (IDLE, BUSY, RESULT, GONE, ERROR, EXPIRED) that were not shown before, for every registered lane, then mark them as shown. At most 100 lines come back per call: when "more" is true, more lines can be fetched, so call again right away until it is gone. A lane named in "unreadable" never keeps "more" on, because calling again cannot help it. An ERROR line means the watcher could not read its files: check that lane locally. An EXPIRED line means a queued task was not started because its time ran out: tell the user to queue it again. An empty list means nothing changed: stop without further calls. Reads local files only; no model, network or task text. It does not review, replay or change any receipt.',
     inputSchema: closed(), annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false } },
@@ -68,7 +72,7 @@ export const TOOLS = Object.freeze([
     inputSchema: closed({ id: ID, answer: { type: 'object', description: 'Control name mapped to its answer, for example {"color":"blue","notes":"free text"}.', additionalProperties: { oneOf: [{ type: 'string' }, { type: 'number' }, { type: 'boolean' }, { type: 'array', items: { type: 'string' } }] } } }, ['id', 'answer']),
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false } },
 ]);
-const SIGNATURES = new Map([['bridge_status', ''], ['bridge_lanes_status', ''], ['bridge_lane_watch_lines', ''], ['bridge_coordinator_heartbeat', ''], ['bridge_enqueue', ['id,prompt', 'id,model,prompt']], ['bridge_receipt', 'id'], ['bridge_cancel', 'id'], ['bridge_command', ['command,id', 'id', 'cancel,id']], ['bridge_ask_read', ''], ['bridge_ask_answer', 'answer,id']]);
+const SIGNATURES = new Map([['bridge_status', ''], ['bridge_lanes_status', ''], ['bridge_lane_state', 'lanes'], ['bridge_lane_watch_lines', ''], ['bridge_coordinator_heartbeat', ''], ['bridge_enqueue', ['id,prompt', 'id,model,prompt']], ['bridge_receipt', 'id'], ['bridge_cancel', 'id'], ['bridge_command', ['command,id', 'id', 'cancel,id']], ['bridge_ask_read', ''], ['bridge_ask_answer', 'answer,id']]);
 const single = (id, sessionId, prompt, expiresAt) => ({ version: 1, id, sessionId, expiresAt, steps: [{ prompt, continueAfterEnd: false }] });
 
 // Schema enforcement happens before any state access; prompt rules are the core's.
@@ -76,9 +80,10 @@ function argumentsFor(name, value = {}) {
   if (!value || typeof value !== 'object' || Array.isArray(value) || ![SIGNATURES.get(name)].flat().includes(Object.keys(value).filter(key => key !== 'connection').sort().join())) return null;
   if ('model' in value && !isModelSelector(value.model)) return null;
   if ('connection' in value && (typeof value.connection !== 'string' || !NAME.test(value.connection))) return null;
+  if ('lanes' in value && (!Array.isArray(value.lanes) || !value.lanes.length || value.lanes.length > 64 || value.lanes.some(lane => typeof lane !== 'string' || !NAME.test(lane)))) return null;
   if ('command' in value && (typeof value.command !== 'string' || value.command.length < 2 || value.command.length > 4096)) return null;
   if ('cancel' in value && value.cancel !== true) return null;
-  if (['bridge_lanes_status', 'bridge_lane_watch_lines'].includes(name) && 'connection' in value) return null;
+  if (['bridge_lanes_status', 'bridge_lane_watch_lines', 'bridge_lane_state'].includes(name) && 'connection' in value) return null;
   if ('id' in value && (typeof value.id !== 'string' || !UUID.test(value.id))) return null;
   if ('prompt' in value) {
     try { plan(single(value.id, value.id, value.prompt, Date.now() + QUEUE_LIMIT_MS)); } catch { return null; }
@@ -320,12 +325,11 @@ export function createServer({ stateRoot, controllerFile, now = Date.now, modelT
     await refresh();
     if (typeof stateRoot !== 'string' || !path.isAbsolute(stateRoot) || !await exists(path.join(stateRoot, 'connections.json'))) return TOOLS;
     if (pinned !== null) fail('connections changed; restart the adapter');
-    const registry = await readConnections(stateRoot);
-    const names = registry.connections.map(row => row.name);
+    await readConnections(stateRoot); // the lane names are not listed: an assistant keeps this list all session, and a lane made later would be refused; every call checks the live list
     return TOOLS.map(tool => ({ ...tool, inputSchema: { ...tool.inputSchema,
-      properties: ['bridge_lanes_status', 'bridge_lane_watch_lines'].includes(tool.name) ? tool.inputSchema.properties :
-        { ...tool.inputSchema.properties, connection: { type: 'string', enum: names, description: 'Exact authorized connection; never inferred.' } },
-      ...(['bridge_status','bridge_lanes_status','bridge_lane_watch_lines'].includes(tool.name) ? {} : { required: [...(tool.inputSchema.required ?? []), 'connection'] }) } }));
+      properties: ['bridge_lanes_status', 'bridge_lane_watch_lines', 'bridge_lane_state'].includes(tool.name) ? tool.inputSchema.properties :
+        { ...tool.inputSchema.properties, connection: { type: 'string', description: 'Exact lane name from bridge_lanes_status; checked against the live lane list on every call, so a lane created after this session started works.' } },
+      ...(['bridge_status','bridge_lanes_status','bridge_lane_watch_lines','bridge_lane_state'].includes(tool.name) ? {} : { required: [...(tool.inputSchema.required ?? []), 'connection'] }) } }));
   };
   async function call(id, params) {
     if (!Object.keys(params).every(key => ['name', 'arguments', '_meta'].includes(key))) return error(id, -32602, 'Invalid params');
@@ -338,28 +342,30 @@ export function createServer({ stateRoot, controllerFile, now = Date.now, modelT
         if (pinned !== null) fail('connections changed; restart the adapter');
         const registry = await readConnections(stateRoot);
         if (params.name === 'bridge_status' && args.connection === undefined) {
-          const { rows, unavailable } = await loadConnections(registry, now), connections = [];
+          const { rows, unavailable } = await loadConnectionsTidy(stateRoot, registry, now), connections = [];
           for (const row of rows) connections.push({ name: row.name, ...await operate('bridge_status', row.loaded, {}) });
           return reply(id, text({ connections: [...connections, ...unavailable.map(row => ({ name: row.name, unavailable: row.problem }))] }));
         }
         if (params.name === 'bridge_lanes_status' || params.name === 'bridge_lane_watch_lines') {
-          const { rows, unavailable } = await loadConnections(registry, now);
+          const { rows, unavailable } = await loadConnectionsTidy(stateRoot, registry, now);
           const shown = params.name === 'bridge_lanes_status' ? await lanesStatus(rows) : await watchLines(rows, now);
           return reply(id, text(unavailable.length ? { ...shown, unavailable: unavailable.map(({ name, problem }) => ({ name, problem })) } : shown));
         }
+        if (params.name === 'bridge_lane_state') return reply(id, text({ lanes: await laneBriefs((await loadConnectionsTidy(stateRoot, registry, now)).rows, args.lanes) }));
         if (!args.connection) fail('explicit connection required');
         const row = registry.connections.find(row => row.name === args.connection);
-        if (!row) fail('unknown connection');
+        if (!row) throw plainSay(`There is no lane called ${args.connection.slice(0, 40)}. Lanes now: ${registry.connections.map(item => item.name).join(', ')}. Nothing was changed.`);
         const { rows: [found], unavailable } = await loadConnections({ connections: [row] }, now);
         if (!found) return reply(id, text({ error: unavailable[0].problem }, true));
         return reply(id, text({ connection: row.name, ...await operate(params.name, found.loaded, args) }));
       }
       if (args.connection !== undefined) fail('unknown connection');
+      if (params.name === 'bridge_lane_state') return reply(id, text({ lanes: await laneBriefs([{ name: 'default', loaded: await configured() }], args.lanes) }));
       if (params.name === 'bridge_lanes_status') return reply(id, text(await lanesStatus([{ name: 'default', loaded: await configured() }])));
       if (params.name === 'bridge_lane_watch_lines') return reply(id, text(await watchLines([{ name: 'default', loaded: await configured() }], now)));
       return reply(id, text(await operate(params.name, await configured(), args)));
     }
-    catch (e) { return reply(id, text({ error: diagnostic(e, ALLOWED) }, true)); }
+    catch (e) { return reply(id, text({ error: e?.message === 'another controller owns this session' ? ownedElsewhereText(args.connection) : diagnostic(e, ALLOWED) }, true)); }
   }
   async function dispatch(line) {
     let message;

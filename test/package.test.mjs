@@ -19,7 +19,7 @@ const EXPECTED = ['NOTICE.md', 'SECURITY.md', 'bin/mcp.mjs', 'docs/controllers.m
 // The update bundle: runtime code only. No tests, docs, manifest or scripts.
 const RELEASE = ['NOTICE.md', 'SECURITY.md', 'bin/bridge.mjs', 'bin/coordinator-resume.mjs', 'bin/mcp.mjs', 'extension/bridge.ts', 'package.json', 'src/autosetup.mjs', 'src/cli.mjs', 'src/client-state.mjs', 'src/clients.mjs',
   'src/commands.mjs', 'src/connections.mjs', 'src/control.mjs', 'src/controller.mjs', 'src/coordinator-heartbeat.mjs', 'src/coordinator-resume.mjs', 'src/coordinator-resume-setup.mjs', 'src/host.mjs', 'src/icon.mjs', 'src/lane-command.mjs', 'src/lane-status.mjs', 'src/lane-watch.mjs', 'src/live.mjs', 'src/mcp.mjs', 'src/model-setup.mjs', 'src/node-runtime.mjs', 'src/setup.mjs', 'src/transcript.mjs', 'src/uninstall.mjs', 'src/update.mjs', 'src/zip.mjs'];
-const TOOLS = ['bridge_status', 'bridge_lanes_status', 'bridge_lane_watch_lines', 'bridge_coordinator_heartbeat', 'bridge_enqueue', 'bridge_receipt', 'bridge_cancel', 'bridge_command', 'bridge_ask_read', 'bridge_ask_answer'];
+const TOOLS = ['bridge_status', 'bridge_lanes_status', 'bridge_lane_state', 'bridge_lane_watch_lines', 'bridge_coordinator_heartbeat', 'bridge_enqueue', 'bridge_receipt', 'bridge_cancel', 'bridge_command', 'bridge_ask_read', 'bridge_ask_answer'];
 const sha = bytes => crypto.createHash('sha256').update(bytes).digest('hex');
 const pack = (...args) => new Promise(resolve => execFile(process.execPath, [PACK, ...args], { windowsHide: true },
   (error, stdout, stderr) => resolve({ code: error?.code ?? 0, stdout, stderr })));

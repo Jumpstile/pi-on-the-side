@@ -1,12 +1,12 @@
 import {uninstall,UNINSTALL_ERRORS,REVIEW,reviewText} from './uninstall.mjs';
-import { registerConnection, closeConnection, closeFinishedConnections, laneOverview, savedLaneState, readConnections, loadConnections, CONNECTION_ERRORS, MAX_CONNECTIONS } from './connections.mjs';
+import { registerConnection, closeConnection, closeFinishedConnections, laneOverview, savedLaneState, readConnections, loadConnections, loadConnectionsTidy, CONNECTION_ERRORS, MAX_CONNECTIONS } from './connections.mjs';
 import { createCredential, acquireController, handoffController, withController, withoutControllerSecret, controllerText, CONTROLLER_ERRORS } from './controller.mjs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { config, initialize, isStaleLock, planStepText, readJson, Store, plain, unlinkRetry, writeJson, QUEUE_LIMIT_MS } from './control.mjs';
-import { hasSavedUserTurn, LANE_ERRORS, laneSessionRunning, lanesStatus, NOT_RUNNING_NOTE, NOT_RUNNING_WARNING, planBusy, requireModelProven, startLaneTask, switchModel, unstartedPlans, UNSTARTED_TEXT } from './lane-status.mjs';
+import { hasSavedUserTurn, LANE_ERRORS, laneBriefs, laneSessionRunning, lanesStatus, NOT_RUNNING_NOTE, NOT_RUNNING_WARNING, planBusy, requireModelProven, startLaneTask, switchModel, unstartedPlans, UNSTARTED_TEXT } from './lane-status.mjs';
 import { validateSavedSession } from './transcript.mjs';
 import { detectHost } from './host.mjs';
 import { CANCEL_NOTE, CHECKOUT, diagnostic, exists, FIXED, loadSetup, locateOmp, MESSAGES, nodeSupported, OWNER_ONLY,
@@ -32,6 +32,8 @@ const COMMANDS = 'Pi on the Side! commands:\n' +
   '  pots lane close --finished  take every finished lane off the list at once (one lane always stays)\n' +
   '  pots lane list   show each lane on the list as running, finished, or stopped by an error (such as a rate limit) with when to try again, what automatic recovery did, and the lanes you can bring back; tell a stopped lane to continue with pots lane retry <name>\n' +
   '  pots lane command <name> "<command>"  send an OMP command such as "/compact" to a lane; it is saved at once and runs in order (--wait shows the result); pots lane command-status <name> [<id>], command-cancel <name> <id> and command-typing <name> on|off|prove --other-model <model> go with it\n' +
+  '  pots lane send <name> "<task>"  queue one task into a lane by its name, with the install\'s own controller credential (the owner stays the same)\n' +
+  '  pots lane state <name> [<name> ...]  show only those lanes: state, model, last plan result and last event time\n' +
   '  pots instructions  print the text to paste into ChatGPT\n' +
   '  pots --version   show the version\n' +
   '  pots uninstall   remove it (pots uninstall --all lists every install that Windows lists and removes them only when --confirm-offline is added)';
@@ -181,8 +183,9 @@ async function appLines(deps, root, record) {
 }
 async function status(flags, deps) {
   const root = installRoot(deps), pointer = await readJson(path.join(deps.managed, 'current.json')), registry = path.join(root, 'connections');
-  const saved = (await exists(path.join(registry, 'connections.json'))) ? (await readConnections(registry)).connections : [];
-  const { rows: loadedRows, unavailable } = await loadConnections({ connections: saved }, deps.now), connected = saved.filter(row => !unavailable.some(bad => bad.name === row.name));
+  const listed = (await exists(path.join(registry, 'connections.json'))) ? (await readConnections(registry)).connections : [];
+  const { rows: loadedRows, unavailable, dropped } = await loadConnectionsTidy(registry, { connections: listed }, deps.now);
+  const saved = listed.filter(row => !dropped.includes(row.name)), connected = saved.filter(row => !unavailable.some(bad => bad.name === row.name));
   const agent = deps.env.PI_CODING_AGENT_DIR || path.join(deps.home, '.omp/agent');
   // Every saved session in the default folders that install would connect (a project folder inside the install folder is never connected), plus every connection (a session saved elsewhere, e.g. with --session-dir, is still counted).
   const found = new Set([...(await discoverSessions([path.join(agent, 'sessions'), path.join(agent, 'custom-session-files')]).catch(() => [])).filter(row => !inside(root, row.cwd)).map(row => row.sessionId), ...connected.map(row => row.binding.sessionId)]).size;
@@ -192,7 +195,7 @@ async function status(flags, deps) {
   const open = await (deps.openSessions?.() ?? 0).catch(() => 0);
   const capped = connected.length >= MAX_CONNECTIONS && found > connected.length, missing = connected.length < found && !capped;
   const lost = unavailable.filter(row => !row.kept), folderRows = unavailable.filter(row => row.kept);
-  const gone = (lost.length ? ` ${lost.length === 1 ? 'One more connection' : `${lost.length} more connections`} cannot be used any more because the saved OMP session was deleted or changed (${lost.map(row => row.name).join(', ')}).` : '') + folderRows.map(row => ` ${row.name}: ${row.problem}`).join('');
+  const gone = (dropped.length ? ` Removed ${dropped.length === 1 ? 'one connection' : `${dropped.length} connections`} whose saved OMP session was deleted (${dropped.join(', ')}); nothing else was touched.` : '') + (lost.length ? ` ${lost.length === 1 ? 'One more connection' : `${lost.length} more connections`} cannot be used any more because the saved OMP session was deleted or changed (${lost.map(row => row.name).join(', ')}).` : '') + folderRows.map(row => ` ${row.name}: ${row.problem}`).join('');
   const health = deps.tasks ? await resumeHealth({ root, tasks: deps.tasks, env: deps.env }).catch(() => [{ ok: false, text: 'It could not be checked.' }]) : [], wake = health.filter(row => !row.ok), wakeOff = health.some(row => row.key === 'off'), wakeOld = health.find(row => row.key === 'off-old' || row.key === 'cloud-only');
   const unstarted = await unstartedPlans(loadedRows, deps.now()), unstartedText = unstarted.length ? ` ${UNSTARTED_TEXT} (${unstarted.map(row => row.id).join(', ')})` : '';
   const stopped = (await lanesStatus(loadedRows).catch(() => ({ lanes: [] }))).lanes.filter(row => row.stopped);
@@ -608,6 +611,27 @@ async function dispatch(argv, deps) {
     const { lanes, offTheList } = await laneOverview(registry);
     deps.stdout([`Lanes on the list (${lanes.length} of ${MAX_CONNECTIONS}):`, ...lanes.map(lane => `  ${lane.name}: ${lane.state}`),
       ...(offTheList.length ? ['Off the list, can be brought back with pots lane restore <lane-name>:', `  ${offTheList.join(', ')}`] : [])].join('\n'));
+    return 0;
+  }
+  // A short answer for the lanes named: state, model, last plan result and last event time (the same numbers as bridge_lane_state).
+  if (command === 'lane' && target === 'state' && argv.length >= 3) {
+    requireNode();
+    const registry = path.join(installRoot(deps), 'connections'), names = [...new Set(argv.slice(2))];
+    const saved = (await exists(path.join(registry, 'connections.json'))) ? (await readConnections(registry)).connections : [];
+    const { rows } = await loadConnections({ connections: saved.filter(row => names.includes(row.name)) }, deps.now);
+    for (const lane of await laneBriefs(rows, names)) deps.stdout(lane.model === undefined ? `${lane.lane}: ${lane.state}` : `${lane.lane}: ${lane.state}; model ${lane.model ?? 'unknown'}; last plan ${lane.lastPlan}; last event ${lane.lastEvent ?? 'none'}`);
+    return 0;
+  }
+  // Queues one task into a running lane by its name. It always uses the install's own credential (the file the directing assistant and the status tool share), so it works even when
+  // OMP_BRIDGE_CONTROLLER points at a different file; the lane's owner is never changed.
+  if (command === 'lane' && target === 'send' && argv.length === 4) {
+    requireNode();
+    const name = argv[2], loaded = await findLane(name, deps);
+    if (!loaded) { deps.stderr(say('no-lane', { lane: name.slice(0, 40) })); return 1; }
+    const store = loaded.loaded.store;
+    await requireModelProven(store);
+    deps.stdout(`Queued task ${await queuePrompt(store, argv[3], { ...deps, controllerFile: path.join(installRoot(deps), 'credentials', 'controller.json') })} for lane ${name}.`);
+    if (!await laneSessionRunning(store)) { deps.stderr(NOT_RUNNING_WARNING); return 3; }
     return 0;
   }
   // The safe retry: one "continue" task queued the normal way (same controller credential as pots queue), only for a running lane that stopped by an error and whose wait is over. Nothing is ever sent by itself.

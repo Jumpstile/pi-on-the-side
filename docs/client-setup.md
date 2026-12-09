@@ -16,7 +16,7 @@ Setup adds the `omp-session-bridge` server to Codex's `config.toml` (one marked 
 
 The paste step for ChatGPT's custom instructions (`pots instructions`) appears only when Setup finds an app folder whose name starts with `OpenAI.ChatGPT-Desktop_` in `%LOCALAPPDATA%\Packages` (the name the Windows ChatGPT app has on a PC that has it). Other OpenAI packages, such as Codex, do not count. If your ChatGPT desktop app is installed another way, the step can be missing. `pots instructions` prints the text whenever Setup has saved it, so you can paste it yourself either way.
 
-1. Check for `bridge_status`, `bridge_enqueue`, `bridge_receipt`, `bridge_cancel`, `bridge_lanes_status`, `bridge_lane_watch_lines` and `bridge_coordinator_heartbeat`; request named status first.
+1. Check for `bridge_status`, `bridge_enqueue`, `bridge_receipt`, `bridge_cancel`, `bridge_lanes_status`, `bridge_lane_state`, `bridge_lane_watch_lines` and `bridge_coordinator_heartbeat`; request named status first.
 2. If the tools are missing, compare these values with the client's local **STDIO** MCP settings: command = the Node.js program Setup used; arguments = `<install folder>\runtime\current\bridge.mjs` then `mcp`; environment `OMP_BRIDGE_STATE` = the **Assistant folder** and `OMP_BRIDGE_CONTROLLER` = the **Permission file** (set only for the one directing assistant). `pots install --details` lists the folder and the file.
 
 If local STDIO settings are unavailable, stop and use the client's official guide rather than editing application internals. Codex CLI/IDE reads the same `config.toml` block; keep write approval enabled.
@@ -31,7 +31,7 @@ Other supported local STDIO clients may be configured using values shown by Setu
 2. Choose local **STDIO** transport.
 3. Copy the command, argument and environment values from `pots install --details` (see the list under ChatGPT desktop above).
 4. Require approval for writes, save, and refresh that client's server.
-5. Check for `bridge_status`, `bridge_enqueue`, `bridge_receipt`, `bridge_cancel`, `bridge_lanes_status`, `bridge_lane_watch_lines` and `bridge_coordinator_heartbeat`; request status for the exact named connection.
+5. Check for `bridge_status`, `bridge_enqueue`, `bridge_receipt`, `bridge_cancel`, `bridge_lanes_status`, `bridge_lane_state`, `bridge_lane_watch_lines` and `bridge_coordinator_heartbeat`; request status for the exact named connection.
 
 A client that accepts only remote URLs cannot connect to this package. If it requires manual configuration, use its own instructions; Setup does not invent a GUI for it. A local shell client can use the [documented CLI](../README.md#manual-setup-optional); no assistant-specific integration is needed.
 

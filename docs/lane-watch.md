@@ -84,12 +84,12 @@ Per lane, in that lane's private `control` folder (the same folder as `lane-even
 | `RECOVER` | The watcher is about to recover the lane itself (written before it acts). The reader adds plain words after the line, for example `recovering by itself: asking it to continue (try 1 of 3)` | `action` (`continue`, `restart`), `count` (try number for this stall), `since` (when the stall began) |
 | `OWNERNEEDED` | The 3 tries are used up and the lane is still stalled; nothing more is done for this stall. Said once per stall | `action`, `count`, `since` |
 | `RESULT` | A group of result files is complete and has stopped changing | `prefix` (`-` for the bare names; the file-name prefix with unusual characters replaced and cut at 64 characters; it is your own file naming, so treat it as visible metadata), `files` |
-| `GONE` | The OMP process ended; always the last event of a run | `pid`, `reason` (`exit`, or `lost`), `code` (exit code, when known) |
+| `GONE` | The OMP process ended; always the last event of a run | `pid`, `reason` (`exit`, `closed` or `lost`), `code` (exit code, when known) |
 | `EXPIRED` | A queued task never started because its time ran out while the lane stayed busy (it is not retried). Tell the person: "A queued task was not started because the lane stayed busy until its time limit ran out. Queue it again when the lane is free." | `plan` (the task id) |
 | `ERROR` | The watcher could not read events or scan the result folder (once per episode), or an automatic recovery did not work (once per try) | `reason` (`read`, `scan`, `recover`) |
 | `STOP` | Watcher stopped (informational) | `pid` |
 
-`reason=lost` means the launcher window was killed without a clean exit. The coordinator-side reader notices the dead watcher and appends that one line itself, exactly once.
+`reason=lost` means the launcher window was killed without a clean exit while the lane was working or in any state other than idle. `reason=closed` means the same kind of end, but the lane was idle: nothing was running, so there is nothing to restore (the reader adds that in words after the line). The coordinator-side reader notices the dead watcher and appends that one line itself, exactly once.
 
 A short turn that starts and ends between two checks is reported as `BUSY` then `IDLE`. A turn end followed by new work inside the idle time is never reported at all.
 

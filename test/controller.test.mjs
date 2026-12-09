@@ -73,18 +73,18 @@ test('CLI and MCP share ownership; identical MCP IDs retry once; handoff fences 
   const waitingReceipt = { ...receipt, id: waiting.id, state: 'waiting', outcomes: [{ step: 0, submission: 'returned', terminalObservation: 'not_seen' }] };
   await f.store.save(waitingReceipt);
   const before = await snapshot(f.root);
-  assert.equal((await b('bridge_enqueue', args)).error, 'another controller owns this session');
-  assert.equal((await b('bridge_cancel', { id: args.id })).error, 'another controller owns this session');
-  assert.equal((await cli(['cancel', f.root, args.id], f.b)).err, 'another controller owns this session');
+  assert.match((await b('bridge_enqueue', args)).error, /different controller credential/);
+  assert.match((await b('bridge_cancel', { id: args.id })).error, /different controller credential/);
+  assert.match((await cli(['cancel', f.root, args.id], f.b)).err, /different controller credential/);
   const planFile = path.join(f.base, 'plan.json'); await writeJson(planFile, input(f.store));
-  assert.equal((await cli(['enqueue', f.configFile, planFile], f.b)).err, 'another controller owns this session');
+  assert.match((await cli(['enqueue', f.configFile, planFile], f.b)).err, /different controller credential/);
   assert.deepEqual(await snapshot(f.root), before);
   assert.equal((await cli(['controller-handoff', f.root, f.b, f.a])).code, 1);
   assert.equal((await cli(['controller-handoff', f.root, f.a, f.b])).code, 0);
   const after = await snapshot(f.root); delete before[`controller-${f.sessionId}.json`]; delete after[`controller-${f.sessionId}.json`];
   assert.deepEqual(after, before);
-  assert.equal((await a('bridge_cancel', { id: args.id })).error, 'another controller owns this session');
-  assert.equal((await a('bridge_enqueue', args)).error, 'another controller owns this session');
+  assert.match((await a('bridge_cancel', { id: args.id })).error, /different controller credential/);
+  assert.match((await a('bridge_enqueue', args)).error, /different controller credential/);
   assert.equal((await b('bridge_enqueue', args)).duplicate, true);
   assert.deepEqual(await f.store.receipt(args.id), receipt);
   assert.deepEqual(await f.store.receipt(waiting.id), waitingReceipt);
@@ -103,7 +103,7 @@ test('different named sessions admit independent controllers; read-only registry
   const id = crypto.randomUUID();
   assert.equal((await a('bridge_enqueue', { connection: 'alpha', id, prompt: 'synthetic' })).duplicate, false);
   assert.equal((await b('bridge_enqueue', { connection: 'beta', id, prompt: 'synthetic' })).duplicate, false);
-  assert.equal((await a('bridge_cancel', { connection: 'beta', id })).error, 'another controller owns this session');
+  assert.match((await a('bridge_cancel', { connection: 'beta', id })).error, /different controller credential/);
   assert.equal(await g.store.cancelled(id), false);
 });
 
@@ -166,7 +166,7 @@ test('concurrent processes: one acquisition, whole-write serialization, handoff 
   const handoffBlocked = await realCli(['controller-handoff', f.root, winner, loser], winner);
   assert.notEqual(handoffBlocked.code, 0); assert.match(handoffBlocked.stderr, /controller write busy/);
   assert.match(await realMcpWrite(f.root, winner, 'bridge_cancel', { id: value.id }), /controller write busy/);
-  assert.match(await realMcpWrite(f.root, loser, 'bridge_enqueue', { id: crypto.randomUUID(), prompt: 'must not be admitted' }), /another controller/);
+  assert.match(await realMcpWrite(f.root, loser, 'bridge_enqueue', { id: crypto.randomUUID(), prompt: 'must not be admitted' }), /different controller credential/);
   assert.deepEqual(await snapshot(f.root), stateBefore);
   held.child.stdin.write('finish\n'); assert.equal((await held.exit).code, 0);
   await handoffController(f.store, winner, loser);

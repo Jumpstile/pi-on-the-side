@@ -48,6 +48,18 @@ keeps its original ID and returns its existing state; it never resubmits that ID
 CLI `queue` always creates a fresh ID and is not an idempotent retry interface.
 Never turn an uncertain request into a fresh-ID duplicate.
 
+## Sending a task into a running lane without taking the controller
+
+Every lane that Setup connected is owned by one credential: the private file Setup made (the **Permission file** shown by `pots install --details`, `credentials\controller.json` in the install folder). The directing assistant's adapter and the adapter that connects new sessions use it. A status-only client needs no credential. So a coordinator that made its own credential with `controller-create` is refused (`controller-acquire` and `queue` say the lane is owned by a different credential), and the owner is deliberately never replaced automatically, because that would cut off the assistant that holds it.
+
+To queue a task from another program on this PC, share the owner's file instead of moving the owner:
+
+```powershell
+pots lane send <lane-name> "<task>"
+```
+
+It finds the install's own credential file itself, even when `OMP_BRIDGE_CONTROLLER` points at another file, and applies the same checks as `pots queue`. It exits with 3 and a warning when no OMP is running for the lane (the task waits). To use another command with that file, set `OMP_BRIDGE_CONTROLLER` to it. To move the owner for good, use `controller-handoff` above; every client still using the old file is then cut off. When a lane is owned by another credential, the message names the lane and gives these two ways forward.
+
 ## OMP commands for a lane (slash commands)
 
 A lane can be sent an OMP command that starts with a slash, such as `/compact`. A command is never placed in a plan, and plain text is never run as a command or sent to the model:

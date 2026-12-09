@@ -40,7 +40,7 @@ async function adapter(report, sync) {
   await rpc('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'fixture', version: '0' } });
   await server.handle(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }));
   const call = async (name, args) => { const reply = await rpc('tools/call', { name, arguments: args }); return { error: reply.result.isError === true, body: JSON.parse(reply.result.content[0].text) }; };
-  const names = async () => (await rpc('tools/list')).result.tools.find(tool => tool.name === 'bridge_enqueue').inputSchema.properties.connection.enum;
+  const names = async () => (await call('bridge_status', {})).body.connections.map(row => row.name);
   return { call, names };
 }
 const plan = () => crypto.randomUUID();
@@ -144,36 +144,28 @@ test('the adapter leaves a new session alone while pots install is working (it h
   await assert.rejects(fs.stat(lockFile), { code: 'ENOENT' }, 'the adapter leaves no lock behind');
 });
 
-test('one deleted saved session never breaks the others: status calls and new sessions carry on, and Setup removes only that connection', async t => {
+test('one deleted saved session never breaks the others: the first status call removes only that connection, and new sessions carry on', async t => {
   const w = await world(t, 3), report = await w.install();
   const sync = () => syncSessions({ connectionsFolder: report.connectionsFolder, credentialFile: report.credentialFile, env: w.deps.env, home: w.base, detect: w.deps.detect });
   const bridge = await adapter(report, sync);
   const dead = report.sessions[0], saved = w.saved.find(row => row.sessionId === dead.sessionId), alive = report.sessions.slice(1).map(row => row.name).sort();
   await fs.unlink(saved.file);
-  // Every status call still answers for the other two sessions, and names the one that cannot be used in plain words.
+  // The status call answers for the other two sessions and has already removed the dead connection (only its row).
   const lanes = (await bridge.call('bridge_lanes_status', {})).body;
   assert.deepEqual(lanes.lanes.map(row => row.connection).sort(), alive);
-  assert.deepEqual(lanes.unavailable.map(row => row.name), [dead.name]);
-  assert.match(lanes.unavailable[0].problem, /saved OMP session was deleted or changed.*pots install/);
-  const status = (await bridge.call('bridge_status', {})).body.connections;
-  assert.deepEqual(status.filter(row => row.plans).map(row => row.name).sort(), alive);
-  assert.match(status.find(row => row.name === dead.name).unavailable, /cannot be used/);
-  assert.deepEqual((await bridge.call('bridge_lane_watch_lines', {})).body.unavailable.map(row => row.name), [dead.name]);
-  // A call that names the dead connection itself gets a plain sentence with its name and the next step, not a technical error.
+  assert.equal(lanes.unavailable, undefined);
+  assert.deepEqual((await readConnections(report.connectionsFolder)).connections.map(row => row.name).sort(), alive);
+  assert.ok(await fs.stat(dead.stateFolder), 'the saved-state folder of the removed connection is untouched');
+  // A call that names the removed connection gets a plain sentence with the lanes that exist.
   const named = await bridge.call('bridge_status', { connection: dead.name });
   assert.equal(named.error, true);
-  assert.ok(named.body.error.includes(dead.name) && /pots status, then pots install/.test(named.body.error), named.body.error);
-  assert.ok(!/restart the adapter|ENOENT|unexpected error/.test(named.body.error), named.body.error);
-  // A session saved later is still connected by the adapter while the dead row is there.
+  assert.ok(named.body.error.includes(dead.name) && named.body.error.includes('Lanes now:'), named.body.error);
+  // A session saved later is still connected by the adapter.
   const later = await w.save('later');
-  assert.equal((await bridge.names()).length, 4);
+  assert.equal((await bridge.names()).length, 3);
   assert.ok((await readConnections(report.connectionsFolder)).connections.some(row => row.binding.sessionId === later.sessionId));
-  // Setup removes only the dead row and says so; the saved-state folder and the other sessions stay.
   const again = await w.install();
-  assert.match(again.summary.join(' '), /Removed one connection whose saved OMP session was deleted or changed/);
-  assert.deepEqual((await readConnections(report.connectionsFolder)).connections.map(row => row.name).sort(), [...alive, ...again.sessions.filter(row => row.sessionId === later.sessionId).map(row => row.name)].sort());
-  assert.ok(await fs.stat(dead.stateFolder), 'the saved-state folder of the removed connection is untouched');
-  assert.equal((await bridge.call('bridge_lanes_status', {})).body.unavailable, undefined);
+  assert.doesNotMatch(again.summary.join(' '), /Removed one connection/);
 });
 
 test('the shared assistant choices follow the same connection every time, not the order the sessions were found in', async t => {

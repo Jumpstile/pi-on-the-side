@@ -33,6 +33,10 @@
       "description": "Read bounded lane activity and queue attention state for the coordinator. Does not return task text and never reviews or replays unknown receipts."
     },
     {
+      "name": "bridge_lane_state",
+      "description": "Short answer for only the lanes you name: each lane's state, model, last plan result (with the reason when it did not complete) and the time of its last event, in plain words. Read-only; no task text."
+    },
+    {
       "name": "bridge_lane_watch_lines",
       "description": "Print only the lane watcher lines (IDLE, BUSY, RESULT, GONE, ERROR, EXPIRED) not shown before, for every registered lane. At most 100 lines come back per call; when \"more\" is true, more lines can be fetched, so call again. A lane named in \"unreadable\" never keeps \"more\" on, because calling again cannot help it. An ERROR line means the watcher could not read its files; check that lane locally. An EXPIRED line means a queued task was not started because its time ran out; tell the user to queue it again. An empty list means nothing changed. Reads local files only; no task text, no review or replay."
     },

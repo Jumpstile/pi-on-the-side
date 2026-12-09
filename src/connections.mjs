@@ -197,16 +197,26 @@ export async function closeFinishedConnections(rootArg,{write=writeJson}={}){
  });
 }
 // Removes only the registry rows that can no longer be read, never any saved session or project file. Returns their names.
-export async function dropUnavailableConnections(rootArg){
+// `onlyDeleted`: a row is dropped only when its saved session file is gone; one whose session file is still there is kept.
+export async function dropUnavailableConnections(rootArg,{onlyDeleted=false}={}){
  const root=path.resolve(rootArg),file=path.join(root,'connections.json');
  if(!await exists(file))return [];
  return locked(root,async()=>{
   const value=await readConnections(root,{tries:1}),keep=[],dropped=[];
   // One passing error (a scanner, or OMP writing the file just then) must not drop a working row: look twice before dropping.
   // A row whose controller file is a folder or link is kept: that is a plain, fixable problem, not a deleted session.
-  const check=row=>loadConnection(row).then(()=>true,e=>e?.message===CONTROLLER_RECORD_NOT_FILE);
+  const sessionThere=row=>fs.lstat(row.binding.sessionFile).then(()=>true,e=>e.code!=='ENOENT');
+  const check=row=>loadConnection(row).then(()=>true,async e=>e?.message===CONTROLLER_RECORD_NOT_FILE||(onlyDeleted&&await sessionThere(row)));
   for(const row of value.connections){let ok=await check(row);if(!ok){await sleep(100);ok=await check(row);}if(ok)keep.push(row);else dropped.push(row.name);}
   if(dropped.length){if(keep.length)await publish(root,value,{...value,connections:keep},writeJson,true);else{await backup(file);await fs.unlink(file);}}
   return dropped;
  });
+}
+// Loads the connections like loadConnections and also removes, on its own, the ones whose saved session was deleted, so a dead one stops showing up in every status call.
+// Returns the names it removed; those are not in `unavailable`.
+export async function loadConnectionsTidy(rootArg,registry,now=Date.now){
+ const loaded=await loadConnections(registry,now);
+ if(!loaded.unavailable.some(row=>!row.kept))return {...loaded,dropped:[]};
+ const dropped=await dropUnavailableConnections(rootArg,{onlyDeleted:true}).catch(()=>[]);
+ return {rows:loaded.rows,unavailable:loaded.unavailable.filter(row=>!dropped.includes(row.name)),dropped};
 }

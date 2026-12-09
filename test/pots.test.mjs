@@ -10,6 +10,7 @@ import { main } from '../src/cli.mjs';
 import { installationId, registerInstallation, uninstallDefaults, HelperFailure, REVIEW, reviewText } from '../src/uninstall.mjs';
 import { REPOSITORY, RELEASE_FILES } from '../src/update.mjs';
 import { zip } from '../src/zip.mjs';
+import { createCredential } from '../src/controller.mjs';
 
 // The pots command and the one-line installer. Fake release folders and fake gh only: no network, no GitHub, no real registry.
 const CHECKOUT = path.resolve(import.meta.dirname, '..');
@@ -462,18 +463,18 @@ test('the one-line installer takes the newest release (prereleases included), ch
   assert.deepEqual([...new Set((await fs.readFile(path.join(base, 'hosts.txt'), 'utf8')).split('\n').filter(Boolean))], ['github.com']);
 });
 
-test('pots status and pots install: a deleted saved session is named, then only its connection is removed', async t => {
+test('pots status removes, on its own, a connection whose saved session was deleted, and touches nothing else', async t => {
   const w = await world(t, 3), sessions = path.join(w.base, 'agent', 'sessions'), stateFolders = path.join(path.dirname(path.dirname(w.managed)), 'sessions');
   await fs.unlink(path.join(sessions, 's0.jsonl'));
-  const before = await w.pots(['status']);
-  assert.equal(before.code, 0);
-  assert.match(before.out, / 2 of 2 saved OMP sessions are connected\. One more connection cannot be used any more because the saved OMP session was deleted or changed \(project-0-[0-9a-f]{8}\)\..* Next: run pots install to remove the connections that cannot be used\.$/);
   const kept = await fs.readdir(stateFolders);
-  const fixed = await w.install(['--details']);
-  assert.equal(fixed, 0);
-  assert.match(w.out.join('\n'), /Removed one connection whose saved OMP session was deleted or changed \(project-0-[0-9a-f]{8}\)\. Your saved sessions and projects were not touched\./);
+  const first = await w.pots(['status']);
+  assert.equal(first.code, 0);
+  assert.match(first.out, / 2 of 2 saved OMP sessions are connected\. Removed one connection whose saved OMP session was deleted \(project-0-[0-9a-f]{8}\); nothing else was touched\./);
+  assert.doesNotMatch(first.out, /cannot be used any more|pots install to remove/);
   assert.deepEqual(await fs.readdir(stateFolders), kept, 'no saved-state folder was removed');
   assert.match((await w.pots(['status'])).out, / 2 of 2 saved OMP sessions are connected\. Assistants set up: none\. Nothing else to do\.$/);
+  assert.equal(await w.install(['--details']), 0);
+  assert.doesNotMatch(w.out.join('\n'), /Removed one connection/);
 });
 
 test('pots status names a controller folder plainly, and the next install keeps that connection', async t => {
@@ -634,4 +635,29 @@ test('pots status says in plain words that a queued task never started, and name
   await store.save({ version: 1, id, sessionId: store.config.sessionId, state: 'expired', reason: 'expired_before_submission', nextStep: 0, updatedAt: Date.now(), outcomes: [], taskSuccess: 'unverified', automaticReplay: false });
   const out = (await w.pots(['status'])).out;
   assert.ok(out.includes('A queued task was not started because the lane stayed busy until its time limit ran out. Queue it again when the lane is free. (' + id + ')'), out);
+});
+
+test('pots lane send queues into a lane by name with the install credential even when another credential is set; pots queue with that other credential says who owns the lane and what to do', async t => {
+  const w = await world(t, 2), root = path.dirname(path.dirname(w.managed));
+  const { connections } = JSON.parse(await fs.readFile(path.join(root, 'connections', 'connections.json'), 'utf8')), [lane] = connections;
+  const foreign = path.join(w.base, 'coordinator-controller.json');
+  await createCredential(foreign);
+  const sent = await w.pots(['lane', 'send', lane.name, 'finish the report'], { controllerFile: foreign });
+  assert.equal(sent.code, 3, 'queued, but no OMP is running for it here: the exit code says so');
+  assert.match(sent.out, new RegExp(`^Queued task [0-9a-f-]{36} for lane ${lane.name}\\.$`));
+  assert.equal((await fs.readdir(path.join(lane.root, 'plans'))).length, 1);
+  const refused = await w.pots(['queue', lane.root, 'finish the report'], { controllerFile: foreign });
+  assert.equal(refused.code, 1);
+  assert.match(refused.err, /owned by a different controller credential.*Permission file.*pots lane send <lane-name>.*controller-handoff/);
+  assert.equal((await fs.readdir(path.join(lane.root, 'plans'))).length, 1, 'the refused task was not queued');
+  assert.match((await w.pots(['lane', 'send', 'nolane', 'x'])).err, /There is no lane called nolane/);
+});
+
+test('pots lane state prints one short line per lane named, and says so for a name that is not on the list', async t => {
+  const w = await world(t, 2), root = path.dirname(path.dirname(w.managed));
+  const { connections } = JSON.parse(await fs.readFile(path.join(root, 'connections', 'connections.json'), 'utf8')), [a, b] = connections.map(row => row.name);
+  const shown = await w.pots(['lane', 'state', a, 'nolane']);
+  assert.equal(shown.code, 0);
+  assert.deepEqual(shown.out.split('\n'), [`${a}: idle; model unknown; last plan none; last event none`, 'nolane: not on the lane list']);
+  assert.ok(!shown.out.includes(b), 'only the lanes named are shown');
 });

@@ -19,7 +19,13 @@ export const CONTROLLER_ERRORS = ['controller credential required', 'invalid con
   'controller write busy; offline review required if interrupted', CONTROLLER_EXISTS, CREDENTIAL_MISSING, CREDENTIAL_NOT_FILE, CREDENTIAL_LINKED_FOLDER, CREDENTIAL_UNREADABLE, CONTROLLER_RECORD_NOT_FILE];
 // What a person is shown for the two credential errors (the short values above stay as they are for the MCP adapter and tests).
 const CREDENTIAL_NEXT = 'Next: set OMP_BRIDGE_CONTROLLER to the full path of the credential file, or make one with controller-create and attach it with controller-acquire.';
+// Another credential owns the session: who that normally is, and the two ways forward. Nothing here takes the controller from its owner.
+export const ownedElsewhereText = lane => `${lane ? 'Lane ' + lane + ' is' : 'This lane is'} owned by a different controller credential than the one used, so nothing was changed. ` +
+  'A lane that Setup connected is owned by the credential file Setup made (the "Permission file" shown by pots install --details; credentials\\controller.json in the install folder), which the directing assistant and the status tool already use. ' +
+  'Next: to share it, queue with pots lane send <lane-name> "<task>", or point OMP_BRIDGE_CONTROLLER at that file; the owner stays the same. ' +
+  'To move it to another credential, use controller-handoff <state-folder> <current-credential-file> <new-credential-file>; that cuts off every client still using the old file, so do it only when you mean to.';
 const CONTROLLER_TEXT = {
+  'another controller owns this session': ownedElsewhereText(),
   'controller credential required': 'No controller credential file was given, so nothing was changed. ' + CREDENTIAL_NEXT,
   'invalid controller credential': 'The controller credential file path or contents are not valid, so nothing was changed. ' + CREDENTIAL_NEXT,
 };
