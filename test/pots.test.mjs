@@ -660,3 +660,14 @@ test('pots lane state prints one short line per lane named, and says so for a na
   assert.deepEqual(shown.out.split('\n'), [`${a}: idle; model unknown; last plan none; last event none`, 'nolane: not on the lane list']);
   assert.ok(!shown.out.includes(b), 'only the lanes named are shown');
 });
+
+test('pots lane state shows the advisor model that really answered, and nothing when the lane has no advisor record', async t => {
+  const w = await world(t, 2), root = path.dirname(path.dirname(w.managed));
+  const { connections } = JSON.parse(await fs.readFile(path.join(root, 'connections', 'connections.json'), 'utf8')), [a, b] = connections.map(row => row.name);
+  const folder = path.join(w.base, 'agent', 'sessions', 's0');
+  await fs.mkdir(folder);
+  const reply = (provider, model) => JSON.stringify({ type: 'message', message: { role: 'assistant', provider, model, content: [] } }) + '\n';
+  await fs.writeFile(path.join(folder, '__advisor.haiku-advisor.jsonl'), reply('anthropic', 'claude-haiku-5-5'));
+  const shown = await w.pots(['lane', 'state', a, b]);
+  assert.deepEqual(shown.out.split('\n'), [`${a}: idle; model unknown; last plan none; last event none; advisor anthropic/claude-haiku-5-5`, `${b}: idle; model unknown; last plan none; last event none`]);
+});

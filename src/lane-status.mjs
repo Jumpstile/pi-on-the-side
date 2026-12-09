@@ -120,6 +120,22 @@ export async function readSessionTail(file, { since } = {}) {
   return turn !== undefined ? turn : since === undefined ? null : { kind: 'inactive', at: since };
 }
 
+// The model the lane's advisor actually answered with, as provider/model, from its newest __advisor*.jsonl next to the lane's session file. null when there is no such record yet.
+export async function advisorModelUsed(sessionFile) {
+  if (typeof sessionFile !== 'string' || !sessionFile.endsWith('.jsonl')) return null;
+  try {
+    const folder = sessionFile.slice(0, -6), files = [];
+    for (const name of await fs.readdir(folder)) if (/^__advisor(\..+)?\.jsonl$/.test(name)) files.push({ file: path.join(folder, name), time: (await fs.stat(path.join(folder, name))).mtimeMs });
+    files.sort((a, b) => b.time - a.time);
+    return await scanSessionTail(files[0]?.file, lines => {
+      for (let i = lines.length - 1; i >= 0; i--) {
+        let message; try { message = JSON.parse(lines[i])?.message; } catch { continue; }
+        if (message?.role === 'assistant' && typeof message.provider === 'string' && typeof message.model === 'string') return `${message.provider}/${message.model}`.slice(0, 120);
+      }
+    }) ?? null;
+  } catch { return null; }
+}
+
 export async function hasSavedUserTurn(file, text, since) {
   return (await scanSessionTail(file, lines => {
     for (let i = lines.length - 1; i >= 0; i--) {
@@ -430,13 +446,16 @@ export async function lanesStatus(connections, { internal = false } = {}) {
 export async function laneBriefs(connections, names) {
   const { lanes } = await lanesStatus(connections.filter(row => names.includes(row.name)));
   const found = new Map(lanes.map(row => [row.connection, row]));
-  return names.map(name => {
+  const sessions = new Map(connections.map(row => [row.name, row.loaded?.launch?.sessionFile]));
+  return Promise.all(names.map(async name => {
     const row = found.get(name);
     if (!row) return { lane: name, state: 'not on the lane list' };
+    const advisor = await advisorModelUsed(sessions.get(name));
     const state = row.status === 'unknown' ? 'unreadable' : row.stopped ? 'stopped: a task was running and no bridge is running it' : row.status === 'gone' ? 'lost: OMP ended while working' : row.notice?.text ?? row.status;
     return { lane: name, state, model: row.model.actual, lastPlan: row.lastPlanState ? row.lastPlanState + (row.lastPlanReason ? ` (${row.lastPlanReason})` : '') : 'none',
-      lastEvent: row.lastEventTime ? new Date(row.lastEventTime).toISOString() : null };
-  });
+      lastEvent: row.lastEventTime ? new Date(row.lastEventTime).toISOString() : null,
+      ...(advisor ? { advisor } : {}) };
+  }));
 }
 
 // Queued tasks that never started because their time ran out (receipt: expired, expired_before_submission) in the last 7 days.

@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.18
+
+- `pots lane state <name>` now also shows which model the lane's advisor actually answered with, once the lane has an advisor record.
+
 ## 1.0.17
 
 - Claude Code and Codex installed with npm on Windows are now found and used (the `.cmd` command), and a plain script with no extension is never picked.
