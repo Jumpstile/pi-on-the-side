@@ -18,7 +18,7 @@ After the install, `pots` is a real command, like `omp`:
 
 - `pots install` - install again or repair, and connect saved OMP sessions that are not connected yet.
 - `pots upgrade` - get the newest version, then finish its setup for you (connections, the wake-up watchdog and, when wake-ups are on, the self-test). An open lane stays on the version it started with. If the new version cannot start, the upgrade keeps the old one. If finishing setup fails after the switch, the new version stays active and `pots upgrade` tells you to run `pots install` again.
-- `pots doctor` - checks in plain words that an assistant is woken when a lane finishes, and times a test. Anything that is not working is named, with the next step.
+- `pots doctor` - checks in plain words that an assistant is woken when a lane finishes, and times a test. It also says when OMP's advisor list stops your advisor choice from working (`pots doctor --fix-advisor` shows the fix). Anything that is not working is named, with the next step.
 - `pots status` - the version, where it is installed, how many sessions are connected, which assistants are set up and whether wake-ups work (`pots status --details` says more).
 - `pots lane new <name> --task <file>` - starts a new lane on a task, in its own folder, with your models and lane rules. See [Starting a lane](lane-starter.md).
 - `pots lane list` - shows every lane as running or finished, and the lanes you can bring back.

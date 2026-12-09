@@ -32,7 +32,7 @@ async function world(t, count = 2) {
     remove: async id => rows.delete(id), list: async () => [...rows.values()].map(row => row.root) };
   const permissions = { protect: async () => {}, verify: async () => {}, verifyTree: async () => {} };
   const deps = { platform: 'win32', env: { PI_CODING_AGENT_DIR: agent, LOCALAPPDATA: base, PATH: apps }, home: base, nodeVersion: process.versions.node, nodeExecutable: process.execPath,
-    locate: async () => process.execPath, detect: async () => 'omp/18.8.6', startCheck: async () => {}, which: async () => null, openSessions: async () => 0,
+    locate: async () => process.execPath, ompRun: async () => ({ code: 1, stdout: '', stderr: '' }), detect: async () => 'omp/18.8.6', startCheck: async () => {}, which: async () => null, openSessions: async () => 0,
     ownNode: undefined, modelRoles: undefined,
     permissions, tasks: undefined, selfTest: undefined, reinstall: async () => ({ ok: true, text: '' }), registerUninstall: (root, options) => registerInstallation(root, { ...options, registry }),
     uninstallDeps: { ...uninstallDefaults, platform: 'win32', registry, processes: async () => [], permissions, integration: { read: async () => null, remove: async () => {} }, audit: async () => [], tasks: { query: async () => null, remove: async () => 'absent' } },
@@ -670,4 +670,27 @@ test('pots lane state shows the advisor model that really answered, and nothing 
   await fs.writeFile(path.join(folder, '__advisor.haiku-advisor.jsonl'), reply('anthropic', 'claude-haiku-5-5'));
   const shown = await w.pots(['lane', 'state', a, b]);
   assert.deepEqual(shown.out.split('\n'), [`${a}: idle; model unknown; last plan none; last event none; advisor anthropic/claude-haiku-5-5`, `${b}: idle; model unknown; last plan none; last event none`]);
+});
+
+test('pots doctor shows the advisor row without changing its exit code, and says nothing without an advisor list', async t => {
+  const w = await world(t, 1), passing = { tasks: noTask, selfTest: async () => ({ pass: true, text: 'Wake-up self-test: PASS.' }) };
+  const roles = { code: 0, stdout: JSON.stringify({ key: 'modelRoles', value: { advisor: 'test/advisor-b' } }), stderr: '' };
+  const ompRun = async (exe, args) => args[1] === 'path' ? { code: 0, stdout: path.join(w.base, 'agent') + '\n', stderr: '' } : roles;
+  assert.doesNotMatch((await w.pots(['doctor'], { ...passing, ompRun })).out, /WATCHDOG/);
+  await fs.writeFile(path.join(w.base, 'agent', 'WATCHDOG.yml'), 'advisors:\n  - name: Main advisor\n    enabled: true\n    model: test/advisor-a\n');
+  const shown = await w.pots(['doctor'], { ...passing, ompRun });
+  assert.equal(shown.code, 0, shown.out);
+  assert.match(shown.out, /^NOT WORKING: OMP's advisor list \(WATCHDOG\.yml\) makes the advisor "Main advisor" always use test\/advisor-a, so OMP's advisor setting \(test\/advisor-b\)/m);
+});
+
+test('pots lane state points at pots doctor --fix-advisor when OMP used another advisor model than the one chosen', async t => {
+  const w = await world(t, 1), root = path.dirname(path.dirname(w.managed));
+  const { connections } = JSON.parse(await fs.readFile(path.join(root, 'connections', 'connections.json'), 'utf8')), lane = connections[0];
+  const start = path.join(path.dirname(path.dirname(lane.root)), 'lane-starter', 'lanes', path.basename(lane.root));
+  await fs.mkdir(start, { recursive: true });
+  await fs.writeFile(path.join(start, 'record.json'), JSON.stringify({ version: 1, finishLine: 'LANE-FINISHED', followUps: 2, advisor: { mode: 'on', chosen: 'test/advisor-a' } }));
+  const folder = path.join(w.base, 'agent', 'sessions', 's0'); await fs.mkdir(folder);
+  await fs.writeFile(path.join(folder, '__advisor.haiku-advisor.jsonl'), JSON.stringify({ type: 'message', message: { role: 'assistant', provider: 'anthropic', model: 'claude-haiku-5-5', content: [] } }) + '\n');
+  const shown = await w.pots(['lane', 'state', lane.name]);
+  assert.match(shown.out, /\(you chose test\/advisor-a; OMP used another model\)[^\n]* Next: run pots doctor --fix-advisor to see why\.$/);
 });

@@ -9,6 +9,7 @@ import { connectNewSession, discoverSessions, inside } from './autosetup.mjs';
 import { exists, locateOmp } from './setup.mjs';
 import { readDiagnostic, startLaneTask } from './lane-status.mjs';
 import { ADVISOR_FINISH_LINE, readStarterRecord, starterFolder } from './lane-advisor.mjs';
+import { pinnedAdvisor } from './advisor-roster.mjs';
 
 // `pots lane new` (docs/lane-starter.md): checks everything, makes the lane's folder, creates and binds an OMP session, saves the lane's
 // starter record, opens the lane's window and sends the first task. Nothing is written until every check has passed, and a failure undoes only what this run made.
@@ -101,7 +102,7 @@ async function createStarterFiles(root, found, deps) {
 export const writeStarterSettings = (root, settings) => writeJson(folders(root).settingsFile, settings);
 
 // ---- Models --------------------------------------------------------------------------------------------------------------
-const defaultRun = (executable, args, { cwd, input, timeout = 20000 } = {}) => new Promise((resolve, reject) => {
+export const defaultRun = (executable, args, { cwd, input, timeout = 20000 } = {}) => new Promise((resolve, reject) => {
   const child = spawn(executable, args, { cwd, windowsHide: true, shell: false, env: withoutControllerSecret(process.env), stdio: ['pipe', 'pipe', 'pipe'] });
   const out = [], err = []; let size = 0, finished = false;
   const done = (fn, value) => { if (finished) return; finished = true; clearTimeout(timer); fn(value); };
@@ -222,8 +223,13 @@ export async function newLane(argv, deps, host) {
     const limitWords = limitFlags.length ? limitFlags.filter((_, i) => i % 2 === 0).map((flag, i) => `${flag} ${limitFlags[2 * i + 1]}`).join(', ') : 'none';
     const followUps = settings.advisorFollowUps;
     const shownAdvisor = chosen.advisor.mode === 'on' ? chosen.advisor.chosen : 'off';
+    const pinNote = async () => {
+      // One line, never blocking: OMP's advisor list pins another model than the one chosen here. Anything unreadable gives no line.
+      const pinned = chosen.advisor.mode === 'on' ? await pinnedAdvisor({ env, home: deps.home, run, executable: omp }).catch(() => null) : null;
+      return pinned && pinned.model !== chosen.advisor.chosen ? [`Note: OMP's advisor list pins the advisor "${pinned.name}" to ${pinned.model}, so OMP may use that model instead. Next: run pots doctor --fix-advisor to see the change.`] : [];
+    };
     if (flags.dryRun) {
-      deps.stdout(['Dry run: nothing was created and no model was called.', `Lane ${flags.name} would start in ${work} (${source ? `a copy of ${source}` : 'empty'}).`, `  Writer:  ${chosen.writer}`, `  Advisor: ${shownAdvisor}`, `  Limits:  ${limitWords}`,
+      deps.stdout(['Dry run: nothing was created and no model was called.', `Lane ${flags.name} would start in ${work} (${source ? `a copy of ${source}` : 'empty'}).`, `  Writer:  ${chosen.writer}`, `  Advisor: ${shownAdvisor}`, ...await pinNote(), `  Limits:  ${limitWords}`,
         `Starting it makes one short model call on ${chosen.writer} to create the session, then sends your task.`].join('\n'));
       return 0;
     }
@@ -260,7 +266,7 @@ export async function newLane(argv, deps, host) {
     const started = await (deps.laneStartTask ?? startLaneTask)({ store, model: chosen.writer, enqueue: () => host.queue(store, first), env: host.writeEnv,
       tries: deps.modelTries, retryDelayMs: deps.modelRetryMs, modelWaitMs: deps.modelWaitMs, modelPollMs: deps.modelPollMs });
     if (!started.started) { deps.stderr(`Lane ${flags.name} was set up and its window opened, but OMP did not confirm the writer model ${chosen.writer}, so the task was not sent. Next: when the window shows OMP waiting, send it with: pots lane send ${flags.name} "${first}"`); return 1; }
-    deps.stdout([`Lane ${flags.name} started and is working on your task.`, `  Folder:  ${work}`, `  Writer:  ${chosen.writer}`, `  Advisor: ${shownAdvisor}`,
+    deps.stdout([`Lane ${flags.name} started and is working on your task.`, `  Folder:  ${work}`, `  Writer:  ${chosen.writer}`, `  Advisor: ${shownAdvisor}`, ...await pinNote(),
       ...(flags.details ? [`  State folder: ${row.stateFolder}`, `  Session file: ${sessionFile}`, `  Rules sent:   ${path.join(starterFolder(row.stateFolder), 'rules.md')}`, `  OMP arguments: ${(await starterArgs(row.stateFolder)).join(' ')}`] : []),
       ...(savedFolder ? [`  Saved ${lanesFolder} as your lanes folder for next time.`] : []), `Watch it with: pots lane state ${flags.name}`].join('\n'));
     return 0;

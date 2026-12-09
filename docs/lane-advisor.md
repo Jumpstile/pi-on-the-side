@@ -74,6 +74,43 @@ The assistant tool `bridge_lane_state` gives the same facts. When there is somet
 
 Which advisor OMP runs is set in OMP, not here. In OMP, `advisor:` in `config.yml` turns the advisor on. The `advisor` entry under `modelRoles:` sets the default advisor model. A roster file `WATCHDOG.yml` (in your OMP agent folder, or in a project) can list named advisors. An entry there with its own `model:` line uses that model and ignores the role. An entry with no `model:` line uses the role. (Same note: read from OMP, not yet confirmed by a test run.) For one lane, `pots lane new` gives OMP a small settings file with `--config`; if OMP picks the advisor from a roster entry first, that file cannot change it, and the line above says so.
 
+`pots doctor` checks OMP's own advisor list and says when an entry there pins a model, and `pots doctor --fix-advisor` can remove that one line for you (see below).
+
+## Letting your advisor choice apply: pots doctor --fix-advisor
+
+OMP can keep a list of named advisors in a file called `WATCHDOG.yml` in its agent folder. An advisor in that list that is turned on and has its own `model:` line always uses that model. OMP's advisor setting is then not used, and neither is the advisor you choose with `pots lane new --advisor`. (Read from how OMP 19.4.9 works; not yet confirmed by a test run.)
+
+`pots doctor` shows a line about this when the file is there.
+
+To fix it:
+
+    pots doctor --fix-advisor
+
+This only looks. It prints the file, the advisor's name, and the one line it would remove, for example (made-up names):
+
+    OMP's advisor list pins the advisor "Main advisor" to test/advisor-a.
+    ...
+    This line would be removed (line 13):
+        model: test/advisor-a
+
+To make the change:
+
+    pots doctor --fix-advisor --yes
+
+What it does, and nothing more:
+
+- It saves a copy of the file next to it, named `WATCHDOG.yml.pots-backup-<date and time>`. That copy is never deleted by Pi on the Side, also not by `pots uninstall`.
+- It removes that one `model:` line. The advisor keeps its name, its notes record and every other setting. Line endings and comments stay as they are.
+- It reads the file back to check the change.
+
+The change applies when a lane or an OMP session starts or is restored. To undo it, copy the saved file back over `WATCHDOG.yml`.
+
+It changes nothing, and says why, when the file is larger than 64 KB, is a link, is read-only, uses a layout it does not read, when two turned-on advisors each name a model, or when both `WATCHDOG.yml` and `WATCHDOG.yaml` are there. It opens only that one file. It never opens OMP's `config.yml` or any login file: it asks OMP for its advisor setting with `omp config get modelRoles --json`.
+
+It does not look at an advisor list inside a project (`WATCHDOG.yml` or `.omp\WATCHDOG.yml` in the project folder or a folder above it). If a project has one, OMP uses it first for an advisor with the same name; edit that file yourself.
+
+It cannot be run from inside a lane, and no assistant tool can run it.
+
 ## When something is off or missing
 
 - **Advisor off:** the line says `advisor off` for a lane started with `--no-advisor`. For any other lane, the `advisor ...` part is left out when there is no advisor record.
@@ -92,10 +129,10 @@ Which advisor OMP runs is set in OMP, not here. In OMP, `advisor:` in `config.ym
 - **What you see:** `advisor <model> (you chose <other model>; OMP used another model)`, or, for a lane started another way, a model that is not the one in your OMP settings.
 - **Why:** OMP used a different advisor than the one asked for. One possible reason is OMP's own named advisor list, `WATCHDOG.yml`: an enabled entry there with its own `model:` line is used before the `advisor` setting. Another is OMP's fallback when the chosen model fails. This is read from how OMP 19.4.9 behaves, it has not been confirmed by a live run, and it is not guaranteed for every OMP version.
 - **What to do:**
-  1. Print where OMP's agent folder is: `if ($env:PI_CODING_AGENT_DIR) { $env:PI_CODING_AGENT_DIR } else { Join-Path $HOME '.omp\agent' }`
-  2. Open `WATCHDOG.yml` in that folder yourself (and the same file in your project, if there is one).
-  3. If an enabled entry has a `model:` line, removing that line, or disabling the entry, lets the advisor setting apply. Start a new lane to see it.
-  4. Do this in OMP. Pi on the Side never reads or edits OMP's files.
+  1. Run `pots doctor --fix-advisor`. It changes nothing. It says whether OMP's advisor list pins a model, and shows the one line it would remove.
+  2. If that is what you want, run `pots doctor --fix-advisor --yes`. It saves a copy of the file next to it first, removes only that line, and says where the copy is.
+  3. Start a new lane (or restore one) to see the change. A lane that is already running keeps its advisor.
+  4. If it says `Nothing was changed`, it names the reason. Open the file it names yourself: removing the `model:` line of the turned-on entry, or turning the entry off with `enabled: false`, lets the advisor setting apply. Do this in OMP's folder, not in your project.
 
 ### There is no advisor part at all
 

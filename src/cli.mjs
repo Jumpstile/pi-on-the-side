@@ -8,7 +8,8 @@ import { spawn } from 'node:child_process';
 import { config, initialize, isStaleLock, planStepText, readJson, Store, plain, unlinkRetry, writeJson, QUEUE_LIMIT_MS } from './control.mjs';
 import { hasSavedUserTurn, LANE_ERRORS, laneBriefs, laneSessionRunning, lanesStatus, NOT_RUNNING_NOTE, NOT_RUNNING_WARNING, planBusy, readDiagnostic, requireModelProven, startLaneTask, switchModel, unstartedPlans, UNSTARTED_TEXT } from './lane-status.mjs';
 import { advisorStateFor, advisorStep, readAdvisorState, readAdvisorView, readStarterRecord, writeAdvisorState } from './lane-advisor.mjs';
-import { followUpText, newLane, starterArgs } from './lane-new.mjs';
+import { followUpText, newLane, starterArgs, defaultRun } from './lane-new.mjs';
+import { advisorRows, applyFix, checkAdvisor, previewText, ROSTER_MESSAGES } from './advisor-roster.mjs';
 import { validateSavedSession } from './transcript.mjs';
 import { detectHost } from './host.mjs';
 import { CANCEL_NOTE, CHECKOUT, diagnostic, exists, FIXED, loadSetup, locateOmp, MESSAGES, nodeSupported, OWNER_ONLY,
@@ -27,7 +28,7 @@ import { execFile } from 'node:child_process';
 const COMMANDS = 'Pi on the Side! commands:\n' +
   '  pots install     install or repair it and connect your saved OMP sessions (--no-coordinator-wakeups turns wake-ups off, --coordinator-wakeups on again)\n' +
   '  pots upgrade     get the newest version\n' +
-  '  pots doctor      check that your assistant is woken when a lane finishes\n' +
+  '  pots doctor      check wake-ups and OMP\'s advisor list (--fix-advisor to fix it)\n' +
   '  pots status      show what is installed and connected\n' +
   '  pots lane new <name> --task <file>  start a new lane on a task in its own folder, with your writer model, advisor and lane rules (see docs/lane-starter.md; --dry-run shows what it would do)\n' +
   '  pots lane restore <name>  continue a lane that a restart or crash stopped, or put a closed lane back and continue it (it keeps the limits the lane was started with; limits typed here replace them)\n' +
@@ -235,12 +236,28 @@ async function instructions(deps) {
   deps.stdout(text.trimEnd());
   return 0;
 }
+// OMP's advisor list (docs/lane-advisor.md): what the check and the fix need. The check never changes the exit code of pots doctor.
+const rosterDeps = async deps => ({ env: deps.env ?? process.env, home: deps.home, run: deps.ompRun, executable: await Promise.resolve().then(() => deps.locate()).catch(() => null), now: deps.now });
+async function advisorRowsSafe(deps, root) {
+  try { return advisorRows(await checkAdvisor(await rosterDeps(deps))); }
+  catch (error) { await logProblem(root, 'The advisor list check failed: ' + (error?.message ?? error), deps.now); return []; }
+}
+// `pots doctor --fix-advisor` shows the change; with --yes it makes it. Exit 1 when the file cannot be checked or changed safely.
+async function fixAdvisor(deps, apply) {
+  if (apply && insideLane(writeOf(deps))) { deps.stderr(ROSTER_MESSAGES.INSIDE_LANE); return 1; }
+  const found = await checkAdvisor(await rosterDeps(deps));
+  if (!apply) { deps.stdout(previewText(found)); return found.state === 'none' || found.state === 'no-pin' || found.fixable ? 0 : 1; }
+  const done = await applyFix(await rosterDeps(deps), found);
+  deps.stdout(done.text);
+  return done.code;
+}
 // `pots doctor`: every part of the wake-up path in plain words, then the throwaway-lane self-test. Exit 1 when anything is not working.
 async function doctor(deps) {
   const root = installRoot(deps), rows = await resumeHealth({ root, tasks: deps.tasks, env: deps.env });
   // The assistant apps are listed with the wake-up rows. An old copy or a missing connection is a problem; a restart note is not (it never changes the exit code).
   const lines = await appLines(deps, root);
-  deps.stdout(healthText([...rows, ...lines.map(row => ({ ok: !row.action, text: row.text + (row.why ? ` Why: ${row.why}.` : '') }))]).join('\n'));
+  const advisor = await advisorRowsSafe(deps, root);
+  deps.stdout(healthText([...rows, ...lines.map(row => ({ ok: !row.action, text: row.text + (row.why ? ` Why: ${row.why}.` : '') })), ...advisor]).join('\n'));
   const problem = lines.some(row => row.problem);
   if (rows.some(row => row.key === 'off' || row.key === 'off-old' || row.key === 'cloud-only')) return rows.every(row => row.ok) && !problem ? 0 : 1; // switched off on purpose: nothing to test
   const result = await deps.selfTest({ installRoot: root, laneWatch: { pollSeconds: WATCH_DEFAULTS.pollMs / 1000, idleSeconds: WATCH_DEFAULTS.idleMs / 1000 } });
@@ -333,6 +350,7 @@ const DEFAULTS = {
   stdout: text => process.stdout.write(text + '\n'),
   stderr: text => process.stderr.write(text + '\n'),
   locate: () => locateOmp(process.env),
+  ompRun: defaultRun,
   detect: executable => detectHost(executable),
   launch: launchForeground,
   watch: startLaneWatch,
@@ -632,7 +650,11 @@ async function dispatch(argv, deps) {
   if (command === 'install' && only(['--details', '--coordinator-wakeups', '--no-coordinator-wakeups'])) return install(flags, deps);
   if (command === 'instructions' && !flags.length) return instructions(deps);
   if (command === 'upgrade' && only(['--details'])) return upgrade(flags, deps);
-  if (command === 'doctor' && !flags.length) return doctor(deps);
+  if (command === 'doctor') {
+    if (!flags.length) return doctor(deps);
+    if (flags.includes('--fix-advisor') && only(['--fix-advisor', '--yes'])) return fixAdvisor(deps, flags.includes('--yes'));
+    deps.stderr(ROSTER_MESSAGES.USAGE); return 2;
+  }
   if (command === 'status' && !flags.filter(flag => flag !== '--details').length && flags.length <= 1) return status(flags, deps);
   if (command === 'uninstall' && only(['--details', '--all', '--confirm-offline']) && (flags.includes('--all') || !flags.includes('--confirm-offline'))) return removeAll(deps, flags);
   if (command === 'lane' && target === 'list' && argv.length === 2) {
@@ -654,7 +676,7 @@ async function dispatch(argv, deps) {
     const registry = path.join(installRoot(deps), 'connections'), names = [...new Set(argv.slice(2))];
     const saved = (await exists(path.join(registry, 'connections.json'))) ? (await readConnections(registry)).connections : [];
     const { rows } = await loadConnections({ connections: saved.filter(row => names.includes(row.name)) }, deps.now);
-    for (const lane of await laneBriefs(rows, names)) deps.stdout(lane.model === undefined ? `${lane.lane}: ${lane.state}` : `${lane.lane}: ${lane.state}; model ${lane.model ?? 'unknown'}; last plan ${lane.lastPlan}; last event ${lane.lastEvent ?? 'none'}${lane.advisor ? `; ${lane.advisor}` : ''}`);
+    for (const lane of await laneBriefs(rows, names)) deps.stdout(lane.model === undefined ? `${lane.lane}: ${lane.state}` : `${lane.lane}: ${lane.state}; model ${lane.model ?? 'unknown'}; last plan ${lane.lastPlan}; last event ${lane.lastEvent ?? 'none'}${lane.advisor ? `; ${lane.advisor}${lane.advisor.includes('OMP used another model') ? ' Next: run pots doctor --fix-advisor to see why.' : ''}` : ''}`);
     return 0;
   }
   // Queues one task into a running lane by its name.

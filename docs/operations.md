@@ -103,6 +103,10 @@ To get a held lane moving again, run a switch that OMP proves: `node bin/bridge.
 
 Every command the bridge sends gets a receipt. `done` with `confirmed: true` means OMP itself showed the result (a new model, a finished compaction, a cleared conversation). `done` with `confirmed: false` means OMP took the command but offers no way to check the result. Anything else is not a success.
 
+## When the advisor is not the model you chose
+
+`pots lane state <name>` says `OMP used another model` when the advisor that answered is not the one you chose. The usual reason is OMP's own advisor list. Run `pots doctor --fix-advisor` to see it, and `pots doctor --fix-advisor --yes` to remove the one line that pins the model. See [Letting your advisor choice apply](lane-advisor.md#letting-your-advisor-choice-apply-pots-doctor---fix-advisor).
+
 ## Sending OMP commands to a lane
 
 `pots lane command <lane-name> "/compact"` (or the `bridge_command` tool) saves an OMP command for a lane at once, even while the lane is busy, and the lane runs saved commands one at a time in the order they were sent. `/compact`, `/handoff` and `/clear` wait for the current task to end; small settings such as `/effort` may run at once. `pots lane command-status <lane-name>` shows each command as waiting, running, done, refused, failed, cancelled or timed out with a short reason; `pots lane list` shows the first one that is running or waiting. A command nobody picks up within 5 minutes, or that waits more than 24 hours (5 minutes for a model change), is timed out and never runs later; a command the lane took before an OMP restart reads failed and is never sent again. Typing a command into the lane window is off until `pots lane command-typing <lane-name> prove --other-model <model>` has passed on a scratch lane and `on` is run for the lane; the steps and limits are in [controllers](controllers.md#omp-commands-for-a-lane-slash-commands).

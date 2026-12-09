@@ -173,7 +173,7 @@ Examples:
     pots lane new docs-fix --task D:\Tasks\fix-readme.md --advisor test/advisor-b
     pots lane new docs-fix --task D:\Tasks\fix-readme.md --no-advisor
 
-How the advisor choice reaches OMP: Pi on the Side writes a small settings file for the lane (`omp-overlay.yml`) and gives it to OMP with `--config` every time the lane starts or is restored. It never changes your own OMP settings. Two things in this are not yet confirmed by a test run with a real OMP: that OMP reads that file when a lane is resumed, and that OMP switches its advisor off or to another model because of it. `pots lane state` shows the model that really answered, so you can always see what happened.
+How the advisor choice reaches OMP: Pi on the Side writes a small settings file for the lane (`omp-overlay.yml`) and gives it to OMP with `--config` every time the lane starts or is restored. It never changes your own OMP settings. (The one exception in Pi on the Side is `pots doctor --fix-advisor --yes`, which you run yourself; see [Letting your advisor choice apply](lane-advisor.md#letting-your-advisor-choice-apply-pots-doctor---fix-advisor).) Two things in this are not yet confirmed by a test run with a real OMP: that OMP reads that file when a lane is resumed, and that OMP switches its advisor off or to another model because of it. `pots lane state` shows the model that really answered, so you can always see what happened. If OMP's advisor list pins a model, `pots lane new` adds a `Note:` line under `Advisor:` that says so.
 
 ### Lane rules
 
@@ -368,7 +368,7 @@ Each entry has what you see, why, and what to do.
 
 - **What you see:** `pots lane state` says `advisor <model> (you chose <other model>; OMP used another model)`.
 - **Why:** OMP used a different advisor model than the one Pi on the Side asked for, and Pi on the Side does not guess why. OMP can have a named advisor list in its own `WATCHDOG.yml` file that wins over the advisor setting (read from how OMP 19.4.9 behaves, not guaranteed for every OMP version), or it may have fallen back to another model.
-- **What to do:** follow the steps in [The advisor is not the model I chose](lane-advisor.md#the-advisor-is-not-the-model-i-chose) in the advisor page: it shows how to look at that file yourself and what to change in OMP. Pi on the Side never edits OMP's files.
+- **What to do:** Run `pots doctor --fix-advisor` to see whether OMP's advisor list pins a model, and `pots doctor --fix-advisor --yes` to remove that line. The steps are in [The advisor is not the model I chose](lane-advisor.md#the-advisor-is-not-the-model-i-chose).
 
 ### The lane never writes LANE-FINISHED
 
@@ -385,8 +385,8 @@ Each entry has what you see, why, and what to do.
 ## What it does not do
 
 - It never deletes a lane's folder, not on a failure, not with `pots lane close`, not when you uninstall.
-- It never changes your OMP settings; the per-lane advisor choice lives in the lane's own private files in the install folder.
-- It never reads your credentials. It reads only OMP's list of models and its model roles, and from OMP's advisor record only the role, the provider, the model and the time.
+- It never changes your OMP settings; the per-lane advisor choice lives in the lane's own private files in the install folder. The separate command `pots doctor --fix-advisor --yes` is the one exception, and only when you run it.
+- It never reads your credentials. It reads only OMP's list of models and its model roles, and from OMP's advisor record only the role, the provider, the model and the time. `pots doctor` also reads OMP's advisor list file `WATCHDOG.yml`, and nothing else in OMP's folder.
 - It does not pick models for you by price or quota; you choose, or OMP's own defaults are used.
 - It does not add an assistant tool: starting a lane opens a window and spends money, so it stays a command that you, or your assistant's terminal, type.
 

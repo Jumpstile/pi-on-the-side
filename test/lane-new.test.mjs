@@ -61,8 +61,18 @@ test('--dry-run prints the plan and writes nothing: no folder, no settings file,
   assert.equal(shown.code, 0, shown.err);
   assert.equal(shown.out, ['Dry run: nothing was created and no model was called.', `Lane docs-fix would start in ${path.join(w.lanes, 'docs-fix')} (empty).`, '  Writer:  test/writer-a', '  Advisor: test/advisor-a', '  Limits:  none',
     'Starting it makes one short model call on test/writer-a to create the session, then sends your task.'].join('\n'));
-  assert.deepEqual(w.calls, ['models --json', 'config get modelRoles --json']);
+  assert.deepEqual(w.calls, ['models --json', 'config get modelRoles --json', 'config path'], 'the last call only looks for OMP\'s advisor list');
   assert.deepEqual([await w.tree(w.base), await w.registryBytes()], before);
+});
+
+test('a Note line says when OMP\'s advisor list pins another model than the one chosen, and never when it is the same or --no-advisor is used', async t => {
+  const w = await world(t), list = path.join(w.base, 'agent', 'WATCHDOG.yml'), args = ['docs-fix', '--task', w.task, '--folder', w.lanes, '--dry-run'];
+  assert.doesNotMatch((await w.run(args)).out, /Note:/, 'no roster, no note');
+  await fs.writeFile(list, 'advisors:\n  - name: Main advisor\n    enabled: true\n    model: test/advisor-b\n');
+  const shown = await w.run(args);
+  assert.match(shown.out, /\n  Advisor: test\/advisor-a\nNote: OMP's advisor list pins the advisor "Main advisor" to test\/advisor-b, so OMP may use that model instead\. Next: run pots doctor --fix-advisor to see the change\.\n  Limits:/);
+  assert.doesNotMatch((await w.run([...args, '--advisor', 'test/advisor-b'])).out, /Note:/);
+  assert.doesNotMatch((await w.run([...args, '--no-advisor'])).out, /Note:/);
 });
 
 test('a model OMP does not list, or a list OMP cannot give, stops the command in plain words and creates nothing', async t => {
