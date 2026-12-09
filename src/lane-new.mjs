@@ -1,0 +1,335 @@
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import { spawn } from 'node:child_process';
+import { acquireLock, plain, readJson, same, unlinkRetry, writeJson } from './control.mjs';
+import { withoutControllerSecret, LANE_WRITE_REFUSED } from './controller.mjs';
+import { NAME, BAD_LANE_NAME, closeConnection, readConnections, savedLaneState } from './connections.mjs';
+import { connectNewSession, discoverSessions, inside } from './autosetup.mjs';
+import { exists, locateOmp } from './setup.mjs';
+import { readDiagnostic, startLaneTask } from './lane-status.mjs';
+import { ADVISOR_FINISH_LINE, readStarterRecord, starterFolder } from './lane-advisor.mjs';
+
+// `pots lane new` (docs/lane-starter.md): checks everything, makes the lane's folder, creates and binds an OMP session, saves the lane's
+// starter record, opens the lane's window and sends the first task. Nothing is written until every check has passed, and a failure undoes only what this run made.
+export const LANE_NEW_MESSAGES = Object.freeze({
+  USAGE_NEW: 'Usage: pots lane new <name> --task <file> [--folder <lanes folder>] [--source <folder>] [--writer <model>] [--advisor <model> | --no-advisor] [--warn-cost <dollars>] [--max-cost <dollars>] [--max-time <time>] [--dry-run] [--details]. See docs/lane-starter.md.',
+  NAME_TAKEN: 'There is already a lane called <name>. Next: pick another name, or take the old one off the list with pots lane close <name>.',
+  NO_LANES_FOLDER: "No lanes folder is set, so no lane was started. Next: add --folder <a folder for this project's lanes>, for example --folder D:\\Lanes\\MyProject. It is remembered for next time.",
+  FOLDER_EXISTS: 'The folder <work folder> already exists, so no lane was started and nothing in it was touched. Next: pick another lane name, or move that folder yourself.',
+  TASK_UNREADABLE: 'The task file <file> could not be read (it must be a text file of at most 64 KB). No lane was started.',
+  MODELS_UNREADABLE: "Pi on the Side could not read OMP's model list, so no lane was started. Next: run omp models in a terminal to see why, then try again.",
+  MODEL_MISSING: "OMP does not list the <writer|advisor> model <model>, so no lane was started. Models OMP lists that look close: <up to 3, or \"none\">. Next: pick one from omp models, or leave it out to use OMP's own <default|advisor> model.",
+  NO_DEFAULT_MODEL: 'OMP has no <default|advisor> model set and none was given, so no lane was started. Next: add --writer <model> (or --advisor <model>, or --no-advisor).',
+  SETUP_BUSY_NEW: 'Another Pi on the Side setup is running right now, so no lane was started. Next: wait a minute and run the same command again.',
+  SESSION_NOT_FOUND: 'OMP did not save a new session for the lane, so no lane was started. <cleanup sentence>. Next: run omp in <work folder> once to see what OMP says, then try again.',
+  NOT_READY: 'Lane <name> was set up and its window opened, but it was not ready within a minute, so the task was not sent. Next: when the window shows OMP waiting, send it with: pots lane send <name> "<first message>"',
+  ROMS: 'Pi on the Side does not create lanes in or copy from a folder named ROMS, so no lane was started.',
+  TOO_BIG: 'The folder <source> is too big to copy for a lane (more than 50,000 files or 20 GB). No lane was started and the partial copy was removed.',
+});
+
+// ---- Texts -------------------------------------------------------------------------------------------------------------
+export const DEFAULT_RULES = `# Lane rules
+
+These rules come from Pi on the Side. Your owner can change them.
+
+- Work only inside your working folder, unless the task names another place.
+- Do the whole task without stopping to ask questions. Never use a tool or form that waits for a person to answer. If something is unclear, choose the safer option and say in your report what you chose.
+- Never claim that a test passed unless you ran it and saw it pass.
+- When you are done, write a short report: what you changed, what you checked, what you did not do, and anything your owner must decide.
+`;
+const FIXED_ADVISOR_BULLET = '- An advisor may review your turns and add notes to this session. You cannot ask the advisor anything; its notes simply arrive. When a note reaches you, answer it in your work: fix what it points out, or say in one or two sentences why no change is needed.\n';
+const fixedRules = advisorOn => `# How to finish (added by Pi on the Side)\n\n${advisorOn ? FIXED_ADVISOR_BULLET : ''}- When the whole task is done and your report is written, end your final reply with this line on its own, exactly as written: ${ADVISOR_FINISH_LINE}\n- Only write that line when you are really finished.${advisorOn ? ' If notes arrive after it, Pi on the Side will ask you to answer them; then end with LANE-FINISHED again.' : ''}\n`;
+export const firstMessage = (name, state) => `Pi on the Side task for lane ${name}. Read the task file ${path.join(starterFolder(state), 'task.md')} and carry it out. That file is your task; you may read it even though it is outside your working folder. Your lane rules were given to you when the lane started. When everything is done and your report is written, end your final reply with the line ${ADVISOR_FINISH_LINE} on its own.`;
+export const followUpText = count => `Pi on the Side follow-up: the advisor added ${count} note(s) to this session after your last reply. Read every advisor note that came after your last ${ADVISOR_FINISH_LINE} line. For each one, either fix what it points out or say in one or two sentences why no change is needed. Then update your report so it lists each note and what you did about it. When you are done, end your final reply with the line ${ADVISOR_FINISH_LINE} on its own.`;
+const fill = (text, values) => Object.entries(values).reduce((out, [key, value]) => out.replaceAll(`<${key}>`, value), text);
+
+// ---- Settings -----------------------------------------------------------------------------------------------------------
+const SELECTOR = /^[a-zA-Z0-9_.:/+@-]{1,240}$/;
+const DEFAULT_SETTINGS = Object.freeze({ version: 1, lanesFolder: '', writer: '', advisor: '', advisorFollowUps: 2, warnCost: '', maxCost: '', maxTime: '' });
+const LIMIT_SETTING = { warnCost: ['--warn-cost', /^\d+(\.\d+)?$/], maxCost: ['--max-cost', /^\d+(\.\d+)?$/], maxTime: ['--max-time', /^\d+[smh]?$/] };
+const stop = (text, code = 1) => Object.assign(new Error(text), { stop: true, code });
+const folders = root => ({ folder: path.join(root, 'lane-starter'), settingsFile: path.join(root, 'lane-starter', 'settings.json'), rulesFile: path.join(root, 'lane-starter', 'rules.md') });
+const readsAsText = bytes => { try { return new TextDecoder('utf-8', { fatal: true }).decode(bytes); } catch { return null; } };
+
+// A path with any segment named ROMS (after links are resolved) is refused. The deepest folder that exists is resolved; the rest is appended.
+async function hasRoms(target) {
+  let existing = path.resolve(target); const rest = [];
+  while (!await exists(existing)) { rest.unshift(path.basename(existing)); const up = path.dirname(existing); if (up === existing) break; existing = up; }
+  const real = path.join(await fs.realpath(existing).catch(() => existing), ...rest);
+  return real.split(/[\\/]+/).some(part => part.toLowerCase() === 'roms');
+}
+
+function checkSettings(value, file, root) {
+  const bad = (key, why) => stop(`The lane starter settings in ${file} are not valid (${key}: ${why}), so no lane was started. Next: fix that line, or delete the file to get the defaults back.`);
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw bad('file', 'it must be a JSON object');
+  for (const key of Object.keys(value)) if (!Object.hasOwn(DEFAULT_SETTINGS, key)) throw bad(key, 'this setting does not exist');
+  for (const key of Object.keys(DEFAULT_SETTINGS)) {
+    if (!Object.hasOwn(value, key)) throw bad(key, 'it is missing');
+    const item = value[key];
+    if (key === 'version') { if (item !== 1) throw bad(key, 'it must be 1'); continue; }
+    if (key === 'advisorFollowUps') { if (!Number.isSafeInteger(item) || item < 0 || item > 5) throw bad(key, 'use a whole number from 0 to 5'); continue; }
+    if (typeof item !== 'string') throw bad(key, 'it must be text');
+    if (item === '') continue;
+    if (key === 'lanesFolder') { if (!path.isAbsolute(item)) throw bad(key, 'use a full folder path'); if (inside(path.resolve(item), root)) throw bad(key, 'it must not be inside the Pi on the Side install folder'); }
+    else if (key === 'writer') { if (!SELECTOR.test(item)) throw bad(key, 'use a model name exactly as omp models lists it'); }
+    else if (key === 'advisor') { if (item !== 'off' && !SELECTOR.test(item)) throw bad(key, 'use a model name as omp models lists it, or off'); }
+    else if (!LIMIT_SETTING[key][1].test(item)) throw bad(key, 'use a number such as ' + (key === 'maxTime' ? '2h' : '5'));
+  }
+  return value;
+}
+
+// The settings and rules, or the defaults when the files are not there yet (`missing`). Never writes.
+export async function readStarterSettings(root) {
+  const where = folders(root);
+  let settings = { ...DEFAULT_SETTINGS }, rules = DEFAULT_RULES, missing = false;
+  try { settings = checkSettings(await readJson(where.settingsFile, 65536), where.settingsFile, root); }
+  catch (error) { if (error?.stop) throw error; if (error?.code !== 'ENOENT') throw stop(`The lane starter settings in ${where.settingsFile} could not be read, so no lane was started. Next: fix that file, or delete it to get the defaults back.`); missing = true; }
+  try { await plain(where.rulesFile); const text = readsAsText(await fs.readFile(where.rulesFile)); if (text === null || Buffer.byteLength(text) > 65536) throw new Error('rules'); rules = text; }
+  catch (error) { if (error?.code !== 'ENOENT') throw stop(`The lane rules in ${where.rulesFile} could not be read (they must be a text file of at most 64 KB), so no lane was started. Next: fix that file, or delete it to get the default rules back.`); missing = true; }
+  return { settings, rules, missing, ...where };
+}
+// A file that exists is never overwritten.
+async function createStarterFiles(root, found, deps) {
+  await fs.mkdir(found.folder, { recursive: true });
+  const made = [];
+  if (!await exists(found.settingsFile)) { await writeJson(found.settingsFile, DEFAULT_SETTINGS, true).catch(error => { if (error?.code !== 'EEXIST') throw error; }); made.push(found.settingsFile); }
+  if (!await exists(found.rulesFile)) { await fs.writeFile(found.rulesFile, DEFAULT_RULES, { flag: 'wx', mode: 0o600 }).catch(error => { if (error?.code !== 'EEXIST') throw error; }); made.push(found.rulesFile); }
+  for (const file of made) await deps.permissions?.protect?.(file, false).catch(() => {});
+}
+// Fills in lanesFolder once, only when it was empty.
+export const writeStarterSettings = (root, settings) => writeJson(folders(root).settingsFile, settings);
+
+// ---- Models --------------------------------------------------------------------------------------------------------------
+const defaultRun = (executable, args, { cwd, input, timeout = 20000 } = {}) => new Promise((resolve, reject) => {
+  const child = spawn(executable, args, { cwd, windowsHide: true, shell: false, env: withoutControllerSecret(process.env), stdio: ['pipe', 'pipe', 'pipe'] });
+  const out = [], err = []; let size = 0, finished = false;
+  const done = (fn, value) => { if (finished) return; finished = true; clearTimeout(timer); fn(value); };
+  const timer = setTimeout(() => { child.kill(); done(reject, new Error('timed out')); }, timeout);
+  child.stdout.on('data', chunk => { size += chunk.length; if (size > 4 * 1048576) { child.kill(); done(reject, new Error('too much output')); } else out.push(chunk); });
+  child.stderr.on('data', chunk => { if (err.length < 64) err.push(chunk); });
+  child.on('error', error => done(reject, error));
+  child.on('close', code => done(resolve, { code, stdout: Buffer.concat(out).toString('utf8'), stderr: Buffer.concat(err).toString('utf8') }));
+  child.stdin.on('error', () => {});
+  child.stdin.end(input ?? '');
+});
+
+// Read-only: the chat models OMP lists and its model roles. Anything unreadable stops the command (there is no built-in list).
+export async function readOmpModels(executable, run = defaultRun) {
+  try {
+    const listed = await run(executable, ['models', '--json']), roles = await run(executable, ['config', 'get', 'modelRoles', '--json']);
+    if (listed.code !== 0 || roles.code !== 0) throw new Error('omp');
+    const models = new Map();
+    for (const row of JSON.parse(listed.stdout).models ?? []) if (row?.kind === 'chat' && typeof row.selector === 'string' && SELECTOR.test(row.selector)) models.set(row.selector, String(row.id ?? ''));
+    const answer = JSON.parse(roles.stdout);
+    if (!models.size || answer.key !== 'modelRoles' || !answer.value || typeof answer.value !== 'object' || Array.isArray(answer.value) || Object.keys(answer.value).length > 64 ||
+        Object.entries(answer.value).some(([key, value]) => !/^[a-zA-Z0-9_-]{1,64}$/.test(key) || (value !== '' && !(typeof value === 'string' && SELECTOR.test(value))))) throw new Error('omp');
+    return { models, roles: answer.value };
+  } catch { throw stop(LANE_NEW_MESSAGES.MODELS_UNREADABLE); }
+}
+
+const closeTo = (typed, models) => {
+  const part = typed.split('/').at(-1).toLowerCase();
+  const found = [...models].filter(([, id]) => part && id.toLowerCase().includes(part)).map(([selector]) => selector).sort().slice(0, 3);
+  return found.length ? found.join(', ') : 'none';
+};
+// writer: --writer, else the setting, else OMP's default role. advisor: --no-advisor or the setting off, else --advisor, the setting, OMP's advisor role.
+export function pickModels({ read, settings, flags }) {
+  const check = (kind, wanted, role) => {
+    if (!wanted) throw stop(fill(LANE_NEW_MESSAGES.NO_DEFAULT_MODEL, { 'default|advisor': role }));
+    if (!read.models.has(wanted)) throw stop(fill(LANE_NEW_MESSAGES.MODEL_MISSING, { 'writer|advisor': kind, model: wanted, 'up to 3, or "none"': closeTo(wanted, read.models), 'default|advisor': role }));
+    return wanted;
+  };
+  const writer = check('writer', flags.writer || settings.writer || read.roles.default, 'default');
+  if (flags.noAdvisor || (settings.advisor === 'off' && !flags.advisor)) return { writer, advisor: { mode: 'off', chosen: '' } };
+  return { writer, advisor: { mode: 'on', chosen: check('advisor', flags.advisor || settings.advisor || read.roles.advisor, 'advisor') } };
+}
+
+// The per-lane OMP overlay (--config): the advisor switch and, with an advisor, the whole role record with only `advisor` replaced.
+export function overlayText(name, advisor, roles) {
+  const head = `# Written by Pi on the Side for lane ${name}. Do not edit; start a new lane to change it.\nadvisor:\n  enabled: ${advisor.mode === 'on'}\n`;
+  if (advisor.mode === 'off') return head;
+  const all = { ...roles, advisor: advisor.chosen };
+  return head + 'modelRoles:\n' + Object.entries(all).map(([key, value]) => `  ${key}: "${value}"\n`).join('');
+}
+
+// The extra OMP arguments for a lane with a starter record (every start and restore); none for any other lane.
+export async function starterArgs(stateRoot) {
+  const record = await readStarterRecord(stateRoot);
+  if (!record) return [];
+  const where = starterFolder(stateRoot);
+  return [`--append-system-prompt=${path.join(where, 'rules.md')}`, `--config=${path.join(where, 'omp-overlay.yml')}`, ...(record.advisor.mode === 'on' ? ['--advisor'] : [])];
+}
+
+// ---- The command ------------------------------------------------------------------------------------------------------------
+const VALUE_FLAGS = { '--task': 'task', '--folder': 'folder', '--source': 'source', '--writer': 'writer', '--advisor': 'advisor', '--warn-cost': 'warnCost', '--max-cost': 'maxCost', '--max-time': 'maxTime' };
+const BOOL_FLAGS = { '--no-advisor': 'noAdvisor', '--dry-run': 'dryRun', '--details': 'details', '--settings': 'settings' };
+function parseFlags(argv) {
+  const flags = {}; let name;
+  for (let i = 0; i < argv.length; i++) {
+    const item = argv[i];
+    if (Object.hasOwn(VALUE_FLAGS, item)) { const key = VALUE_FLAGS[item]; if (Object.hasOwn(flags, key) || !argv[i + 1] || argv[i + 1].startsWith('--')) return null; flags[key] = argv[++i]; }
+    else if (Object.hasOwn(BOOL_FLAGS, item)) { const key = BOOL_FLAGS[item]; if (Object.hasOwn(flags, key)) return null; flags[key] = true; }
+    else if (!item.startsWith('--') && name === undefined) name = item;
+    else return null;
+  }
+  if (flags.advisor && flags.noAdvisor) return null;
+  if (flags.settings) return name === undefined && Object.keys(flags).length === 1 ? flags : null;
+  if (name === undefined || !flags.task) return null;
+  return { ...flags, name };
+}
+
+const OPEN_WINDOW = "$a=@($env:POTS_CLI,'start',$env:POTS_STATE,'--confirm-offline')+@($env:POTS_LIMITS -split ' ' | Where-Object { $_ }); $q=[string][char]34; Start-Process -FilePath $env:POTS_NODE -ArgumentList ($a | ForEach-Object { $q+$_+$q }) -WindowStyle Normal";
+export const openLaneWindow = ({ node, cli, state, limits, env, spawnFn = spawn }) => spawnFn('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(OPEN_WINDOW, 'utf16le').toString('base64')],
+  { windowsHide: true, detached: true, stdio: 'ignore', env: { ...withoutControllerSecret(env), POTS_NODE: node, POTS_CLI: cli, POTS_STATE: state, POTS_LIMITS: limits.join(' ') } }).unref();
+
+const MAX_TASK = 65536, MAX_FILES = 50000, MAX_BYTES = 20 * 1024 ** 3;
+const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
+// `host` comes from cli.mjs: the install folder, the launcher, store and queue helpers, the limit check and the plain words for any other error.
+export async function newLane(argv, deps, host) {
+  const flags = parseFlags(argv);
+  if (!flags) { deps.stderr(LANE_NEW_MESSAGES.USAGE_NEW); return 2; }
+  const env = deps.env ?? process.env, made = []; let acted = false;
+  try {
+    if (host.insideLane()) throw stop(LANE_WRITE_REFUSED);
+    const found = await readStarterSettings(host.root), { settings } = found;
+    if (flags.settings) return showSettings(found, deps, host, env);
+    // 1. Checks. Nothing is written until all of them pass.
+    if (!NAME.test(flags.name)) throw stop(BAD_LANE_NAME);
+    const registry = path.join(host.root, 'connections');
+    const listed = (await exists(path.join(registry, 'connections.json'))) ? (await readConnections(registry)).connections : [];
+    if (listed.some(row => row.name === flags.name) || await savedLaneState(registry, flags.name)) throw stop(fill(LANE_NEW_MESSAGES.NAME_TAKEN, { name: flags.name }));
+    const taskFile = path.resolve(flags.task), task = await readTask(taskFile);
+    const lanes = flags.folder ?? settings.lanesFolder;
+    if (!lanes) throw stop(LANE_NEW_MESSAGES.NO_LANES_FOLDER);
+    if (!path.isAbsolute(lanes)) throw stop(`The lanes folder ${lanes} is not a full folder path, so no lane was started. Next: use a full path such as D:\\Lanes\\MyProject.`);
+    const lanesFolder = path.resolve(lanes), work = path.join(lanesFolder, flags.name), starting = work + '.starting';
+    if (inside(lanesFolder, host.root)) throw stop(`The lanes folder ${lanesFolder} is inside the Pi on the Side install folder, so no lane was started. Next: pick a folder for your project's lanes somewhere else.`);
+    for (const item of [lanesFolder, taskFile, ...(flags.source ? [path.resolve(flags.source)] : [])]) if (await hasRoms(item)) throw stop(LANE_NEW_MESSAGES.ROMS);
+    if (!await exists(lanesFolder) && !await exists(path.dirname(lanesFolder))) throw stop(`The lanes folder ${lanesFolder} and the folder around it do not exist, so no lane was started. Next: make the folder around it first, or pick another lanes folder.`);
+    for (const item of [work, starting]) if (await fs.lstat(item).then(() => true, () => false)) throw stop(fill(LANE_NEW_MESSAGES.FOLDER_EXISTS, { 'work folder': item }));
+    const source = flags.source ? path.resolve(flags.source) : '';
+    if (source) {
+      if (!(await fs.stat(source).then(stat => stat.isDirectory(), () => false))) throw stop(`The source folder ${source} is not a folder, so no lane was started. Next: fix the --source path.`);
+      if (same(source, lanesFolder) || inside(source, work)) throw stop(`The source folder ${source} is the lanes folder or inside the new lane folder, so no lane was started. Next: pick another --source.`);
+    }
+    const omp = await (deps.locate ?? (() => locateOmp(env)))();
+    if (!omp) throw stop(LANE_NEW_MESSAGES.MODELS_UNREADABLE);
+    const run = deps.laneRun ?? defaultRun, read = await readOmpModels(omp, run);
+    const chosen = pickModels({ read, settings, flags });
+    const limitFlags = Object.entries(LIMIT_SETTING).flatMap(([key, [flag]]) => (flags[key] ?? settings[key]) ? [flag, flags[key] ?? settings[key]] : []);
+    host.laneLimits(limitFlags);
+    const limitWords = limitFlags.length ? limitFlags.filter((_, i) => i % 2 === 0).map((flag, i) => `${flag} ${limitFlags[2 * i + 1]}`).join(', ') : 'none';
+    const followUps = settings.advisorFollowUps;
+    const shownAdvisor = chosen.advisor.mode === 'on' ? chosen.advisor.chosen : 'off';
+    if (flags.dryRun) {
+      deps.stdout(['Dry run: nothing was created and no model was called.', `Lane ${flags.name} would start in ${work} (${source ? `a copy of ${source}` : 'empty'}).`, `  Writer:  ${chosen.writer}`, `  Advisor: ${shownAdvisor}`, `  Limits:  ${limitWords}`,
+        `Starting it makes one short model call on ${chosen.writer} to create the session, then sends your task.`].join('\n'));
+      return 0;
+    }
+    // 2. Actions, under setup.lock, so the assistant adapter cannot bind the new session first under an automatic name.
+    const lockFile = path.join(host.root, 'setup.lock'); let lock;
+    try { lock = await acquireLock(lockFile); } catch (error) { if (error.code === 'EEXIST') throw stop(LANE_NEW_MESSAGES.SETUP_BUSY_NEW); throw error; }
+    let row, savedFolder = false, sessionFile; acted = true;
+    try {
+      await createStarterFiles(host.root, found, deps);
+      if (flags.folder && !settings.lanesFolder) { await writeStarterSettings(host.root, { ...settings, lanesFolder }); savedFolder = true; }
+      if (!await exists(lanesFolder)) await fs.mkdir(lanesFolder);
+      try { await copyInto(source, starting); await fs.rename(starting, work); }
+      catch (error) { await fs.rm(starting, { recursive: true, force: true, maxRetries: 3 }); throw error; }
+      made.push(`the lane folder ${work}`);
+      const sessionId = crypto.randomUUID(), began = (deps.now ?? Date.now)() - 2000;
+      const created = await run(omp, ['--print', `--cwd=${work}`, `--model=${chosen.writer}`, `--session-id=${sessionId}`, '--no-title'], { cwd: work, input: 'Reply with exactly the word ready.', timeout: 120000 }).catch(error => ({ code: -1, stdout: '', stderr: String(error?.message ?? '') }));
+      const agent = env.PI_CODING_AGENT_DIR || path.join(deps.home, '.omp/agent');
+      const sessions = (await discoverSessions([path.join(agent, 'sessions')]).catch(() => [])), byId = sessions.filter(item => item.sessionId === sessionId);
+      const byFolder = sessions.filter(item => same(item.cwd, work) && item.time >= began), picked = byId.length ? byId : byFolder;
+      if (picked.length !== 1) throw stop(fill(LANE_NEW_MESSAGES.SESSION_NOT_FOUND, { 'cleanup sentence': undone(made).replace(/\.$/, ''), 'work folder': work }) + ompSaid(created.stderr));
+      sessionFile = picked[0].file;
+      made.push(`the new OMP session ${picked[0].sessionId} (OMP keeps it; it is not on the lane list)`);
+      row = await connectNewSession({ root: host.root, connectionsFolder: registry, credentialFile: path.join(host.root, 'credentials', 'controller.json'), executable: omp, detect: deps.detect, name: flags.name, sessionFile, lock });
+      made.push(`the lane's saved state ${row.stateFolder}, its launcher ${path.dirname(row.launcher)} and its starter files ${starterFolder(row.stateFolder)}`);
+      try { await writeStarterFiles({ row, name: flags.name, work, chosen, followUps, rules: found.rules, roles: read.roles, task }); }
+      catch (error) { await closeConnection(registry, flags.name).catch(() => {}); throw error; }
+    } finally { await lock.close().catch(() => {}); await unlinkRetry(lockFile); }
+    made.length = 0; acted = false;
+    // 3. The window, then the first task.
+    const limits = limitFlags;
+    (deps.laneOpen ?? openLaneWindow)({ node: process.execPath, cli: host.cli, state: row.stateFolder, limits, env });
+    const first = firstMessage(flags.name, row.stateFolder), store = await host.storeFor(row.stateFolder);
+    if (!await waitReady(store, deps)) { deps.stderr(fill(LANE_NEW_MESSAGES.NOT_READY, { name: flags.name, 'first message': first })); return 3; }
+    const started = await (deps.laneStartTask ?? startLaneTask)({ store, model: chosen.writer, enqueue: () => host.queue(store, first), env: host.writeEnv,
+      tries: deps.modelTries, retryDelayMs: deps.modelRetryMs, modelWaitMs: deps.modelWaitMs, modelPollMs: deps.modelPollMs });
+    if (!started.started) { deps.stderr(`Lane ${flags.name} was set up and its window opened, but OMP did not confirm the writer model ${chosen.writer}, so the task was not sent. Next: when the window shows OMP waiting, send it with: pots lane send ${flags.name} "${first}"`); return 1; }
+    deps.stdout([`Lane ${flags.name} started and is working on your task.`, `  Folder:  ${work}`, `  Writer:  ${chosen.writer}`, `  Advisor: ${shownAdvisor}`,
+      ...(flags.details ? [`  State folder: ${row.stateFolder}`, `  Session file: ${sessionFile}`, `  Rules sent:   ${path.join(starterFolder(row.stateFolder), 'rules.md')}`, `  OMP arguments: ${(await starterArgs(row.stateFolder)).join(' ')}`] : []),
+      ...(savedFolder ? [`  Saved ${lanesFolder} as your lanes folder for next time.`] : []), `Watch it with: pots lane state ${flags.name}`].join('\n'));
+    return 0;
+  } catch (error) {
+    const text = error?.stop ? error.message : host.describe(error);
+    deps.stderr(acted && !/Nothing was left behind|Left behind:/.test(text) ? `${text} ${undone(made)}` : text);
+    return error?.stop ? error.code : 1;
+  }
+}
+const undone = made => made.length ? `Left behind: ${made.join('; ')}. You can delete them; nothing else uses them.` : 'Nothing was left behind.';
+const ompSaid = stderr => {
+  const lines = String(stderr ?? '').split(/\r?\n/).filter(line => line.trim() && !/key|token|secret/i.test(line)).join(' ').slice(0, 200);
+  return lines ? ` OMP said: ${lines}` : '';
+};
+
+async function readTask(file) {
+  try {
+    await plain(file);
+    const bytes = await fs.readFile(file);
+    if (!bytes.length || bytes.length > MAX_TASK || readsAsText(bytes) === null) throw new Error('task');
+    return bytes;
+  } catch { throw stop(fill(LANE_NEW_MESSAGES.TASK_UNREADABLE, { file })); }
+}
+
+// Copies --source (never .git, links or junctions) into the folder this run makes; an empty folder without a source.
+async function copyInto(source, target) {
+  if (!source) { await fs.mkdir(target); return; }
+  let files = 0, bytes = 0;
+  const big = () => stop(fill(LANE_NEW_MESSAGES.TOO_BIG, { source }));
+  try {
+    await fs.cp(source, target, { recursive: true, errorOnExist: true, force: false, filter: async item => {
+      if (path.basename(item) === '.git') return false;
+      const stat = await fs.lstat(item);
+      if (stat.isSymbolicLink()) return false;
+      if (++files > MAX_FILES || (bytes += stat.isFile() ? stat.size : 0) > MAX_BYTES) throw big();
+      return true;
+    } });
+  } catch (error) { if (error?.stop) throw error; throw stop(`The folder ${source} could not be copied (${error?.code ?? 'copy failed'}), so no lane was started. The partial copy was removed. Next: check that you can read every file in it, or start without --source.`); }
+}
+
+// The lane's own files, each written under a temporary name and renamed.
+async function writeStarterFiles({ row, name, work, chosen, followUps, rules, roles, task }) {
+  const where = starterFolder(row.stateFolder), advisorOn = chosen.advisor.mode === 'on';
+  await fs.mkdir(where, { recursive: true });
+  const record = { version: 1, name, createdAt: new Date().toISOString(), workFolder: work, writer: chosen.writer, advisor: chosen.advisor, followUps, finishLine: ADVISOR_FINISH_LINE };
+  const files = { 'record.json': JSON.stringify(record, null, 2) + '\n', 'rules.md': rules.trimEnd() + '\n\n' + fixedRules(advisorOn), 'omp-overlay.yml': overlayText(name, chosen.advisor, roles) };
+  const write = async (file, data) => { const temp = path.join(where, `${file}.${crypto.randomUUID()}.tmp`); await fs.writeFile(temp, data, { flag: 'wx', mode: 0o600 }); await fs.rename(temp, path.join(where, file)); };
+  await write('task.md', task);
+  for (const [file, data] of Object.entries(files)) await write(file, data);
+}
+
+async function waitReady(store, deps) {
+  const deadline = Date.now() + (deps.laneReadyMs ?? 60000);
+  for (;;) {
+    const row = await (deps.laneDiagnostic ?? readDiagnostic)(store).catch(() => null);
+    if (row?.idle === true && row.sessionMatches === true && row.supervisorLockHeld === true) return true;
+    if (Date.now() >= deadline) return false;
+    await pause(deps.lanePollMs ?? 500);
+  }
+}
+
+async function showSettings(found, deps, host, env) {
+  const { settings } = found, omp = await (deps.locate ?? (() => locateOmp(env)))().catch(() => null);
+  let roles = {};
+  if (omp && (!settings.writer || !settings.advisor)) roles = (await readOmpModels(omp, deps.laneRun ?? defaultRun).catch(() => ({ roles: {} }))).roles;
+  const now = (role) => roles[role] || 'not set';
+  const limits = Object.entries(LIMIT_SETTING).filter(([key]) => settings[key]).map(([key, [flag]]) => `${flag} ${settings[key]}`).join(', ') || 'none';
+  deps.stdout([`Lane starter settings (${found.settingsFile}):`, `  Lanes folder:  ${settings.lanesFolder || 'not set'}`, `  Writer:        ${settings.writer || `OMP's default model (${now('default')})`}`,
+    `  Advisor:       ${settings.advisor || `OMP's advisor model (${now('advisor')})`}`, `  Advisor follow-ups per task: ${settings.advisorFollowUps}`, `  Limits:        ${limits}`,
+    `Lane rules: ${found.rulesFile} (edit it to change what every new lane is told)`, ...(found.missing ? ['These files are created the first time you start a lane. Until then the defaults above apply.'] : [])].join('\n'));
+  return 0;
+}

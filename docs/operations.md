@@ -10,6 +10,8 @@ The internal lock prevents a second bridge supervisor sharing its state root/ses
 
 ## Status and troubleshooting
 
+`pots lane state <name>` also shows the advisor: the model that really answered and, for a lane started with `pots lane new`, whether its notes were answered. The words are in [Lane state and the advisor model](lane-advisor.md#reading-the-advisor-part).
+
 The commands that write (`pots lane send`, `pots queue`, `pots cancel`, `pots abort`, `pots lane retry`, `pots lane command`) need no credential and no setup (`OMP_BRIDGE_CONTROLLER` is ignored). A command run inside a lane's own OMP is refused with a plain message, because a lane may not send work to any lane. A write lock left stuck by a crash clears itself after 60 seconds. When a lane cannot be found or read, `pots` says "There is no lane called X. Next: run pots lane list to see the lane names." and changes nothing; only the assistant tools with named connections answer "There is no lane called X. Lanes now: ...", and a single setup answers `unknown connection`. `pots` still removes `OMP_BRIDGE_CONTROLLER` from the environment it starts a lane's OMP with.
 
 Use `node bin/bridge.mjs status "<state-folder>"`. No receipt means queued, not running. If the lane's own session is not running, the entry also says `"note": "queued, session not running"`: nothing will pick that task up until the lane is restored (`pots lane restore`), so restore it or cancel the task (after a cancel, the entry says the cancel is recorded). When you queue a task for such a lane, `queue` and `enqueue` still queue it, print a warning, and exit with code 3 instead of 0. Receipts are durable observations, not a heartbeat; an old submitted receipt cannot establish current liveness. A tool/agent can hang beyond the plan deadline; the next bridge tick expires future authority, while execution may continue.
@@ -85,7 +87,7 @@ Each lane started through the launcher logs `IDLE`, `BUSY`, `RESULT` and `GONE` 
 
 ## Starting a lane on a verified model
 
-Use one of these to start a task on a chosen model. Give the model name exactly as OMP lists it (`omp models`); Pi on the Side keeps no list of its own.
+The simplest way to start a lane is `pots lane new` ([Starting a lane](lane-starter.md)); it uses the same verified model switch described here. Use one of these to start a task on a chosen model. Give the model name exactly as OMP lists it (`omp models`); Pi on the Side keeps no list of its own.
 
 - `node bin/bridge.mjs lane-task "<state-folder>" <model> "<task>"`
 - `node bin/bridge.mjs queue "<state-folder>" "<task>" --model <model>` (the same check, printed as JSON)

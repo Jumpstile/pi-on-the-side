@@ -86,6 +86,7 @@ Per lane, in that lane's private `control` folder (the same folder as `lane-even
 | `RESULT` | A group of result files is complete and has stopped changing | `prefix` (`-` for the bare names; the file-name prefix with unusual characters replaced and cut at 64 characters; it is your own file naming, so treat it as visible metadata), `files` |
 | `GONE` | The OMP process ended; always the last event of a run | `pid`, `reason` (`exit`, `closed` or `lost`), `code` (exit code, when known) |
 | `EXPIRED` | A queued task never started because its time ran out while the lane stayed busy (it is not retried). Tell the person: "A queued task was not started because the lane stayed busy until its time limit ran out. Queue it again when the lane is free." | `plan` (the task id) |
+| `ADVISOR` | A lane started with `pots lane new` finished with `LANE-FINISHED` and the advisor's notes were dealt with. The reader adds plain words after the line. `act=sent`: the lane was asked to answer the notes (`n` follow-ups sent so far, at most `max`, `notes` waiting); `act=limit`: notes came after the last follow-up, so no more are sent for this task; `act=quiet`: no note came within 3 minutes of the finish; `act=failed`: a follow-up could not be delivered. See [the advisor and how the lane finishes](lane-starter.md#the-advisor-and-how-the-lane-finishes) | `act`, `n`, `max`, `notes` |
 | `ERROR` | The watcher could not read events or scan the result folder (once per episode), or an automatic recovery did not work (once per try) | `reason` (`read`, `scan`, `recover`) |
 | `STOP` | Watcher stopped (informational) | `pid` |
 
@@ -112,6 +113,8 @@ The lane's own window does the work; no extra watcher stays running. On Windows,
 A restore keeps the `--max-time` and cost limits the lane was started with. Limits typed with `pots lane restore` replace them.
 
 After an automatic restore, the watcher waits up to 1 minute for the lane to be ready and up to 1 more minute for the exact message to continue to appear as a new user message in the saved session. If it cannot confirm delivery, it cancels its own queued message. Startup alone does not count as progress: if the lane still does not answer, the watcher tries again within the same three-try limit. After the third try has had time to work, `pots lane list` says the owner is needed.
+
+The advisor follow-up is separate from recovery. It runs only for lanes started with `pots lane new`, only while the lane is idle, and never while a recovery is waiting. See [the advisor and how the lane finishes](lane-starter.md#the-advisor-and-how-the-lane-finishes).
 
 ### Result files
 

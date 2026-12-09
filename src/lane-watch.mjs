@@ -23,7 +23,7 @@ import { laneNotice, MAX_RECOVERIES, NO_REPLY_MS, noticeWords, readLaneEvents, r
 //   lane-watch-cursor.json  last log sequence the coordinator has been shown
 
 export const WATCH_FILES = Object.freeze({ settings: 'lane-watch.json', log: 'lane-watch.log', state: 'lane-watch-state.json', cursor: 'lane-watch-cursor.json' });
-const WATCH_KINDS = Object.freeze(['START', 'STOP', 'IDLE', 'STOPPED', 'BUSY', 'QUESTION', 'NOTRESPONDING', 'RECOVER', 'OWNERNEEDED', 'RESULT', 'GONE', 'ERROR', 'EXPIRED']);
+const WATCH_KINDS = Object.freeze(['START', 'STOP', 'IDLE', 'STOPPED', 'BUSY', 'QUESTION', 'NOTRESPONDING', 'RECOVER', 'OWNERNEEDED', 'RESULT', 'GONE', 'ERROR', 'EXPIRED', 'ADVISOR']);
 // Informational markers; the coordinator-facing reader never prints them.
 const QUIET_KINDS = new Set(['START', 'STOP']);
 export const WATCH_LIMITS = Object.freeze({ minPollMs: 1000, maxPollMs: 60000, minIdleMs: 2000, maxIdleMs: 600000, logBytes: 65536,
@@ -270,10 +270,16 @@ async function readOmpLogSignal(folder, pid) {
 
 // Plain words shown after a STOPPED, QUESTION or NOTRESPONDING line (the stored line stays one machine-readable row).
 const NOTICE_KINDS = { STOPPED: 'stopped', QUESTION: 'question', NOTRESPONDING: 'silent' };
+const ADVISOR_WORDS = {
+  sent: f => ` - asked the lane to answer ${f.notes} advisor note(s) that came after it finished (follow-up ${f.n} of ${f.max})`,
+  limit: () => ' - the advisor added notes after the last follow-up; no more follow-ups are sent for this task (see pots lane state)',
+  quiet: () => ' - the lane finished and no advisor note came within 3 minutes',
+  failed: () => ' - a follow-up for advisor notes could not be delivered to the lane' };
 const watchWords = (row, name, now) => NOTICE_KINDS[row.kind]
   ? ' - ' + noticeWords({ kind: NOTICE_KINDS[row.kind], reason: row.fields.reason, retryAt: Date.parse(row.fields.retry) || undefined, since: Date.parse(row.fields.since) }, now, name)
   : row.kind === 'RECOVER' ? ` - recovering by itself: ${row.fields.action === 'restart' ? "closing the lane's OMP process, restoring it and asking it to continue" : 'asking it to continue'} (try ${row.fields.count} of ${MAX_RECOVERIES})`
   : row.kind === 'GONE' && row.fields.reason === 'closed' ? ' - closed while idle: nothing was running, so there is nothing to restore'
+  : row.kind === 'ADVISOR' ? ADVISOR_WORDS[row.fields.act]?.(row.fields) ?? ''
   : row.kind === 'OWNERNEEDED' ? ` - automatic recovery stopped after ${row.fields.count} tries; the owner is needed` : '';
 
 // ---- Log files ---------------------------------------------------------------------
@@ -334,9 +340,10 @@ export async function readWatchState(root) {
 }
 
 // ---- The watcher (runs inside `bridge start`) ------------------------------------------
+// `advise` (optional, given only by a lane started with `pots lane new`): async () => { act, n, max, notes } | undefined, called while the lane is idle. Only sent, limit, quiet and failed are logged.
 // `recover` (optional, given only by a lane that holds the means to recover itself): async action ('continue' | 'restart') => { ok }. Without it the watcher only reports.
 export function createLaneWatch({ root, sessionId, sessionFile, settings, now = Date.now, readEvents = readLaneEvents, ompLogFolder = defaultOmpLogFolder(),
-  watcherPid = process.pid, setTimer = setTimeout, clearTimer = clearTimeout, recover, sampleCpu }) {
+  watcherPid = process.pid, setTimer = setTimeout, clearTimer = clearTimeout, recover, advise, sampleCpu }) {
   const directory = controlFolder(root), folders = settings.resultFolders;
   const startedAt = now(), machine = createWatchMachine({ idleMs: settings.idleMs });
   let seq = 0, timer, inflight = Promise.resolve(), stopped = false, started = false, childPid = null, usedEvents = false; const expiredSeen = new Set();
@@ -419,6 +426,13 @@ export function createLaneWatch({ root, sessionId, sessionFile, settings, now = 
     }
     try { await flush(); writeFailed = false; } catch { writeFailed = true; }
     try { await writeState(finalTick); } catch { writeFailed = true; }
+    // The advisor follow-up (lanes started with pots lane new): never stops or fails the watcher, and never runs for a lane that is not idle.
+    if (advise && !finalTick && machine.phase === 'idle' && !machine.flag) {
+      try {
+        const result = await advise();
+        if (['sent', 'limit', 'quiet', 'failed'].includes(result?.act)) { lines([{ kind: 'ADVISOR', fields: { act: result.act, n: result.n ?? 0, max: result.max ?? 0, notes: result.notes ?? 0 } }]); await flush(); }
+      } catch { /* the follow-up is best effort */ }
+    }
     // The line saying what will be done is already written when it is done; the record and a failure line follow.
     for (const row of rows) {
       if (row.kind === 'OWNERNEEDED') await writeRecovery({ at: time, action: row.fields.action, count: row.fields.count, ok: false, ownerNeeded: true });

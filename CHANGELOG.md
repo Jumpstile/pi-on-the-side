@@ -2,7 +2,10 @@
 
 ## 1.0.18
 
-- `pots lane state <name>` now also shows which model the lane's advisor actually answered with, once the lane has an advisor record.
+- New: `pots lane new <name> --task <file>` starts a lane in one command. It makes the lane's own folder inside the folder you choose for the project, starts OMP there on the writer model you pick (or OMP's default), gives it your lane rules, turns on the advisor you pick (or OMP's own, or none), and sends your task once the lane is ready. `--dry-run` shows what it would do without starting anything. See docs/lane-starter.md.
+- New: lanes started this way finish with the line LANE-FINISHED. If OMP's advisor adds notes after that, Pi on the Side asks the lane to answer them and update its report (at most twice per task, a setting).
+- `pots lane state` now shows the advisor model that actually ran (once the lane has an advisor record), says `OMP used another model` when it is not the one you chose, and says whether the advisor's notes were answered. The lane watcher has a new ADVISOR line. See docs/lane-advisor.md.
+- Your writer model, advisor, lanes folder, limits and lane rules are settings in the install folder; nothing personal is built in.
 
 ## 1.0.17
 

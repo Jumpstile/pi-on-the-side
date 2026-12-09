@@ -10,7 +10,7 @@ Each write takes a short per-lane write lock, `controller-<session-id>.lock` in 
 pots lane send <lane-name> "<task>"
 ```
 
-queues one task into a running lane by its name. It exits with 3 and a warning when no OMP is running for the lane (the task waits).
+queues one task into a running lane by its name. To start a new lane rather than send to one that exists, use `pots lane new <name> --task <file>`; see [Starting a lane](lane-starter.md). Lanes started that way end with the line `LANE-FINISHED` and answer advisor notes before they count as finished. It exits with 3 and a warning when no OMP is running for the lane (the task waits).
 Every send checks the current lane list first. When `pots` cannot find or read the lane it says "There is no lane called X. Next: run pots lane list to see the lane names." and queues nothing. The assistant tools answer a name that is not a lane with "There is no lane called X. Lanes now: ..." (named connections) or `unknown connection` (a single setup), and change nothing.
 
 The `bridge_status` tool shows `controller: { mode: 'open' }` for every lane; it reads no file, so a damaged controller file can never fail a status call.

@@ -651,12 +651,13 @@ test('watch commands reject extra arguments and print usage only', async t => {
 
 test('no private path, user name or machine name is written into a shipped watcher file', async () => {
   const own = [os.userInfo().username, os.hostname()].filter(value => value && value.length >= 5).map(value => new RegExp(`\\b${value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'i'));
-  for (const name of ['src/lane-watch.mjs', 'src/lane-status.mjs', 'src/autosetup.mjs', 'src/cli.mjs', 'src/mcp.mjs', 'src/uninstall.mjs', 'src/update.mjs', 'manifest.json', 'scripts/install.ps1',
+  for (const name of ['src/lane-watch.mjs', 'src/lane-status.mjs', 'src/lane-new.mjs', 'src/lane-advisor.mjs', 'docs/lane-starter.md', 'docs/lane-advisor.md', 'src/autosetup.mjs', 'src/cli.mjs', 'src/mcp.mjs', 'src/uninstall.mjs', 'src/update.mjs', 'manifest.json', 'scripts/install.ps1',
     'README.md', 'CHANGELOG.md', 'docs/lane-watch.md', 'docs/coordinator-wakeups.md', 'docs/operations.md', 'docs/protocol.md', 'docs/desktop.md', 'docs/client-setup.md',
     'docs/adapters.md', 'docs/collaborator-check.md', 'docs/release-quickstart.md', 'docs/windows-setup.md']) {
     const text = await fs.readFile(path.resolve(import.meta.dirname, '..', name), 'utf8');
     assert.equal(/\b[A-Za-z]:\\(Users|Windows|Program Files)|\/home\/|\/Users\//.test(text), false, `${name}: absolute private path`);
     for (const pattern of own) assert.equal(pattern.test(text), false, `${name}: contains the current user or machine name`);
+    for (const literal of ['C:\\Users\\', 'EliSi', 'MEGATRON', 'ARCADE', 'W:\\']) assert.equal(text.includes(literal), false, `${name}: contains ${literal}`);
   }
 });
 
@@ -741,4 +742,25 @@ test('coordinator reader: a watcher that died without a trace while the lane was
   await wa.tick();
   const out = await readNewWatchLines([{ name: 'alpha', loaded: a.loaded }], { alive: () => false, now: () => T0 + 30000 });
   assert.match(out.lines.find(line => line.includes('GONE')), /^alpha \S+ \d+ GONE pid=4242 reason=lost$/);
+});
+
+test('watcher: the advisor hook runs only while the lane is idle, its answer becomes one ADVISOR line in plain words, and a hook that fails changes nothing', async t => {
+  const f = await lane(t); let calls = 0, answer = { act: 'sent', n: 1, max: 2, notes: 1 };
+  const watch = f.make({ advise: async () => { calls++; if (answer === 'fail') throw new Error('x'); return answer; } });
+  await watch.start();
+  await f.emit('busy'); f.clock.t += 5000; await watch.tick();
+  await f.emit('idle'); f.clock.t += 5000; await watch.tick();
+  assert.equal(calls, 0, 'not while the lane is working or has not been quiet long enough');
+  f.clock.t += 5000; await watch.tick();
+  assert.equal(calls, 1);
+  assert.deepEqual(kinds(await f.log()), ['START', 'IDLE', 'ADVISOR']);
+  assert.match((await f.log())[2], /^\S+ 3 ADVISOR act=sent n=1 max=2 notes=1$/);
+  const shown = await readNewWatchLines([{ name: 'alpha', loaded: f.loaded }], { alive: () => true });
+  assert.match(shown.lines.at(-1), / ADVISOR act=sent n=1 max=2 notes=1 - asked the lane to answer 1 advisor note\(s\) that came after it finished \(follow-up 1 of 2\)$/);
+  answer = { act: 'none' }; f.clock.t += 5000; await watch.tick();
+  answer = 'fail'; f.clock.t += 5000; await watch.tick();
+  assert.deepEqual(kinds(await f.log()), ['START', 'IDLE', 'ADVISOR'], 'nothing to say, and a failing hook says nothing');
+  await f.emit('busy'); f.clock.t += 5000; await watch.tick();
+  assert.deepEqual(kinds(await f.log()), ['START', 'IDLE', 'ADVISOR', 'BUSY'], 'the watcher keeps working');
+  await watch.stop({ exitCode: 0 });
 });

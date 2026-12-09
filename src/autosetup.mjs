@@ -844,6 +844,15 @@ export async function syncSessions({ connectionsFolder, credentialFile, env, hom
   } finally { await lock.close(); await unlinkRetry(lockFile); }
   return added;
 }
+// `pots lane new`: binds one session it just created, by the same code as syncSessions, under the name the person chose. The caller holds setup.lock (pass `lock`);
+// without `lock` this takes it itself and a busy lock is an EEXIST error. Returns the lane's registry row.
+export async function connectNewSession({ root, connectionsFolder, credentialFile, executable, detect, name, sessionFile, lock }) {
+  const file = await fs.realpath(sessionFile), identity = await sessionIdentity(file);
+  const context = { root, credentialFile, connectionsFolder, executable, detect, options: { name }, node: process.execPath, cli: path.join(runtimeTarget(root), 'bridge.mjs') };
+  const lockFile = path.join(root, 'setup.lock'), own = lock ? null : await acquireLock(lockFile);
+  try { return (await bindSession(context, { file, ...identity })).row; }
+  finally { if (own) { await own.close(); await unlinkRetry(lockFile); } }
+}
 // What bin/mcp.mjs passes to the adapter; an adapter without the controller credential connects nothing by itself.
 export function makeSessionSync(env = process.env, deps = {}) {
   const connectionsFolder = env.OMP_BRIDGE_STATE, credentialFile = env.OMP_BRIDGE_CONTROLLER;

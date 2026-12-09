@@ -6,6 +6,7 @@ import { COMMANDS, isFinishedView, say } from './commands.mjs';
 import { withWriter } from './controller.mjs';
 import { exists } from './setup.mjs';
 import { readWatchState } from './lane-watch.mjs';
+import { advisorBrief } from './lane-advisor.mjs';
 
 const fail = message => { throw new Error(message); };
 export const LANE_ERRORS = ['invalid model id', 'model switch not verified; task not sent', 'prompt delivery not confirmed; lane start failed',
@@ -96,7 +97,7 @@ function sessionTurn(lines, since) {
   return undefined;
 }
 // Reads only the end of the file (it can be very large), in growing steps, and never follows a link.
-async function scanSessionTail(file, inspect) {
+export async function scanSessionTail(file, inspect, max = TAIL_MAX) {
   if (typeof file !== 'string' || !file) return;
   await plain(file);
   const handle = await fs.open(file, 'r');
@@ -110,7 +111,7 @@ async function scanSessionTail(file, inspect) {
       if (start > 0) lines.shift(); // the window starts inside a row
       const turn = inspect(lines);
       if (turn !== undefined) return turn;
-      if (start === 0 || length >= TAIL_MAX) return;
+      if (start === 0 || length >= max) return;
     }
   } finally { await handle.close(); }
 }
@@ -118,22 +119,6 @@ async function scanSessionTail(file, inspect) {
 export async function readSessionTail(file, { since } = {}) {
   const turn = await scanSessionTail(file, lines => sessionTurn(lines, since));
   return turn !== undefined ? turn : since === undefined ? null : { kind: 'inactive', at: since };
-}
-
-// The model the lane's advisor actually answered with, as provider/model, from its newest __advisor*.jsonl next to the lane's session file. null when there is no such record yet.
-export async function advisorModelUsed(sessionFile) {
-  if (typeof sessionFile !== 'string' || !sessionFile.endsWith('.jsonl')) return null;
-  try {
-    const folder = sessionFile.slice(0, -6), files = [];
-    for (const name of await fs.readdir(folder)) if (/^__advisor(\..+)?\.jsonl$/.test(name)) files.push({ file: path.join(folder, name), time: (await fs.stat(path.join(folder, name))).mtimeMs });
-    files.sort((a, b) => b.time - a.time);
-    return await scanSessionTail(files[0]?.file, lines => {
-      for (let i = lines.length - 1; i >= 0; i--) {
-        let message; try { message = JSON.parse(lines[i])?.message; } catch { continue; }
-        if (message?.role === 'assistant' && typeof message.provider === 'string' && typeof message.model === 'string') return `${message.provider}/${message.model}`.slice(0, 120);
-      }
-    }) ?? null;
-  } catch { return null; }
 }
 
 export async function hasSavedUserTurn(file, text, since) {
@@ -446,11 +431,11 @@ export async function lanesStatus(connections, { internal = false } = {}) {
 export async function laneBriefs(connections, names) {
   const { lanes } = await lanesStatus(connections.filter(row => names.includes(row.name)));
   const found = new Map(lanes.map(row => [row.connection, row]));
-  const sessions = new Map(connections.map(row => [row.name, row.loaded?.launch?.sessionFile]));
+  const sessions = new Map(connections.map(row => [row.name, row.loaded?.launch?.sessionFile])), roots = new Map(connections.map(row => [row.name, row.loaded?.settings?.root]));
   return Promise.all(names.map(async name => {
     const row = found.get(name);
     if (!row) return { lane: name, state: 'not on the lane list' };
-    const advisor = await advisorModelUsed(sessions.get(name));
+    const advisor = await advisorBrief({ root: roots.get(name), sessionFile: sessions.get(name) }).catch(() => undefined);
     const state = row.status === 'unknown' ? 'unreadable' : row.stopped ? 'stopped: a task was running and no bridge is running it' : row.status === 'gone' ? 'lost: OMP ended while working' : row.notice?.text ?? row.status;
     return { lane: name, state, model: row.model.actual, lastPlan: row.lastPlanState ? row.lastPlanState + (row.lastPlanReason ? ` (${row.lastPlanReason})` : '') : 'none',
       lastEvent: row.lastEventTime ? new Date(row.lastEventTime).toISOString() : null,

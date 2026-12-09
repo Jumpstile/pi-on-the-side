@@ -1,18 +1,18 @@
 # Lane state and the advisor model
 
-This page explains one thing: how `pots lane state` shows which model your lane's advisor really used. It is for anyone who starts lanes and wants to know whether the advisor they set up is the one that is working.
+This page explains one thing: how `pots lane state` shows which model your lane's advisor really used, and whether its notes were answered. It is for anyone who starts lanes and wants to know whether the advisor they set up is the one that is working. To start a lane with an advisor, see [Starting a lane](lane-starter.md).
 
 ## What it is
 
-An OMP lane can have an advisor. The advisor is a second model that watches each turn and writes notes. OMP saves what the advisor says in a file next to the lane's session. Each advisor answer records the model that gave it.
+An OMP lane can have an advisor. The advisor is a second model that watches each turn and writes notes into the lane's session. OMP saves what the advisor says in a file next to the lane's session. Each advisor answer records the model that gave it.
 
-`pots lane state` reads the newest of those answers. It adds the model to the end of the lane's line. It does not call any model, and it changes nothing.
+`pots lane state` reads the newest of those answers and adds the model to the end of the lane's line. For a lane started with `pots lane new` it also says whether the notes that came after the lane finished were answered. It does not call any model, and it changes nothing. It never reads anything from the advisor's answer except the role, the provider, the model and the time.
 
 Why this helps: the model in your settings and the model that answers can differ. A named advisor in OMP's `WATCHDOG.yml` file with its own `model:` line wins over the `advisor` role in `config.yml`. (This comes from reading how OMP 19.4.9 is built and from the saved advisor records on one PC. It is not yet confirmed by a test run, so check it on your own setup.) The line from `pots lane state` shows what really happened.
 
 ## First-time walkthrough
 
-1. Start a lane the way you normally do, and let it finish at least one turn with the advisor on.
+1. Start a lane, for example with `pots lane new` ([Starting a lane](lane-starter.md)), and let it finish at least one turn with the advisor on.
 2. Open a normal PowerShell window (not inside a lane).
 3. Run this, using your lane's name:
 
@@ -20,13 +20,13 @@ Why this helps: the model in your settings and the model that answers can differ
 pots lane state my-lane
 ```
 
-4. You see one line, for example:
+4. You see one line, for example (made-up model names):
 
 ```
-my-lane: idle; model anthropic/claude-sonnet-5-5; last plan completed; last event 2026-12-09T10:05:00.000Z; advisor anthropic/claude-haiku-5-5
+my-lane: idle; model test/writer-a; last plan completed; last event 2026-12-09T10:05:00.000Z; advisor test/advisor-a, all notes answered
 ```
 
-The last part, `advisor anthropic/claude-haiku-5-5`, is the advisor model that answered. Compare it with the model you chose for the advisor. If they differ, see "Troubleshooting".
+The last part is the advisor. Compare the model with the one you chose. If they differ, you see `OMP used another model` (see below).
 
 You can name more than one lane. Each gets its own line:
 
@@ -40,9 +40,11 @@ A name that is not on your lane list gets this line instead:
 nolane: not on the lane list
 ```
 
-## Options and settings
+## Reading the advisor part
 
-`pots lane state <name> [<more names>]` has no flags. There is nothing to configure in Pi on the Side for this feature, and it has no setting with a default.
+`pots lane state <name> [<more names>]` has no flags. There is nothing to configure in Pi on the Side for this feature, and it has no setting with a default (the follow-up setting `advisorFollowUps` is explained in [Starting a lane](lane-starter.md#the-settings)).
+
+The parts of the line:
 
 | Part of the line | Meaning | Example |
 | --- | --- | --- |
@@ -50,31 +52,67 @@ nolane: not on the lane list
 | `model ...` | The lane's own model, or `unknown` | `model unknown` |
 | `last plan ...` | Result of the last task, or `none` | `last plan completed` |
 | `last event ...` | Time of the last change, or `none` | `last event none` |
-| `advisor ...` | Advisor model that really answered | `advisor anthropic/claude-haiku-5-5` |
+| `advisor ...` | The advisor, in the words below | `advisor test/advisor-a` |
 
-The assistant tool `bridge_lane_state` gives the same facts. When there is an advisor record it adds an `advisor` field with the same text.
+The advisor words, exactly:
 
-Which advisor OMP runs is set in OMP, not here. In OMP, `advisor:` in `config.yml` turns the advisor on. The `advisor` entry under `modelRoles:` sets the default advisor model. A roster file `WATCHDOG.yml` (in your OMP agent folder, or in a project) can list named advisors. An entry there with its own `model:` line uses that model and ignores the role. An entry with no `model:` line uses the role. (Same note: read from OMP, not yet confirmed by a test run.)
+| You see | It means |
+| --- | --- |
+| `advisor off` | The lane was started with the advisor off. |
+| `advisor: no notes yet` | The lane was started with `pots lane new` and the advisor has not written anything yet. |
+| `advisor <model>` | This model answered. You chose it, or chose nothing. |
+| `advisor <model> (you chose <other>; OMP used another model)` | A different model answered than the one you chose. Pi on the Side does not say why. |
+| `advisor "<name>"` | Only the advisor's display name is known, taken from its note, because the advisor's own record could not be read. |
+| `, waiting for its notes` | The lane finished less than 3 minutes ago and no note came after it yet. |
+| `, no note after the finish` | The lane finished more than 3 minutes ago and no note came. |
+| `, 1 note(s) not answered yet` | The lane finished and the advisor added notes after it. ` - follow-ups used 1 of 2` is added once a follow-up was sent. |
+| `, all notes answered` | The lane finished and no note is waiting. |
+
+The "finished" words need a lane started with `pots lane new`, because only those lanes are told to end with the line `LANE-FINISHED` and are sent follow-ups for unanswered notes. How that works is in [The advisor, and how the lane finishes](lane-starter.md#the-advisor-and-how-the-lane-finishes). A lane started another way shows only the model part, and only when OMP has an advisor record for it.
+
+The assistant tool `bridge_lane_state` gives the same facts. When there is something to say it adds an `advisor` field with the same words.
+
+Which advisor OMP runs is set in OMP, not here. In OMP, `advisor:` in `config.yml` turns the advisor on. The `advisor` entry under `modelRoles:` sets the default advisor model. A roster file `WATCHDOG.yml` (in your OMP agent folder, or in a project) can list named advisors. An entry there with its own `model:` line uses that model and ignores the role. An entry with no `model:` line uses the role. (Same note: read from OMP, not yet confirmed by a test run.) For one lane, `pots lane new` gives OMP a small settings file with `--config`; if OMP picks the advisor from a roster entry first, that file cannot change it, and the line above says so.
 
 ## When something is off or missing
 
-- **Advisor off, or it has not answered yet:** the `advisor ...` part is left out. The rest of the line is the same as before. This is normal for a new lane.
-- **Advisor on a fallback model:** the line shows the model that answered, so a fallback shows up as the fallback model. It does not say that a fallback happened. If you did not expect that model, check the OMP files named above.
+- **Advisor off:** the line says `advisor off` for a lane started with `--no-advisor`. For any other lane, the `advisor ...` part is left out when there is no advisor record.
+- **Advisor on another model:** the line shows the model that answered and says `OMP used another model` when you chose a different one. A fallback shows up as the fallback model. It does not say that a fallback happened or why. See "The advisor is not the model I chose" below.
 - **No network:** `pots lane state` works without a network. It only reads files on your PC. It never talks to a model.
-- **Lane not idle:** the line still shows. The state part says what the lane is doing (for example `busy`). The advisor part shows the last answer saved so far.
-- **Record cannot be read:** if the advisor file is damaged, locked, or too odd to read, the `advisor ...` part is left out. The lane's other facts still show.
+- **Lane not idle:** the line still shows. The state part says what the lane is doing (for example `busy`). The advisor part shows the last answer saved so far, and no follow-up is sent while the lane is working.
+- **Record cannot be read:** if the advisor file is damaged, locked, or too odd to read, the model part falls back to the advisor's name from its note, or is left out. The lane's other facts still show.
 - **Lane has no saved session:** there is no advisor part.
+- **OMP's list of models cannot be read:** this concerns starting a lane, not this command; see [Starting a lane](lane-starter.md#pi-on-the-side-could-not-read-omps-model-list).
+- **The task was not sent:** this also concerns starting a lane; see [Starting a lane](lane-starter.md#troubleshooting).
 
 ## Troubleshooting
 
-- **The advisor model is not the one I set.** Open `WATCHDOG.yml` in your OMP agent folder. If an enabled entry has a `model:` line, that model is used. Remove the `model:` line or turn the entry off, then start a new lane. Do this in OMP; Pi on the Side never edits these files.
-- **There is no advisor part at all.** Check that the advisor is on in OMP and that the lane finished a turn. Run `pots lane state` again after the next turn.
-- **It says "not on the lane list".** Run `pots lane list` to see the exact lane names.
-- **It says I am inside a lane.** `pots lane state` only reads, so it works anywhere. Commands that send work, such as `pots lane send`, must be run from a normal PowerShell window or from your assistant.
+### The advisor is not the model I chose
+
+- **What you see:** `advisor <model> (you chose <other model>; OMP used another model)`, or, for a lane started another way, a model that is not the one in your OMP settings.
+- **Why:** OMP used a different advisor than the one asked for. One possible reason is OMP's own named advisor list, `WATCHDOG.yml`: an enabled entry there with its own `model:` line is used before the `advisor` setting. Another is OMP's fallback when the chosen model fails. This is read from how OMP 19.4.9 behaves, it has not been confirmed by a live run, and it is not guaranteed for every OMP version.
+- **What to do:**
+  1. Print where OMP's agent folder is: `if ($env:PI_CODING_AGENT_DIR) { $env:PI_CODING_AGENT_DIR } else { Join-Path $HOME '.omp\agent' }`
+  2. Open `WATCHDOG.yml` in that folder yourself (and the same file in your project, if there is one).
+  3. If an enabled entry has a `model:` line, removing that line, or disabling the entry, lets the advisor setting apply. Start a new lane to see it.
+  4. Do this in OMP. Pi on the Side never reads or edits OMP's files.
+
+### There is no advisor part at all
+
+Check that the advisor is on in OMP and that the lane finished a turn. Run `pots lane state` again after the next turn.
+
+### It says "not on the lane list"
+
+Run `pots lane list` to see the exact lane names.
+
+### It says I am inside a lane
+
+`pots lane state` only reads, so it works anywhere. Commands that send work, such as `pots lane send`, must be run from a normal PowerShell window or from your assistant.
 
 ## Related pages
 
-- [Lane watch](lane-watch.md): how Pi on the Side notices that a lane stopped.
+- [Starting a lane](lane-starter.md): `pots lane new`, the finish line `LANE-FINISHED` and the follow-up that asks the lane to answer advisor notes.
+- [Lane watch](lane-watch.md): how Pi on the Side notices that a lane stopped, and the `ADVISOR` line.
 - [Operations](operations.md): everyday lane status and queue commands.
 - [Desktop adapter](desktop.md): the `bridge_lane_state` tool.
 - [Coordinator wake-ups](coordinator-wakeups.md): how your assistant learns that a lane finished.

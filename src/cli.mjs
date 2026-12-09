@@ -1,12 +1,14 @@
 import {uninstall,UNINSTALL_ERRORS,REVIEW,reviewText} from './uninstall.mjs';
 import { registerConnection, closeConnection, closeFinishedConnections, laneOverview, savedLaneState, readConnections, loadConnections, loadConnectionsTidy, CONNECTION_ERRORS, MAX_CONNECTIONS } from './connections.mjs';
-import { createCredential, acquireController, handoffController, withWriter, withoutControllerSecret, controllerText, CONTROLLER_ERRORS } from './controller.mjs';
+import { createCredential, acquireController, handoffController, withWriter, withoutControllerSecret, controllerText, insideLane, CONTROLLER_ERRORS } from './controller.mjs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { config, initialize, isStaleLock, planStepText, readJson, Store, plain, unlinkRetry, writeJson, QUEUE_LIMIT_MS } from './control.mjs';
-import { hasSavedUserTurn, LANE_ERRORS, laneBriefs, laneSessionRunning, lanesStatus, NOT_RUNNING_NOTE, NOT_RUNNING_WARNING, planBusy, requireModelProven, startLaneTask, switchModel, unstartedPlans, UNSTARTED_TEXT } from './lane-status.mjs';
+import { hasSavedUserTurn, LANE_ERRORS, laneBriefs, laneSessionRunning, lanesStatus, NOT_RUNNING_NOTE, NOT_RUNNING_WARNING, planBusy, readDiagnostic, requireModelProven, startLaneTask, switchModel, unstartedPlans, UNSTARTED_TEXT } from './lane-status.mjs';
+import { advisorStateFor, advisorStep, readAdvisorState, readAdvisorView, readStarterRecord, writeAdvisorState } from './lane-advisor.mjs';
+import { followUpText, newLane, starterArgs } from './lane-new.mjs';
 import { validateSavedSession } from './transcript.mjs';
 import { detectHost } from './host.mjs';
 import { CANCEL_NOTE, CHECKOUT, diagnostic, exists, FIXED, loadSetup, locateOmp, MESSAGES, nodeSupported, OWNER_ONLY,
@@ -27,13 +29,14 @@ const COMMANDS = 'Pi on the Side! commands:\n' +
   '  pots upgrade     get the newest version\n' +
   '  pots doctor      check that your assistant is woken when a lane finishes\n' +
   '  pots status      show what is installed and connected\n' +
+  '  pots lane new <name> --task <file>  start a new lane on a task in its own folder, with your writer model, advisor and lane rules (see docs/lane-starter.md; --dry-run shows what it would do)\n' +
   '  pots lane restore <name>  continue a lane that a restart or crash stopped, or put a closed lane back and continue it (it keeps the limits the lane was started with; limits typed here replace them)\n' +
   '  pots lane close <name>    take a lane that is not running off the list to free a place (its saved session is not touched)\n' +
   '  pots lane close --finished  take every finished lane off the list at once (one lane always stays)\n' +
   '  pots lane list   show each lane on the list as running, finished, or stopped by an error (such as a rate limit) with when to try again, what automatic recovery did, and the lanes you can bring back; tell a stopped lane to continue with pots lane retry <name>\n' +
   '  pots lane command <name> "<command>"  send an OMP command such as "/compact" to a lane; it is saved at once and runs in order (--wait shows the result); pots lane command-status <name> [<id>], command-cancel <name> <id> and command-typing <name> on|off|prove --other-model <model> go with it\n' +
   '  pots lane send <name> "<task>"  queue one task into a lane by its name\n' +
-  '  pots lane state <name> [<more names>]  show only those lanes: state, model, last plan result and last event time (and the advisor model it used, once there is a record)\n' +
+  '  pots lane state <name> [<more names>]  show only those lanes: state, model, last plan result, last event time and the advisor (the model it used and whether its notes were answered, once there is a record)\n' +
   '  pots instructions  print the text to paste into ChatGPT\n' +
   '  pots --version   show the version\n' +
   '  pots uninstall   remove it (pots uninstall --all lists every install that Windows lists and removes them only when --confirm-offline is added)';
@@ -434,7 +437,9 @@ async function start(target, confirm, deps, { restore = false, limits: given = [
   // bridge; the explicit --extension paths still load: the bridge's own first, then any
   // extra extensions the owner listed (extraExtensions). No settings change.
   const extra = await extraExtensions(deps).catch(() => ({ files: [], notes: ['The list of extra OMP extensions could not be used, so this lane starts without them.'] }));
-  const argsFor = restoring => ['--no-extensions', '--extension', EXTENSION, ...extra.files.flatMap(file => ['--extension', file]), restoring ? '--restore' : '--resume', launch.sessionFile, ...limits];
+  // A lane started with `pots lane new` also gets its rules and advisor choice at every start and restore; any other lane gets nothing more.
+  const record = await readStarterRecord(settings.root), starter = await starterArgs(settings.root);
+  const argsFor = restoring => ['--no-extensions', '--extension', EXTENSION, ...extra.files.flatMap(file => ['--extension', file]), ...starter, restoring ? '--restore' : '--resume', launch.sessionFile, ...limits];
   const args = argsFor(restore);
   const environment = { OMP_BRIDGE_CONFIG: current.configFile };
   if (!confirm) {
@@ -460,19 +465,16 @@ async function start(target, confirm, deps, { restore = false, limits: given = [
   // Automatic recovery queues "continue" the same way `pots queue` does, from this wrapper (never from the lane's OMP, which is refused).
   // The one process that is ever closed is the one started just below, with this lane's session file in its arguments.
   const store = current.store, pause = ms => new Promise(resolve => setTimeout(resolve, ms));
-  let stopChild = null, pendingRestart = null, followUp = null;
+  let stopChild = null, pendingRestart = null, followUp = null, currentPid;
   const cancelledRecoveryIds = new Set();
   const recoveryHold = async () => {
     const model = await store.modelHold().catch(() => ({ state: 'unreadable' }));
     if (model?.state === 'pending' || await store.commandHold().catch(() => true)) return { ok: false, held: true };
     return model ? { ok: false } : null;
   };
-  const sendContinue = async (pid, active = () => true) => {
-    if (!active() || !await laneSessionRunning(store, pid) || await planBusy(store, cancelledRecoveryIds)) return { ok: false };
-    const hold = await recoveryHold();
-    if (hold || !active()) return hold ?? { ok: false };
-    const prompt = 'continue', verify = pid !== undefined;
-    const queuedAt = Date.now();
+  // Queues one task and, for a lane this wrapper runs (pid given), waits until OMP has saved it as a user turn.
+  const queueAndConfirm = async (prompt, pid, active) => {
+    const verify = pid !== undefined, queuedAt = Date.now();
     const id = await queuePrompt(store, prompt, deps, verify ? deps.continueWaitMs : undefined);
     if (!verify) return { ok: true };
     const text = planStepText(id, 0, prompt), deadline = performance.now() + deps.continueWaitMs;
@@ -486,6 +488,18 @@ async function start(target, confirm, deps, { restore = false, limits: given = [
     await write(store, deps, () => store.abort(id));
     cancelledRecoveryIds.add(id);
     return { ok: false };
+  };
+  const sendContinue = async (pid, active = () => true) => {
+    if (!active() || !await laneSessionRunning(store, pid) || await planBusy(store, cancelledRecoveryIds)) return { ok: false };
+    const hold = await recoveryHold();
+    if (hold || !active()) return hold ?? { ok: false };
+    return queueAndConfirm('continue', pid, active);
+  };
+  // The advisor follow-up: the same guards as continue, for the one OMP this wrapper runs.
+  const sendFollowUp = async text => {
+    if (!currentPid || pendingRestart || !await laneSessionRunning(store, currentPid) || await planBusy(store, cancelledRecoveryIds)) return { ok: false, skipped: true };
+    const hold = await recoveryHold();
+    return hold ? { ...hold, skipped: true } : queueAndConfirm(text, currentPid, () => true);
   };
   const continueWhenReady = async (pid, active) => {
     const deadline = performance.now() + deps.restartWaitMs;
@@ -520,9 +534,28 @@ async function start(target, confirm, deps, { restore = false, limits: given = [
       if (pendingRestart === attempt) pendingRestart = null;
     }
   };
+  // Lanes started with `pots lane new`: when the writer has ended with the finish line and an advisor note came after it, ask it to answer the notes.
+  // At most record.followUps per task, counted only when delivery was confirmed; a delivery that fails is tried once more and then reported.
+  let failedAt = '', failures = 0;
+  const advise = !record ? undefined : async () => {
+    const view = await readAdvisorView(launch.sessionFile, record.finishLine);
+    const diagnostic = await readDiagnostic(store).catch(() => null);
+    const idle = diagnostic?.idle === true && diagnostic.sessionMatches === true;
+    const state = advisorStateFor(await readAdvisorState(settings.root), view), step = advisorStep({ view, idle, now: deps.now(), state, record });
+    const finishAt = view?.lastAssistant ? new Date(view.lastAssistant.at).toISOString() : '';
+    const done = async (act, fields) => { await writeAdvisorState(settings.root, { ...state, ...fields, reportedFinishAt: finishAt, lastAct: act }); return { act, max: record.followUps, notes: step.notes ?? 0, n: fields.sent ?? state.sent }; };
+    if (state.reportedFinishAt === finishAt && ['quiet', 'limit', 'failed'].includes(state.lastAct)) return undefined;
+    if (step.act === 'quiet' || step.act === 'limit') return done(step.act, {});
+    if (step.act !== 'send') return undefined;
+    const result = await sendFollowUp(followUpText(step.notes));
+    if (result.ok) { failures = 0; return done('sent', { sent: state.sent + 1 }); }
+    if (result.skipped || result.held) return undefined;
+    if (failedAt !== finishAt) { failedAt = finishAt; failures = 0; }
+    return ++failures >= 2 ? done('failed', {}) : undefined;
+  };
   // The lane watcher lives inside this wrapper for exactly as long as OMP runs: no extra process,
   // window or Startup entry. It can never block or fail the launch.
-  const watch = await deps.watch({ root: settings.root, sessionId: settings.sessionId, sessionFile: launch.sessionFile, cwd: settings.cwd, recover, sampleCpu: laneChildCpu }).catch(() => ({ status: 'failed', setChildPid() {}, stop: async () => {} }));
+  const watch = await deps.watch({ root: settings.root, sessionId: settings.sessionId, sessionFile: launch.sessionFile, cwd: settings.cwd, recover, sampleCpu: laneChildCpu, advise }).catch(() => ({ status: 'failed', setChildPid() {}, stop: async () => {} }));
   deps.stderr(WATCH_NOTES[watch.status] ?? WATCH_NOTES.failed);
   if (watch.status === 'running') deps.stderr(WATCH_NOTES.recover);
   let code, attempt = null;
@@ -530,13 +563,13 @@ async function start(target, confirm, deps, { restore = false, limits: given = [
     for (;;) {
       code = await deps.launch({ executable: launch.executable, args: attempt ? argsFor(true) : args, cwd: settings.cwd,
         env: { ...withoutControllerSecret(process.env), ...environment }, onSpawn: (pid, stop) => {
-          watch.setChildPid(pid, Boolean(attempt)); stopChild = stop;
+          watch.setChildPid(pid, Boolean(attempt)); stopChild = stop; currentPid = Number.isSafeInteger(pid) ? pid : undefined;
           if (attempt && Number.isSafeInteger(pid)) {
             const currentAttempt = attempt;
             followUp = continueWhenReady(pid, () => currentAttempt.active).catch(() => ({ ok: false })).then(currentAttempt.resolve);
           }
         } });
-      stopChild = null;
+      stopChild = null; currentPid = undefined;
       if (attempt) { attempt.active = false; await followUp; attempt.resolve({ ok: false }); }
       // Only the child the watcher asked to close is put back.
       attempt = pendingRestart;
@@ -610,13 +643,18 @@ async function dispatch(argv, deps) {
       ...(offTheList.length ? ['Off the list, can be brought back with pots lane restore <lane-name>:', `  ${offTheList.join(', ')}`] : [])].join('\n'));
     return 0;
   }
+  // Starts a new lane on a task: a folder, a session, the writer model, the advisor, the rules and the first message.
+  if (command === 'lane' && target === 'new') {
+    requireNode();
+    return newLane(argv.slice(2), deps, { root: installRoot(deps), cli: path.join(deps.managed, 'bridge.mjs'), storeFor: folder => storeFor(folder, deps.now), queue: (store, prompt) => queuePrompt(store, prompt, deps), writeEnv: writeOf(deps), laneLimits, insideLane: () => insideLane(writeOf(deps)), describe: error => controllerText(diagnostic(error, new Set([...ALLOWED, ...PLAIN]))) });
+  }
   // A short answer for the lanes named: state, model, last plan result and last event time (the same numbers as bridge_lane_state).
   if (command === 'lane' && target === 'state' && argv.length >= 3) {
     requireNode();
     const registry = path.join(installRoot(deps), 'connections'), names = [...new Set(argv.slice(2))];
     const saved = (await exists(path.join(registry, 'connections.json'))) ? (await readConnections(registry)).connections : [];
     const { rows } = await loadConnections({ connections: saved.filter(row => names.includes(row.name)) }, deps.now);
-    for (const lane of await laneBriefs(rows, names)) deps.stdout(lane.model === undefined ? `${lane.lane}: ${lane.state}` : `${lane.lane}: ${lane.state}; model ${lane.model ?? 'unknown'}; last plan ${lane.lastPlan}; last event ${lane.lastEvent ?? 'none'}${lane.advisor ? `; advisor ${lane.advisor}` : ''}`);
+    for (const lane of await laneBriefs(rows, names)) deps.stdout(lane.model === undefined ? `${lane.lane}: ${lane.state}` : `${lane.lane}: ${lane.state}; model ${lane.model ?? 'unknown'}; last plan ${lane.lastPlan}; last event ${lane.lastEvent ?? 'none'}${lane.advisor ? `; ${lane.advisor}` : ''}`);
     return 0;
   }
   // Queues one task into a running lane by its name.

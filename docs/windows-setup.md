@@ -2,7 +2,7 @@
 
 Pi on the Side! lets your AI assistant control multiple OMP sessions through a reliable local connection. It is designed to work across OMP versions; compatibility problems are bugs to fix. Not every past or future release has been tested.
 
-The short guide is [Start here](release-quickstart.md). Everything here is done with the one-line install and the `pots` commands: `pots install`, `pots upgrade`, `pots doctor`, `pots status`, `pots lane list`, `pots lane close`, `pots lane restore`, `pots instructions`, `pots --version` and `pots uninstall`. Windows security and organization policy remain in force; nothing here bypasses script policy, SmartScreen or administrator controls.
+The short guide is [Start here](release-quickstart.md). Everything here is done with the one-line install and the `pots` commands: `pots install`, `pots upgrade`, `pots doctor`, `pots status`, `pots lane new` (see [Starting a lane](lane-starter.md)), `pots lane list`, `pots lane close`, `pots lane restore`, `pots instructions`, `pots --version` and `pots uninstall`. Windows security and organization policy remain in force; nothing here bypasses script policy, SmartScreen or administrator controls.
 
 ## What it can do
 

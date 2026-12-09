@@ -18,7 +18,7 @@ The [local watchdog](coordinator-resume.md#duplicate-events-and-superseded-wake-
 
 ## Cheapest reminder: the lane watcher
 
-Every lane started with the Pi on the Side launcher also keeps a short local log of IDLE, BUSY, RESULT, GONE, ERROR and EXPIRED lines (see [lane watcher](lane-watch.md)). It costs no tokens and no network. A reminder can therefore do only this, instead of a full status review on every wake:
+Every lane started with the Pi on the Side launcher also keeps a short local log of IDLE, BUSY, RESULT, GONE, ERROR, EXPIRED and ADVISOR lines (see [lane watcher](lane-watch.md)). An `ADVISOR act=limit` line means the lane finished with advisor notes it did not answer; read them before you call the lane done. It costs no tokens and no network. A reminder can therefore do only this, instead of a full status review on every wake:
 
 1. Call `bridge_lane_watch_lines` (or, with local command access, the `watch-lines` command Setup prints).
 2. No lines: say nothing and stop. Nothing else runs and nothing is rescheduled differently.

@@ -20,6 +20,7 @@ After the install, `pots` is a real command, like `omp`:
 - `pots upgrade` - get the newest version, then finish its setup for you (connections, the wake-up watchdog and, when wake-ups are on, the self-test). An open lane stays on the version it started with. If the new version cannot start, the upgrade keeps the old one. If finishing setup fails after the switch, the new version stays active and `pots upgrade` tells you to run `pots install` again.
 - `pots doctor` - checks in plain words that an assistant is woken when a lane finishes, and times a test. Anything that is not working is named, with the next step.
 - `pots status` - the version, where it is installed, how many sessions are connected, which assistants are set up and whether wake-ups work (`pots status --details` says more).
+- `pots lane new <name> --task <file>` - starts a new lane on a task, in its own folder, with your models and lane rules. See [Starting a lane](lane-starter.md).
 - `pots lane list` - shows every lane as running or finished, and the lanes you can bring back.
 - `pots lane close <name>` - takes a lane that is not running off the list. `pots lane close --finished` takes every finished lane off at once (one lane always stays).
 - `pots lane restore <name>` - continues a lane that a restart or crash stopped, or puts a closed lane back and continues it.
@@ -44,4 +45,4 @@ Type `pots` alone to see this list.
 
 - Windows has the tested path. The installer only changes files it made itself.
 - The one program path never changes between versions: `<install folder>\runtime\current\bridge.mjs`. The `pots` command is a one-line `pots.cmd` in the WindowsApps folder that runs it.
-- More help: [troubleshooting](windows-setup.md#troubleshooting).
+- More help: [troubleshooting](windows-setup.md#troubleshooting). To start a lane on a task: [Starting a lane](lane-starter.md).
