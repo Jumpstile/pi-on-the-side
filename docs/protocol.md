@@ -18,7 +18,7 @@ authorized local terminal / local assistant
         configured OMP model provider
 ```
 
-The CLI and state store contain no provider/network code. The OMP extension supplies the runtime adapter. Assistants with approved local execution can read the same queue; writes need no credential, and a process inside an OMP lane is refused. Remote assistants cannot access it merely because an API or MCP is available in their product. The optional stdio MCP adapter (`bin/mcp.mjs`, [desktop adapter](desktop.md)) uses explicitly pinned setups. [Controller ownership](controllers.md) adds a local capability digest and exclusive write gate; plan and receipt schemas stay unchanged.
+The CLI and state store contain no provider/network code. The OMP extension supplies the runtime adapter. Assistants with approved local execution can read the same queue; writes need no credential, and any local process except one running inside an OMP lane may write. A per-lane lock stops concurrent changes: a competing write is refused as busy, and a lock left by a crash clears after 60 seconds. Remote assistants cannot access it merely because an API or MCP is available in their product. The optional stdio MCP adapter (`bin/mcp.mjs`, [desktop adapter](desktop.md)) uses explicitly pinned setups. The install keeps the credential and owner records ([controllers](controllers.md)) so going back to 1.0.16 works; plan and receipt schemas stay unchanged.
 
 ## Filesystem wire format
 

@@ -68,7 +68,7 @@ export const TOOLS = Object.freeze([
     description: 'Read the question an OMP lane is waiting on (its Ask box): the id, the form HTML and the named controls with their options. "pending" is null when the lane asks nothing. "receipt" is the lane\'s record of the last question it finished and who answered it.',
     inputSchema: closed(), annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false } },
   { name: 'bridge_ask_answer', title: 'Answer a lane question',
-    description: 'Answer the question the lane is waiting on, by control name: a choice is its option value (or your own text), a checkbox group is a list of strings, a text field is a string, a yes/no card is true or false. The lane continues with exactly this answer and the reply carries its receipt. Requires the existing controller capability.',
+    description: 'Answer the question the lane is waiting on, by control name: a choice is its option value (or your own text), a checkbox group is a list of strings, a text field is a string, a yes/no card is true or false. The lane continues with exactly this answer and the reply carries its receipt. Answering needs no credential and is refused when run from inside an OMP lane.',
     inputSchema: closed({ id: ID, answer: { type: 'object', description: 'Control name mapped to its answer, for example {"color":"blue","notes":"free text"}.', additionalProperties: { oneOf: [{ type: 'string' }, { type: 'number' }, { type: 'boolean' }, { type: 'array', items: { type: 'string' } }] } } }, ['id', 'answer']),
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false } },
 ]);
