@@ -45,7 +45,9 @@ export const ROSTER_MESSAGES = Object.freeze({
   CHECK_BUG: 'Nothing was changed: the change could not be checked, which is a bug in Pi on the Side. Please report it.',
   READ_ONLY: 'Nothing was changed: the file is read-only.',
   CHANGED: 'Nothing was changed: the file changed while it was being checked. Run the command again.',
-  CHANGED_LATE: backup => `Nothing was changed: the file was changed by something else while the fix was being made, so it was left exactly as it is now. Next: run pots doctor --fix-advisor again. The copy ${backup} was not touched and can be deleted.`,
+  CHANGED_LATE: (backup, temp) => `Nothing was changed: the file was changed by something else while the fix was being made, so it was left exactly as it is now. Next: run pots doctor --fix-advisor again. The copy ${backup} was not touched and can be deleted.${temp ? ` A leftover temp file stays and could not be removed: ${temp}. You can delete it.` : ''}`,
+  GUESS_NOTE: "OMP was not found, so this folder is only a guess at where OMP keeps its settings.",
+  GUESS_REFUSED: "Nothing was changed: OMP was not found, so Pi on the Side cannot be sure which folder OMP uses. Next: make sure omp runs in a terminal, then run the command again.",
   NO_BACKUP: code => `Nothing was changed: a backup file could not be made (${code}).`,
   NO_REPLACE: (code, backup) => `Nothing was changed: the file could not be replaced (${code}). It is as it was. The copy ${backup} can be deleted.`,
   UNCONFIRMED: (file, backup) => `NOT WORKING: the change to ${file} could not be confirmed. The old file is saved as ${backup}.\nNext: open ${file} and check it. To undo, copy ${backup} back over it.`,
@@ -57,21 +59,24 @@ const clean = (value, max = 80) => String(value).replace(/[\u0000-\u001f\u007f-\
 const code = error => error?.code ?? 'error';
 
 // ---- OMP's agent folder ------------------------------------------------------------------------------------------------------
+const FULL_PATH = /^(?:[A-Za-z]:[\\/]|\\\\[^\\/]+[\\/][^\\/]+)/;
 export async function findAgentFolder({ env = {}, home, run, executable, fs = fsPromises }) {
   if (executable && run) {
-    // OMP says where its agent folder is. One full path to a folder (or to its config.yml or config.yaml) is believed. Any other answer
-    // (a label, several lines, an error, a path that is not there) is unreadable and no other folder is tried, so a change can never
+    // OMP says where its agent folder is. One full Windows path (a drive letter or a network share) to a folder, or to a file named exactly config.yml or config.yaml, is believed.
+    // Any other answer (a label, several lines, an error, a path without a drive, a path that is not there) is unreadable and no other folder is tried, so a change can never
     // land in a different folder than the one OMP uses.
     try {
       const answer = await run(executable, ['config', 'path'], { timeout: 20000 });
       const line = answer.code === 0 ? String(answer.stdout ?? '').trim() : '';
-      if (line && !/[\r\n]/.test(line) && path.isAbsolute(line)) {
-        if ((await fs.stat(line).catch(() => null))?.isDirectory()) return { folder: line, how: 'omp' };
-        if (/config\.ya?ml$/i.test(line) && (await fs.stat(line).catch(() => null))?.isFile()) return { folder: path.dirname(line), how: 'omp' };
+      if (line && !/[\r\n]/.test(line) && FULL_PATH.test(line)) {
+        const stat = await fs.stat(line).catch(() => null);
+        if (stat?.isDirectory()) return { folder: line, how: 'omp' };
+        if (stat?.isFile() && /^config\.ya?ml$/.test(path.basename(line))) return { folder: path.dirname(line), how: 'omp' };
       }
     } catch { /* an error is an unreadable answer */ }
     return { folder: null, how: 'unreadable' };
   }
+  // OMP was not found: the environment or the home folder is only a guess. The check says so; a change is refused.
   if (env.PI_CODING_AGENT_DIR && path.isAbsolute(env.PI_CODING_AGENT_DIR)) return { folder: env.PI_CODING_AGENT_DIR, how: 'env' };
   return { folder: path.join(home, '.omp', 'agent'), how: 'home' };
 }
@@ -208,7 +213,11 @@ async function readRoster(deps, folder) {
 }
 
 export async function checkAdvisor(deps) {
-  const { folder } = await findAgentFolder(deps), read = await readRoster(deps, folder);
+  const { folder, how } = await findAgentFolder(deps);
+  return { ...await checkFolder(deps, folder), guess: how === 'env' || how === 'home' };
+}
+async function checkFolder(deps, folder) {
+  const read = await readRoster(deps, folder);
   if (read.state !== 'parse') return read;
   const { text, ...result } = read, parsed = parseRoster(text);
   if (!parsed.ok) return unsure(result, parsed.reason, { line: parsed.line });
@@ -223,7 +232,8 @@ export async function checkAdvisor(deps) {
 }
 
 // ---- Texts --------------------------------------------------------------------------------------------------------------------
-export function advisorRows(result) {
+export const advisorRows = result => rowsOf(result).map(row => result.guess ? { ...row, text: `${row.text} ${ROSTER_MESSAGES.GUESS_NOTE}` } : row);
+function rowsOf(result) {
   const row = (ok, text) => [{ ok, text, problem: false }];
   const M = ROSTER_MESSAGES;
   if (result.state === 'none') return [];
@@ -251,7 +261,7 @@ export function previewText(result) {
   const M = ROSTER_MESSAGES, { entry, role } = result, name = clean(entry.name), model = clean(entry.model);
   const roleLine = !role.ok ? M.ROLE_UNREAD() : role.role === null ? M.ROLE_UNSET() : M.ROLE_SET(clean(role.role), model);
   const shown = new TextDecoder('utf-8', { ignoreBOM: true }).decode(result.bytes).split('\n')[entry.modelLine].replace(/\r$/, '');
-  return M.PREVIEW(name, model, roleLine, result.file, entry.modelLine + 1, clean(shown, 200));
+  return M.PREVIEW(name, model, roleLine, result.file, entry.modelLine + 1, clean(shown, 200)) + (result.guess ? `\n${M.GUESS_NOTE}` : '');
 }
 
 // ---- The change ---------------------------------------------------------------------------------------------------------------
@@ -269,6 +279,7 @@ async function stillSame(fs, file, bytes) {
 export async function applyFix(deps, result) {
   const M = ROSTER_MESSAGES, fs = deps.fs ?? fsPromises, answer = settled(result);
   if (answer) return answer;
+  if (result.guess) return { code: 1, text: M.GUESS_REFUSED };
   const { file, entry } = result, folderOf = path.dirname(file), fail = text => ({ code: 1, text });
   // 1. The new text: exactly one line (and its ending) is gone.
   const original = new TextDecoder('utf-8', { ignoreBOM: true }).decode(result.bytes);
@@ -302,7 +313,7 @@ export async function applyFix(deps, result) {
     if (process.platform !== 'win32') await fs.chmod(temp, (await fs.lstat(file)).mode & 0o777);
     // The last look, right before the replacement: if anyone saved the file since it was read, their version stays and nothing is replaced.
     // A very small gap remains between this look and the rename. It cannot be closed without a lock or a conditional replace, so this is not a promise of full safety.
-    if (!await stillSame(fs, file, result.bytes)) { await fs.rm(temp, { force: true }).catch(() => {}); return fail(M.CHANGED_LATE(backup)); }
+    if (!await stillSame(fs, file, result.bytes)) { const kept = await fs.rm(temp, { force: true }).then(() => null, () => temp); return fail(M.CHANGED_LATE(backup, kept)); }
     await fs.rename(temp, file);
   } catch (error) {
     await fs.rm(temp, { force: true }).catch(() => {});

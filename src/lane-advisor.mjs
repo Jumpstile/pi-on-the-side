@@ -95,8 +95,8 @@ export async function readAdvisorModel(sessionFile, view) {
 }
 
 const iso = ms => new Date(ms).toISOString();
-// A follow-up whose delivery was not confirmed but may have happened (`pending`, written just before it was queued) counts as sent, so a crash cannot let one go uncounted.
-const sentFor = (state, view) => state?.taskAt === (view?.taskAt ? iso(view.taskAt) : '') && Number.isSafeInteger(state?.sent) ? state.sent + (state.pending === true ? 1 : 0) : 0;
+// A follow-up is counted before it is queued and never taken back, so a crash or an unknown delivery can only count it, never lose it.
+const sentFor = (state, view) => state?.taskAt === (view?.taskAt ? iso(view.taskAt) : '') && Number.isSafeInteger(state?.sent) ? state.sent : 0;
 // What to do now. Pure: no files, no clock.
 // none: nothing to do. waiting / quiet: finished and no note yet (less / more than ADVISOR_FIRST_NOTE_MS ago). hold: a note is still fresh.
 // send: ask the lane to answer the notes. limit: the follow-ups for this task are used up.
@@ -109,15 +109,15 @@ export function advisorStep({ view, idle, now, state, record }) {
 }
 
 const stateFile = root => path.join(root, 'control', ADVISOR_FILE);
+// The saved count; the first-use value when there is no file yet; null when the file is there but cannot be read (the caller must then send nothing).
 export async function readAdvisorState(root) {
   try {
     const value = await readJson(stateFile(root), 4096);
-    if (value?.version === 1 && typeof value.taskAt === 'string' && Number.isSafeInteger(value.sent) && typeof value.reportedFinishAt === 'string') return { ...value, pending: value.pending === true };
-  } catch { /* none yet */ }
-  return { version: 1, taskAt: '', sent: 0, reportedFinishAt: '', lastAct: '', pending: false };
+    return value?.version === 1 && typeof value.taskAt === 'string' && Number.isSafeInteger(value.sent) && typeof value.reportedFinishAt === 'string' ? value : null;
+  } catch (error) { return error?.code === 'ENOENT' ? { version: 1, taskAt: '', sent: 0, reportedFinishAt: '', lastAct: '' } : null; }
 }
 export const writeAdvisorState = (root, state) => writeJson(stateFile(root), state);
-export const advisorStateFor = (state, view) => ({ ...state, taskAt: view?.taskAt ? iso(view.taskAt) : '', sent: sentFor(state, view), pending: false });
+export const advisorStateFor = (state, view) => ({ ...state, taskAt: view?.taskAt ? iso(view.taskAt) : '', sent: sentFor(state, view) });
 
 const plural = count => `${count} note(s)`;
 // The words `pots lane state` adds for the advisor. undefined when there is nothing to say (a lane without a starter record and without an advisor record).

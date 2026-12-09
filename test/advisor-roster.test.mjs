@@ -159,13 +159,16 @@ test('an agent folder reached through a link is refused and nothing is changed, 
 });
 
 test('when OMP does not answer omp config path with one folder path, nothing is read or changed and no other folder is tried', async t => {
-  const w = await setup(t, LF), bytes = await fs.readFile(w.file), folder = await listing(w.agent);
+  const w = await setup(t, LF), bytes = await fs.readFile(w.file), folder = await listing(w.agent), notConfig = path.join(w.base, 'not-config.yml'), agentNoDrive = w.agent.slice(2);
+  await fs.writeFile(notConfig, 'x');
   const answers = {
     'a label before the path': { code: 0, stdout: `Config path: ${w.agent}\n` },
     'two lines': { code: 0, stdout: `${w.agent}\n${w.agent}\n` },
     'a relative path': { code: 0, stdout: 'agent\n' },
     'a folder that is not there': { code: 0, stdout: path.join(w.base, 'nope') + '\n' },
     'a file that is not a config file': { code: 0, stdout: w.file + '\n' },
+    'a file that only ends in config.yml': { code: 0, stdout: notConfig + '\n' },
+    'a path with no drive letter': { code: 0, stdout: agentNoDrive + '\n' },
     'nothing': { code: 0, stdout: '' },
     'an error': { code: 1, stdout: w.agent + '\n' },
   };
@@ -181,6 +184,24 @@ test('when OMP does not answer omp config path with one folder path, nothing is 
   assert.deepEqual(await listing(w.agent), folder); assert.ok((await fs.readFile(w.file)).equals(bytes));
   const row = advisorRows(await checkAdvisor({ ...w.deps, run: async () => ({ code: 0, stdout: 'x\ny\n', stderr: '' }) }));
   assert.match(row[0].text, /could not be checked: OMP did not give one folder path for its agent folder/);
+});
+
+test('when OMP cannot be found the check says its folder is a guess and --yes refuses to change it', async t => {
+  const w = await setup(t, LF), bytes = await fs.readFile(w.file), folder = await listing(w.agent), noOmp = { ...w.deps, executable: null, run: undefined, env: { PI_CODING_AGENT_DIR: w.agent } };
+  const found = await checkAdvisor(noOmp);
+  assert.match(advisorRows(found)[0].text, /only a guess/); assert.match(previewText(found), /only a guess/);
+  const refused = await w.pots(['doctor', '--fix-advisor', '--yes'], { locate: async () => null });
+  assert.equal(refused.code, 1); assert.match(refused.out, /^Nothing was changed: OMP was not found/);
+  assert.deepEqual(await listing(w.agent), folder); assert.ok((await fs.readFile(w.file)).equals(bytes));
+});
+
+test('a leftover temp file after a late change is named in the message', async t => {
+  const w = await setup(t, LF), edited = LF + '# someone else was here\n';
+  const racing = { ...w.deps.fs, writeFile: async (file, ...rest) => { await w.deps.fs.writeFile(file, ...rest); if (String(file).endsWith('.tmp')) await fs.writeFile(w.file, edited); },
+    rm: async (file, ...rest) => { if (String(file).endsWith('.tmp')) throw Object.assign(new Error('busy'), { code: 'EBUSY' }); return w.deps.fs.rm(file, ...rest); } };
+  const done = await applyFix({ ...w.deps, fs: racing }, await checkAdvisor(w.deps)), temp = (await listing(w.agent)).find(name => name.endsWith('.tmp'));
+  assert.equal(done.code, 1); assert.ok(temp, 'the temp file could not be removed');
+  assert.match(done.text, /A leftover temp file stays and could not be removed: /); assert.ok(done.text.includes(temp), 'the message names it');
 });
 
 test('a change made to the file by someone else while the fix is being prepared is not overwritten', async t => {

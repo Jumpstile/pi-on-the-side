@@ -555,26 +555,22 @@ async function start(target, confirm, deps, { restore = false, limits: given = [
     }
   };
   // Lanes started with `pots lane new`: when the writer has ended with the finish line and an advisor note came after it, ask it to answer the notes.
-  // At most record.followUps per task, counted only when delivery was confirmed; a delivery that fails is tried once more and then reported.
-  let failedAt = '', failures = 0;
+  // At most record.followUps per task. A follow-up is counted before it is queued and the count is never given back, so an unknown delivery (a timeout, a crash) still counts.
+  // When the current task or the saved count cannot be read, nothing is sent.
   const advise = !record ? undefined : async () => {
-    const view = await readAdvisorView(launch.sessionFile, record.finishLine);
+    const view = await readAdvisorView(launch.sessionFile, record.finishLine), saved = await readAdvisorState(settings.root);
+    if (!view?.taskAt || !saved) return undefined;
     const diagnostic = await readDiagnostic(store).catch(() => null);
     const idle = diagnostic?.idle === true && diagnostic.sessionMatches === true;
-    const state = advisorStateFor(await readAdvisorState(settings.root), view), step = advisorStep({ view, idle, now: deps.now(), state, record });
+    const state = advisorStateFor(saved, view), step = advisorStep({ view, idle, now: deps.now(), state, record });
     const finishAt = view?.lastAssistant ? new Date(view.lastAssistant.at).toISOString() : '';
     const done = async (act, fields) => { await writeAdvisorState(settings.root, { ...state, ...fields, reportedFinishAt: finishAt, lastAct: act }); return { act, max: record.followUps, notes: step.notes ?? 0, n: fields.sent ?? state.sent }; };
     if (state.reportedFinishAt === finishAt && ['quiet', 'limit', 'failed'].includes(state.lastAct)) return undefined;
     if (step.act === 'quiet' || step.act === 'limit') return done(step.act, {});
     if (step.act !== 'send') return undefined;
-    // The count on disk says "may have been sent" before the follow-up is queued, so a crash or a failed write after the lane really got it can only count it twice, never zero times.
-    // It becomes a real count only when the queue confirms the delivery. A follow-up that was not delivered is not counted; one whose outcome is unknown stays counted.
-    const result = await sendFollowUp(followUpText(step.notes), () => writeAdvisorState(settings.root, { ...state, pending: true }));
-    if (result.ok) { failures = 0; return done('sent', { sent: state.sent + 1 }); }
+    const result = await sendFollowUp(followUpText(step.notes), () => writeAdvisorState(settings.root, { ...state, sent: state.sent + 1 }));
     if (result.skipped || result.held) return undefined;
-    await writeAdvisorState(settings.root, { ...state, pending: false }).catch(() => {});
-    if (failedAt !== finishAt) { failedAt = finishAt; failures = 0; }
-    return ++failures >= 2 ? done('failed', {}) : undefined;
+    return done(result.ok ? 'sent' : 'failed', { sent: state.sent + 1 });
   };
   // The lane watcher lives inside this wrapper for exactly as long as OMP runs: no extra process,
   // window or Startup entry. It can never block or fail the launch.

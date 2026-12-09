@@ -27,9 +27,6 @@ test('advisorStep asks for the follow-up only when the lane is idle, finished, h
   assert.equal(step({ record: null }), 'none', 'a lane that was not started with pots lane new is never asked');
   assert.equal(step({ state: { taskAt: at(0), sent: 2 } }), 'limit');
   assert.equal(step({ state: { taskAt: at(-5000), sent: 2 } }), 'send', 'a new task starts the count again');
-  assert.equal(step({ state: { taskAt: at(0), sent: 1, pending: true } }), 'limit', 'a follow-up that may have reached the lane but was never counted still counts toward the limit');
-  assert.equal(step({ state: { taskAt: at(0), sent: 1, pending: false } }), 'send');
-  assert.equal(step({ state: { taskAt: at(-5000), sent: 1, pending: true } }), 'send', 'a new task starts the count again');
   const none = { view: { notesAfter: 0, newestNoteAt: null, notesTotal: 0 } };
   assert.equal(step({ ...none, now: T0 + 1000 + ADVISOR_FIRST_NOTE_MS - 1 }), 'waiting');
   assert.equal(step({ ...none, now: T0 + 1000 + ADVISOR_FIRST_NOTE_MS }), 'quiet');
