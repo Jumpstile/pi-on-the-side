@@ -63,7 +63,7 @@ In this order:
 7. **The first task.** Pi on the Side waits up to 60 seconds for the lane to be ready, then sends it a short first message that tells it to read your task file. This goes through the same proven model switch as `pots lane send`.
 8. **The summary.** You see the short paragraph from the walkthrough.
 
-If any check fails, nothing is created and the message says what to do. If the copy of `--source` fails, the start removes only its own private staging folder (and a lanes folder it had just made) and the message ends with `Nothing was left behind.` Once the lane's folder is in place, a failed start deletes nothing in it: the message names that folder, and an OMP session that stays, and says to use another lane name or to move or delete that one folder yourself. If the lane's starter files cannot be written, the lane is taken off the list again (its saved state still keeps the name, so use another lane name) and the message says so.
+If any check fails, nothing is created and the message says what to do. If the copy of `--source` fails, the start deletes nothing. It leaves its private staging folder where it is and the message gives its exact path; it is safe for you to look at and delete yourself. Only an empty folder that this run had just made is removed (with a plain remove, never a recursive one), and if even that fails the message says the folder is still there. Once the lane's folder is in place, a failed start deletes nothing in it either: the message names that folder, and an OMP session that stays, and says to use another lane name. If the lane's starter files cannot be written, the message says whether the lane was taken off the list again or whether that could not be confirmed. The saved state keeps the name either way, so use another lane name; if the lane may still be listed, ask Pi on the Side to close it later with `pots lane close <name>` (it may refuse if it is your only lane).
 
 ## The advisor, and how the lane finishes
 
@@ -307,9 +307,11 @@ Each entry has what you see, why, and what to do.
 
 ### OMP did not save a new session for the lane
 
-- **What you see:** `OMP did not save a new session for the lane, so no lane was started. OMP stopped with exit code 1. Left behind: the lane folder <lanes folder>\docs-fix. Pi on the Side did not remove it. To start again, use another lane name, or move or delete the lane folder yourself first. Next: run omp in a terminal to see what OMP says, then start again.` The second sentence can also be `OMP did not finish within 2 minutes.` or `OMP did not finish normally.`, and is left out when OMP ended normally but no session could be matched. The list after `Left behind:` also names an OMP session when OMP saved one; Pi on the Side did not connect it to a lane and OMP keeps it.
+If OMP did save a session but it was not used, the message starts with `The lane could not start: OMP saved a session, but it was not used.` and then lists that session and the same facts.
+
+- **What you see:** `OMP did not save a new session for the lane, so no lane was started. OMP stopped with exit code 1. Left behind: the lane folder <lanes folder>\docs-fix. Pi on the Side did not remove it. To start again, use another lane name. Next: run omp in a terminal to see what OMP says, then start again.` The second sentence can also be `OMP did not finish within 2 minutes.` or `OMP did not finish normally.`, and is left out when OMP ended normally but no session could be matched. The list after `Left behind:` also names an OMP session when OMP saved one; Pi on the Side did not connect it to a lane and OMP keeps it.
 - **Why:** the short call that creates the session failed (no network, a provider error, a quota or sign-in problem), or OMP saved no matching session, or more than one. Pi on the Side only uses a session it can prove is its own: the call must have ended with exit code 0, and the session must have the id Pi on the Side asked for, or be the one new session in the new folder. It never shows OMP's own text, because that text can contain keys or login lines.
-- **What to do:** run `omp` in a terminal to see what OMP says, fix it, and run the same command again. The lane's folder stays, so the same lane name works again only after you move or delete that one folder yourself. Or use another lane name.
+- **What to do:** run `omp` in a terminal to see what OMP says, fix it, and run the same command again. The lane's folder stays, so use another lane name.
 
 ### Lane <name> was set up and its window opened, but it was not ready within a minute
 
@@ -361,7 +363,7 @@ Each entry has what you see, why, and what to do.
 
 ### The folder <source> is too big to copy for a lane
 
-- **What you see:** `The folder <source folder> is too big to copy for a lane (more than 50,000 files or 20 GB). No lane was started and the partial copy was removed.`
+- **What you see:** `The folder <source folder> is too big to copy for a lane (more than 50,000 files or 20 GB). No lane was started. Left behind: the private staging folder with the partial copy, which is safe for you to look at and delete yourself.`
 - **Why:** a lane's starting copy is limited to 50,000 files or 20 GB.
 - **What to do:** copy a smaller folder, or start without `--source` and let the task say where the project is.
 
@@ -391,7 +393,9 @@ Each entry has what you see, why, and what to do.
 
 ## What it does not do
 
-- A start that fails while it copies `--source` removes only its own private staging folder, and a lanes folder it had just made if that is empty. Once the lane's folder is in place, Pi on the Side never deletes anything in it: not after a failed start, not with `pots lane close`, not when you uninstall.
+- The lanes folder given with `--folder` is remembered only when the settings file has no folder yet and has not changed since it was read; if it changed, nothing is written and the output says `was not saved as your lanes folder`. A save made in the last instant before the file is replaced can still be overwritten.
+
+- A start that fails while it copies `--source` deletes nothing: it leaves its private staging folder and names it (only an empty folder this run had just made is removed, with a plain remove). Once the lane's folder is in place, Pi on the Side never deletes anything in it: not after a failed start, not with `pots lane close`, not when you uninstall.
 - It never edits your OMP settings; the per-lane advisor choice lives in the lane's own private files in the install folder. The separate command `pots doctor --fix-advisor --yes` is the only command that edits a file in OMP's folder, and only when you run it. (`pots lane new` makes OMP write its own session there, as any OMP run does.)
 - It never reads your credentials. It reads only OMP's list of models and its model roles, and from OMP's advisor record only the role, the provider, the model and the time. `pots doctor` also reads OMP's advisor list file `WATCHDOG.yml`, and nothing else in OMP's folder.
 - It does not pick models for you by price or quota; you choose, or OMP's own defaults are used.

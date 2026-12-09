@@ -559,7 +559,7 @@ async function start(target, confirm, deps, { restore = false, limits: given = [
   // When the current task or the saved count cannot be read, nothing is sent.
   const advise = !record ? undefined : async () => {
     const view = await readAdvisorView(launch.sessionFile, record.finishLine), saved = await readAdvisorState(settings.root);
-    if (!view?.taskAt || !saved) return undefined;
+    if (!view?.taskAt || !saved || saved.sent > record.followUps) return undefined;
     const diagnostic = await readDiagnostic(store).catch(() => null);
     const idle = diagnostic?.idle === true && diagnostic.sessionMatches === true;
     const state = advisorStateFor(saved, view), step = advisorStep({ view, idle, now: deps.now(), state, record });

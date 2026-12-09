@@ -109,11 +109,14 @@ export function advisorStep({ view, idle, now, state, record }) {
 }
 
 const stateFile = root => path.join(root, 'control', ADVISOR_FILE);
-// The saved count; the first-use value when there is no file yet; null when the file is there but cannot be read (the caller must then send nothing).
+// The saved count; the first-use value when there is no file yet; null when the file is there but cannot be read or holds an impossible value (the caller must then send nothing).
+// An old file may say pending: true (a follow-up that was reserved but not confirmed): it is counted as one more sent, and pending is never written again.
 export async function readAdvisorState(root) {
   try {
     const value = await readJson(stateFile(root), 4096);
-    return value?.version === 1 && typeof value.taskAt === 'string' && Number.isSafeInteger(value.sent) && typeof value.reportedFinishAt === 'string' ? value : null;
+    if (value?.version !== 1 || typeof value.reportedFinishAt !== 'string' || typeof value.taskAt !== 'string' || !Number.isFinite(Date.parse(value.taskAt)) || !Number.isSafeInteger(value.sent) || value.sent < 0) return null;
+    const { pending, ...rest } = value;
+    return pending === true ? { ...rest, sent: value.sent + 1 } : rest;
   } catch (error) { return error?.code === 'ENOENT' ? { version: 1, taskAt: '', sent: 0, reportedFinishAt: '', lastAct: '' } : null; }
 }
 export const writeAdvisorState = (root, state) => writeJson(stateFile(root), state);

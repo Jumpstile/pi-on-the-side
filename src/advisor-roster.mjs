@@ -232,7 +232,7 @@ async function checkFolder(deps, folder) {
 }
 
 // ---- Texts --------------------------------------------------------------------------------------------------------------------
-export const advisorRows = result => rowsOf(result).map(row => result.guess ? { ...row, text: `${row.text} ${ROSTER_MESSAGES.GUESS_NOTE}` } : row);
+export const advisorRows = result => (result.guess && result.state === 'none' ? [{ ok: true, text: 'No advisor list (WATCHDOG.yml) was found.', problem: false }] : rowsOf(result)).map(row => result.guess ? { ...row, text: `${row.text} ${ROSTER_MESSAGES.GUESS_NOTE}` } : row);
 function rowsOf(result) {
   const row = (ok, text) => [{ ok, text, problem: false }];
   const M = ROSTER_MESSAGES;
@@ -256,12 +256,12 @@ function settled(result) {
 }
 
 export function previewText(result) {
-  const answer = settled(result);
-  if (answer) return answer.text;
+  const answer = settled(result), guess = result.guess ? `\n${ROSTER_MESSAGES.GUESS_NOTE}` : '';
+  if (answer) return answer.text + guess;
   const M = ROSTER_MESSAGES, { entry, role } = result, name = clean(entry.name), model = clean(entry.model);
   const roleLine = !role.ok ? M.ROLE_UNREAD() : role.role === null ? M.ROLE_UNSET() : M.ROLE_SET(clean(role.role), model);
   const shown = new TextDecoder('utf-8', { ignoreBOM: true }).decode(result.bytes).split('\n')[entry.modelLine].replace(/\r$/, '');
-  return M.PREVIEW(name, model, roleLine, result.file, entry.modelLine + 1, clean(shown, 200)) + (result.guess ? `\n${M.GUESS_NOTE}` : '');
+  return M.PREVIEW(name, model, roleLine, result.file, entry.modelLine + 1, clean(shown, 200)) + guess;
 }
 
 // ---- The change ---------------------------------------------------------------------------------------------------------------
@@ -277,9 +277,10 @@ async function stillSame(fs, file, bytes) {
 }
 
 export async function applyFix(deps, result) {
-  const M = ROSTER_MESSAGES, fs = deps.fs ?? fsPromises, answer = settled(result);
-  if (answer) return answer;
+  const M = ROSTER_MESSAGES, fs = deps.fs ?? fsPromises;
   if (result.guess) return { code: 1, text: M.GUESS_REFUSED };
+  const answer = settled(result);
+  if (answer) return answer;
   const { file, entry } = result, folderOf = path.dirname(file), fail = text => ({ code: 1, text });
   // 1. The new text: exactly one line (and its ending) is gone.
   const original = new TextDecoder('utf-8', { ignoreBOM: true }).decode(result.bytes);

@@ -195,6 +195,15 @@ test('when OMP cannot be found the check says its folder is a guess and --yes re
   assert.deepEqual(await listing(w.agent), folder); assert.ok((await fs.readFile(w.file)).equals(bytes));
 });
 
+test('without OMP, no roster and no pin also say the folder is a guess, and --yes refuses before anything else', async t => {
+  for (const text of [null, 'advisors:\n  - name: A\n    enabled: true\n']) {
+    const w = await setup(t, text), noOmp = { ...w.deps, executable: null, run: undefined, env: { PI_CODING_AGENT_DIR: w.agent } }, found = await checkAdvisor(noOmp);
+    assert.match(advisorRows(found)[0].text, /only a guess/, String(text)); assert.match(previewText(found), /only a guess/, String(text));
+    const refused = await applyFix(noOmp, found);
+    assert.equal(refused.code, 1); assert.match(refused.text, /^Nothing was changed: OMP was not found/);
+  }
+});
+
 test('a leftover temp file after a late change is named in the message', async t => {
   const w = await setup(t, LF), edited = LF + '# someone else was here\n';
   const racing = { ...w.deps.fs, writeFile: async (file, ...rest) => { await w.deps.fs.writeFile(file, ...rest); if (String(file).endsWith('.tmp')) await fs.writeFile(w.file, edited); },

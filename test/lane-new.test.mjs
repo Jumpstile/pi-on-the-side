@@ -110,7 +110,7 @@ test('when OMP saves no session, no text from OMP is shown, nothing is bound, an
   w.failSession = true;
   const failed = await w.run(args);
   assert.equal(failed.code, 1);
-  assert.equal(failed.err, `OMP did not save a new session for the lane, so no lane was started. OMP stopped with exit code 1. Left behind: the lane folder ${work}. Pi on the Side did not remove it. To start again, use another lane name, or move or delete the lane folder yourself first. Next: run omp in a terminal to see what OMP says, then start again.`);
+  assert.equal(failed.err, `OMP did not save a new session for the lane, so no lane was started. OMP stopped with exit code 1. Left behind: the lane folder ${work}. Pi on the Side did not remove it. To start again, use another lane name. Next: run omp in a terminal to see what OMP says, then start again.`);
   assert.deepEqual(await w.registryBytes(), before);
   assert.deepEqual(await w.tree(w.lanes), ['docs-fix'], 'only the lane folder: no staging folder, no settings or rules file');
   await assert.rejects(fs.stat(path.join(w.root, 'setup.lock')), { code: 'ENOENT' });
@@ -130,18 +130,42 @@ test('a failed start after the lane folder exists deletes nothing in it, and nam
   w.bootstrap = async ({ id, cwd, sessions }) => { saved = id; await fs.writeFile(path.join(cwd, 'mine.txt'), 'not from the start'); await fs.writeFile(path.join(sessions, `${id}.jsonl`), JSON.stringify({ type: 'session', version: 3, id, cwd }) + '\n'); return { code: 1, stdout: '', stderr: '' }; };
   const failed = await w.run(['docs-fix', '--task', w.task, '--folder', w.lanes, '--source', source]);
   assert.equal(failed.code, 1);
+  assert.ok(failed.err.startsWith('The lane could not start: OMP saved a session, but it was not used.'), failed.err);
   assert.ok(failed.err.includes(`Left behind: the lane folder ${work}; the OMP session ${saved} (OMP keeps it; it was not connected to a lane).`), failed.err);
   assert.doesNotMatch(failed.err, /Nothing was left behind/);
   assert.deepEqual(await w.tree(work), ['a.txt', 'mine.txt', 'sub', path.join('sub', 'b.txt')], 'every file is still there');
   assert.deepEqual(await w.registryBytes(), before, 'the session was not connected');
 });
 
-test('a copy that fails before the lane folder exists removes its staging folder and the lanes folder it made, and the source stays', async t => {
+test('a copy that fails deletes nothing: the staging folder stays, its path is in the message, and the source stays', async t => {
   const w = await world(t), source = path.join(w.base, 'project'), lanes = path.join(w.base, 'NewLanes');
   await fs.mkdir(path.join(source, 'Roms'), { recursive: true }); await fs.writeFile(path.join(source, 'a.txt'), 'a');
-  const tree = await w.tree(w.base), failed = await w.run(['docs-fix', '--task', w.task, '--folder', lanes, '--source', source]);
-  assert.equal(failed.code, 1); assert.match(failed.err, /Nothing was left behind\./);
-  assert.deepEqual(await w.tree(w.base), tree);
+  const failed = await w.run(['docs-fix', '--task', w.task, '--folder', lanes, '--source', source]);
+  assert.equal(failed.code, 1);
+  const staging = (await fs.readdir(lanes)).filter(name => name.startsWith('docs-fix.starting-'));
+  assert.equal(staging.length, 1, 'the staging folder is still there');
+  assert.ok(failed.err.includes(path.join(lanes, staging[0])) && /safe for you to look at and delete yourself/.test(failed.err) && !/Nothing was left behind|was removed/.test(failed.err), failed.err);
+  assert.deepEqual((await fs.readdir(source)).sort(), ['Roms', 'a.txt']);
+});
+
+test('when a lane folder this run made cannot be removed, or the starter files cannot be written, the message tells what really happened', async t => {
+  const w = await world(t), real = fs.writeFile, realRmdir = fs.rmdir;
+  // A lanes folder this run made that cannot be removed is named, never reported as gone. The source holds only a ROMS folder, so the copy fails with an empty staging folder.
+  const noRoom = path.join(w.base, 'NewLanes'), only = path.join(w.base, 'OnlyRoms');
+  await fs.mkdir(path.join(only, 'Roms'), { recursive: true });
+  t.mock.method(fs, 'rmdir', async (dir, ...rest) => { if (String(dir) === noRoom) throw Object.assign(new Error('busy'), { code: 'EBUSY' }); return realRmdir(dir, ...rest); });
+  const stuck = await w.run(['docs-a', '--task', w.task, '--folder', noRoom, '--source', only]);
+  assert.match(stuck.err, /Left behind: the lanes folder .*NewLanes .*still there/); assert.doesNotMatch(stuck.err, /Nothing was left behind/);
+  t.mock.restoreAll();
+  // A starter file fails after the lane is on the list: closed again, or not confirmed.
+  t.mock.method(fs, 'writeFile', async (file, ...rest) => { if (/task\.md\..*\.tmp$/.test(String(file))) throw Object.assign(new Error('disk'), { code: 'EIO' }); return real(file, ...rest); });
+  const closed = await w.run(['docs-b', '--task', w.task, '--folder', w.lanes]);
+  assert.equal(closed.code, 1); assert.match(closed.err, /lane docs-b was taken off the list again, but its saved state keeps the name, so use another lane name/);
+  assert.ok(!JSON.parse(await w.registryBytes()).connections.some(row => row.name === 'docs-b'));
+  t.mock.method(fs, 'copyFile', async () => { throw Object.assign(new Error('disk'), { code: 'EIO' }); });
+  const unsure = await w.run(['docs-c', '--task', w.task, '--folder', w.lanes]);
+  assert.equal(unsure.code, 1); assert.match(unsure.err, /lane docs-c may still be on your list without its starter files \(that could not be confirmed\).*use another lane name; ask Pi on the Side to close it later with pots lane close docs-c \(it may refuse if it is your only lane\)/);
+  assert.doesNotMatch(unsure.err, /can be reused|works again/);
 });
 
 test('--folder is remembered by changing only that one setting, even when settings.json was changed while the lane started', async t => {
@@ -156,6 +180,15 @@ test('--folder is remembered by changing only that one setting, even when settin
   assert.equal(ok.code, 0, ok.err);
   const saved = JSON.parse(await fs.readFile(file, 'utf8'));
   assert.deepEqual([saved.advisorFollowUps, saved.lanesFolder], [4, w.lanes], 'their change is kept and the folder is added');
+});
+
+test('--folder is not remembered when settings.json changes between the last look and the write', async t => {
+  const w = await world(t), file = path.join(w.root, 'lane-starter', 'settings.json'), real = fs.readFile, edited = JSON.stringify({ version: 1, lanesFolder: '', writer: '', advisor: '', advisorFollowUps: 3, warnCost: '', maxCost: '', maxTime: '' });
+  let reads = 0;
+  t.mock.method(fs, 'readFile', async (name, ...rest) => { const bytes = await real(name, ...rest); if (String(name) === file && ++reads === 1) await fs.writeFile(file, edited); return bytes; });
+  const ok = await w.run(['docs-fix', '--task', w.task, '--folder', w.lanes]);
+  assert.equal(ok.code, 0, ok.err); assert.match(ok.out, /was not saved as your lanes folder/);
+  assert.equal(await fs.readFile(file, 'utf8'), edited, 'their save is untouched');
 });
 
 test('a folder another program made at the real staging name is never touched', async t => {
@@ -174,7 +207,7 @@ test('a lane is bound only to a session the start can prove is its own: the OMP 
   // 1. The OMP call fails while another session for the same folder appears: it is not bound, and no task is queued.
   w.bootstrap = async ({ cwd, sessions }) => { await stray(cwd, sessions); return { code: 1, stdout: '', stderr: '' }; };
   const failed = await w.run(['docs-a', '--task', w.task, '--folder', w.lanes]);
-  assert.equal(failed.code, 1); assert.match(failed.err, /^OMP did not save a new session for the lane, so no lane was started\. OMP stopped with exit code 1\. Left behind: the lane folder .*; the OMP session \S+ \(OMP keeps it; it was not connected to a lane\)\./);
+  assert.equal(failed.code, 1); assert.match(failed.err, /^The lane could not start: OMP saved a session, but it was not used\. OMP stopped with exit code 1\. Left behind: the lane folder .*; the OMP session \S+ \(OMP keeps it; it was not connected to a lane\)\./);
   assert.deepEqual(await w.registryBytes(), before); assert.equal(w.opened.length, 0, 'no window'); assert.equal(w.tasks.length, 0, 'no task');
   // 2. The call worked but two other sessions are in the folder: nothing shows which one is ours.
   w.bootstrap = async ({ cwd, sessions }) => { await stray(cwd, sessions); await stray(cwd, sessions); return { code: 0, stdout: 'ready', stderr: '' }; };
@@ -196,10 +229,10 @@ test('a task file inside a ROMS folder is refused before it is opened, and a sou
   assert.equal((await w.run(['roms', '--task', w.task, '--folder', w.lanes])).err, roms, 'the new lane folder itself may not be named ROMS');
   const parent = path.join(w.base, 'Games');
   await fs.mkdir(path.join(parent, 'deep', 'Roms'), { recursive: true }); await fs.writeFile(path.join(parent, 'ok.txt'), 'ok'); await fs.writeFile(path.join(parent, 'deep', 'Roms', 'game.bin'), 'big');
-  const tree = await w.tree(w.base), shown = await w.run(['docs-fix', '--task', w.task, '--folder', w.lanes, '--source', parent]);
+  const shown = await w.run(['docs-fix', '--task', w.task, '--folder', w.lanes, '--source', parent]);
   assert.equal(shown.code, 1);
-  assert.equal(shown.err, `The folder ${parent} holds a folder named ROMS, and Pi on the Side never copies one, so no lane was started. Next: pick a --source that has no folder named ROMS in it. Nothing was left behind.`);
-  assert.deepEqual(await w.tree(w.base), tree, 'nothing was created, not even a partial copy');
+  assert.ok(shown.err.startsWith(`The folder ${parent} holds a folder named ROMS, and Pi on the Side never copies one, so no lane was started. Next: pick a --source that has no folder named ROMS in it. Left behind: the private staging folder `), shown.err);
+  assert.ok(!(await fs.readdir(w.lanes)).some(name => name === 'docs-fix'), 'no lane folder was made');
 });
 
 test('a file named roms is copied like any file, and a --source that is itself named .git is refused before anything is created', async t => {
@@ -293,7 +326,7 @@ test('start gives a lane with a starter record its rules, overlay and --advisor,
 
 // A finished lane with an advisor note older than 30 seconds, started the way its window would start it. `deliver` false: OMP never saves the queued follow-up as a user turn.
 // The fake OMP reads nothing but the plans folder, so it delivers whether or not the saved count can be read.
-async function followUpRun(t, { deliver = true, saved } = {}) {
+async function followUpRun(t, { deliver = true, saved, cap } = {}) {
   const { w, row, state, session } = await startedLane(t), now = Date.now(), at = ms => new Date(now + ms).toISOString();
   const line = value => JSON.stringify(value) + '\n', counter = path.join(state, 'control', 'lane-advisor.json');
   await fs.writeFile(session, (await fs.readFile(session, 'utf8')) +
@@ -301,7 +334,8 @@ async function followUpRun(t, { deliver = true, saved } = {}) {
     line({ type: 'message', timestamp: at(-41000), message: { role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: 'Report written.\nLANE-FINISHED' }] } }) +
     line({ type: 'custom_message', customType: 'advisor', timestamp: at(-40000), content: '<advisory advisor="Test advisor" severity="concern">x</advisory>' }));
   await fs.writeFile(path.join(state, 'control', 'dispatch-diagnostic.json'), JSON.stringify({ version: 1, observedAt: now, supervisorClosed: false, supervisorLockHeld: true, idle: true, sessionMatches: true }));
-  if (saved !== undefined) await fs.writeFile(counter, saved);
+  if (cap) { const record = path.join(w.root, 'lane-starter', 'lanes', path.basename(state), 'record.json'); await fs.writeFile(record, JSON.stringify({ ...JSON.parse(await fs.readFile(record, 'utf8')), followUps: cap })); }
+  if (saved !== undefined) await fs.writeFile(counter, typeof saved === 'function' ? saved(at(-60000)) : saved);
   // The first task has long been handled by OMP.
   const { store } = await loadSetup(state);
   for (const id of await store.ids()) await store.save({ version: 1, id, sessionId: row.binding.sessionId, state: 'failed', reason: 'restart', nextStep: 0, updatedAt: now });
@@ -311,7 +345,7 @@ async function followUpRun(t, { deliver = true, saved } = {}) {
       if (seen.has(name)) continue;
       const plan = JSON.parse(await fs.readFile(path.join(state, 'plans', name), 'utf8')); seen.add(name);
       if (!plan.steps[0].prompt.startsWith('Pi on the Side follow-up:')) continue;
-      atQueue = await fs.readFile(counter, 'utf8').then(JSON.parse, () => null);
+      atQueue = await fs.readFile(counter, 'utf8').then(text => JSON.parse(text)).catch(() => null);
       if (deliver) await fs.appendFile(session, line({ type: 'message', timestamp: new Date().toISOString(), message: { role: 'user', content: planStepText(plan.id, 0, plan.steps[0].prompt) } }));
     }
   } catch { /* the folder is gone: the test is over */ } }, 10);
@@ -345,4 +379,17 @@ test('a follow-up whose delivery is not confirmed stays counted, so the limit of
 test('when the saved follow-up count cannot be read nothing is sent and the file is left as it was', async t => {
   const { acts, followUps, counted } = await followUpRun(t, { saved: '{ not json' });
   assert.deepEqual(acts, [undefined, undefined]); assert.deepEqual(followUps, []); assert.equal(counted, '{ not json');
+});
+
+// Old files may say pending: true (counted as one more sent); impossible values mean nothing is sent and the file stays as it was.
+test('a leftover pending reservation counts as sent at both limits, a replay at the limit sends nothing, and impossible saved values send nothing', async t => {
+  const state = (over) => task => JSON.stringify({ version: 1, taskAt: task, sent: 0, reportedFinishAt: '', lastAct: '', ...over });
+  for (const [cap, over] of [[undefined, { sent: 1, pending: true }], [5, { sent: 4, pending: true }], [undefined, { sent: 2 }]]) {
+    const run = await followUpRun(t, { cap, saved: state(over) });
+    assert.deepEqual(run.followUps, [], JSON.stringify([cap, over])); assert.equal(run.acts[0].act, 'limit'); assert.ok(!('pending' in JSON.parse(run.counted)), 'pending is never written again');
+  }
+  for (const over of [{ sent: -1 }, { sent: 1.5 }, { taskAt: 'not a date' }, { taskAt: '' }, { sent: 3 }]) {
+    const saved = task => state(over)(task), run = await followUpRun(t, { saved });
+    assert.deepEqual(run.followUps, [], JSON.stringify(over)); assert.deepEqual(run.acts, [undefined, undefined]); assert.equal(JSON.parse(run.counted).sent, over.sent ?? 0);
+  }
 });
