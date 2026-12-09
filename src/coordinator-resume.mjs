@@ -5,6 +5,8 @@ import { spawn, execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { plain, readJson, unlinkRetry, writeJson } from './control.mjs';
 import { exists } from './setup.mjs';
+import { resolveResumeExecutable } from './clients.mjs';
+export { resolveResumeExecutable };
 import { readConnections, loadConnections, MAX_CONNECTIONS } from './connections.mjs';
 import { lanesStatus, unreadableEventId } from './lane-status.mjs';
 import { coordinatorHeartbeatFresh } from './coordinator-heartbeat.mjs';
@@ -86,35 +88,6 @@ export async function isElevatedResumeToken({ platform = process.platform, env =
   } catch { return true; }
 }
 
-// Never execute .cmd/.ps1 text. Recognize only the standard npm package layout,
-// validate its declared bin, then invoke the fixed JS entrypoint with Node.
-export async function resolveResumeExecutable(client, configured, { env = process.env, platform = process.platform, node = process.execPath } = {}) {
-  if (platform !== 'win32' || !['claude','chatgpt'].includes(client)) fail();
-  const name = client === 'claude' ? 'claude' : 'codex';
-  const packageName = client === 'claude' ? '@anthropic-ai/claude-code' : '@openai/codex';
-  const entry = client === 'claude' ? 'cli.js' : 'bin/codex.js';
-  const pathValue = Object.entries(env).find(([key]) => key.toUpperCase() === 'PATH')?.[1] || '';
-  const candidates = configured ? [configured] : pathValue.split(';').flatMap(part => {
-    const dir = part.replace(/^"(.*)"$/, '$1');
-    return absolute(dir) && /^[a-z]:[\\/]/i.test(dir) ? [path.join(dir, name + '.exe'), path.join(dir, name + '.cmd')] : [];
-  });
-  for (const file of candidates) {
-    try {
-      if (!absolute(file)) continue;
-      await plain(file);
-      if (/\.exe$/i.test(file)) return { executable: file, prefix: [] };
-      if (path.basename(file).toLowerCase() !== name + '.cmd') continue;
-      const root = path.join(path.dirname(file), 'node_modules', ...packageName.split('/'));
-      const metadata = await readJson(path.join(root, 'package.json'));
-      const bin = typeof metadata.bin === 'string' ? metadata.bin : metadata.bin?.[name];
-      if (metadata.name !== packageName || ![entry, './' + entry].includes(bin)) continue;
-      const script = path.join(root, ...entry.split('/'));
-      await plain(script); await plain(node);
-      return { executable: node, prefix: [script] };
-    } catch { /* Missing, linked or unfamiliar shims are not executable. */ }
-  }
-  fail();
-}
 async function launchResumeClient({ command, args, prompt, cwd, env }, spawnChild = spawn) {
   return await new Promise((resolve, reject) => {
     const child = spawnChild(command, args, { cwd, env, shell: false, detached: true,

@@ -33,7 +33,7 @@ const COMMANDS = 'Pi on the Side! commands:\n' +
   '  pots lane list   show each lane on the list as running, finished, or stopped by an error (such as a rate limit) with when to try again, what automatic recovery did, and the lanes you can bring back; tell a stopped lane to continue with pots lane retry <name>\n' +
   '  pots lane command <name> "<command>"  send an OMP command such as "/compact" to a lane; it is saved at once and runs in order (--wait shows the result); pots lane command-status <name> [<id>], command-cancel <name> <id> and command-typing <name> on|off|prove --other-model <model> go with it\n' +
   '  pots lane send <name> "<task>"  queue one task into a lane by its name, with the install\'s own controller credential (the owner stays the same)\n' +
-  '  pots lane state <name> [<name> ...]  show only those lanes: state, model, last plan result and last event time\n' +
+  '  pots lane state <name> [<more names>]  show only those lanes: state, model, last plan result and last event time\n' +
   '  pots instructions  print the text to paste into ChatGPT\n' +
   '  pots --version   show the version\n' +
   '  pots uninstall   remove it (pots uninstall --all lists every install that Windows lists and removes them only when --confirm-offline is added)';

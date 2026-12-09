@@ -2,11 +2,42 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import os from 'node:os';
-import { plain } from './control.mjs';
+import { plain, readJson } from './control.mjs';
 import { execFile } from 'node:child_process';
-import { resolveResumeExecutable } from './coordinator-resume.mjs';
+const resumeFail = () => { throw new Error('coordinator resume safety check failed'); };
+const absolute = value => typeof value === 'string' && path.isAbsolute(value) && value === path.resolve(value) && !/[\x00-\x1f]/.test(value);
 
-// Windows cannot run an npm .cmd shim without a shell, so it is run the way the resume code already does: Node on the package's own script.
+// Never execute .cmd/.ps1 text. Recognize only the standard npm package layout,
+// validate its declared bin, then invoke the fixed JS entrypoint with Node.
+export async function resolveResumeExecutable(client, configured, { env = process.env, platform = process.platform, node = process.execPath } = {}) {
+  if (platform !== 'win32' || !['claude','chatgpt'].includes(client)) resumeFail();
+  const name = client === 'claude' ? 'claude' : 'codex';
+  const packageName = client === 'claude' ? '@anthropic-ai/claude-code' : '@openai/codex';
+  const entry = client === 'claude' ? 'cli.js' : 'bin/codex.js';
+  const pathValue = Object.entries(env).find(([key]) => key.toUpperCase() === 'PATH')?.[1] || '';
+  const candidates = configured ? [configured] : pathValue.split(';').flatMap(part => {
+    const dir = part.replace(/^"(.*)"$/, '$1');
+    return absolute(dir) && /^[a-z]:[\\/]/i.test(dir) ? [path.join(dir, name + '.exe'), path.join(dir, name + '.cmd')] : [];
+  });
+  for (const file of candidates) {
+    try {
+      if (!absolute(file)) continue;
+      await plain(file);
+      if (/\.exe$/i.test(file)) return { executable: file, prefix: [] };
+      if (path.basename(file).toLowerCase() !== name + '.cmd') continue;
+      const root = path.join(path.dirname(file), 'node_modules', ...packageName.split('/'));
+      const metadata = await readJson(path.join(root, 'package.json'));
+      const bin = typeof metadata.bin === 'string' ? metadata.bin : metadata.bin?.[name];
+      if (metadata.name !== packageName || ![entry, './' + entry].includes(bin)) continue;
+      const script = path.join(root, ...entry.split('/'));
+      await plain(script); await plain(node);
+      return { executable: node, prefix: [script] };
+    } catch { /* Missing, linked or unfamiliar shims are not executable. */ }
+  }
+  resumeFail();
+}
+
+// Windows cannot run an npm .cmd shim without a shell, so Claude Code's .cmd is run the way the resume code already does: Node on the package's own script.
 export async function claudeCommand(exe, args, env = process.env) {
   if (!/\.cmd$/i.test(exe)) return { command: exe, args };
   const { executable, prefix } = await resolveResumeExecutable('claude', exe, { env });
