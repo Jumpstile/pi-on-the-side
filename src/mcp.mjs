@@ -18,7 +18,7 @@ import { readNewWatchLines, WATCH_ERRORS } from './lane-watch.mjs';
 // here listens on a network or starts OMP. Any assistant on this PC may
 // write; a process inside an OMP lane is refused at the write boundary (withWriter).
 const PROTOCOL_VERSION = '2025-06-18';
-const SERVER_INFO = Object.freeze({ name: 'omp-session-bridge', version: '1.0.16' });
+const SERVER_INFO = Object.freeze({ name: 'omp-session-bridge', version: '1.0.17' });
 const MAX_FRAME = 64 * 1024;
 const MAX_PENDING = 16;
 const MAX_RETAINED = MAX_PENDING * MAX_FRAME;
