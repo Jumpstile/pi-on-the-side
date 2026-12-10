@@ -197,7 +197,7 @@ function parseFlags(argv) {
 
 const OPEN_WINDOW = "$a=@($env:POTS_CLI,'start',$env:POTS_STATE,'--confirm-offline')+@($env:POTS_LIMITS -split ' ' | Where-Object { $_ }); $q=[string][char]34; Start-Process -FilePath $env:POTS_NODE -ArgumentList ($a | ForEach-Object { $q+$_+$q }) -WindowStyle Normal";
 export const openLaneWindow = ({ node, cli, state, limits, env, spawnFn = spawn }) => spawnFn('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(OPEN_WINDOW, 'utf16le').toString('base64')],
-  { windowsHide: true, detached: true, stdio: 'ignore', env: { ...withoutControllerSecret(env), POTS_NODE: node, POTS_CLI: cli, POTS_STATE: state, POTS_LIMITS: limits.join(' ') } }).unref();
+  { windowsHide: true, stdio: 'ignore', env: { ...withoutControllerSecret(env), POTS_NODE: node, POTS_CLI: cli, POTS_STATE: state, POTS_LIMITS: limits.join(' ') } }).unref();
 
 const MAX_TASK = 65536, MAX_FILES = 50000, MAX_BYTES = 20 * 1024 ** 3, EXCLUDED = '.git';
 const pause = ms => new Promise(resolve => setTimeout(resolve, ms));

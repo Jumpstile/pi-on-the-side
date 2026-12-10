@@ -302,6 +302,22 @@ test('the window opener hands paths with spaces and an apostrophe over in enviro
   assert.ok(!/lane state|brien|folder with spaces/.test(script), 'no value is pasted into the script');
 });
 
+// The real thing, with no stand-in: the opener's PowerShell has to start the program it is given, in a window that has a terminal. Spawned detached (1.0.18), that PowerShell had no console and ended without starting anything, so no lane ever came up. A console window flashes for a moment.
+test('the window opener really starts the program it is given, in a window with a terminal', { skip: process.platform !== 'win32' }, async t => {
+  const dir = await fs.mkdtemp(path.join(await fs.realpath(os.tmpdir()), "bridge window 's "));
+  t.after(() => fs.rm(dir, { recursive: true, force: true, maxRetries: 3 }));
+  const probe = path.join(dir, 'probe.mjs'), marker = path.join(dir, 'ran.json'), state = path.join(dir, 'lane state');
+  await fs.writeFile(probe, "import fs from 'node:fs'; fs.writeFileSync(process.env.POTS_TEST_MARKER, JSON.stringify({ args: process.argv.slice(2), terminal: process.stdin.isTTY === true }));\n");
+  openLaneWindow({ node: process.execPath, cli: probe, state, limits: ['--max-time', '2h'], env: { ...process.env, POTS_TEST_MARKER: marker } });
+  let ran;
+  for (let tries = 0; !ran && tries < 300; tries++) {
+    ran = await fs.readFile(marker, 'utf8').then(JSON.parse, () => undefined);
+    if (!ran) await new Promise(resolve => setTimeout(resolve, 100));
+  }
+  assert.ok(ran, 'the window command never started the program');
+  assert.deepEqual(ran, { args: ['start', state, '--confirm-offline', '--max-time', '2h'], terminal: true });
+});
+
 // A lane started by the fake run, ready to be started the way its window would start it.
 async function startedLane(t, ...flags) {
   const w = await world(t);

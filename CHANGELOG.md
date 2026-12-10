@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.19
+
+- Fixed: `pots lane new` now opens the lane window and OMP starts in it, also when you run it from a remote or background shell. Before, the window could fail to open and the lane stayed stopped.
+
 ## 1.0.18
 
 - New: `pots lane new <name> --task <file>` starts a lane in one command. It makes the lane's own folder inside the folder you choose for the project, starts OMP there on the writer model you pick (or OMP's default), gives it your lane rules, turns on the advisor you pick (or OMP's own, or none), and sends your task once the lane is ready. `--dry-run` shows what it would do without starting anything. See docs/lane-starter.md.
