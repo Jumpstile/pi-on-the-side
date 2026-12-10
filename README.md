@@ -18,7 +18,7 @@ Without it, you copy each task into the right OMP window yourself, watch the win
 - **Several projects at once, kept apart.** Each project has its own queue, plans and results.
 - **You stay in charge.** You approve each task. `/bridge disable` pauses new work. You can cancel work before OMP accepts it.
 - **One command starts a lane.** `pots lane new <name> --task <file>` makes a folder, starts OMP there on the model you chose, gives it your lane rules and sends the task.
-- **A second model reviews the work.** An advisor model reads each turn and adds notes, and the lane is asked to answer them before it says `LANE-FINISHED`. Pi on the Side asks OMP for this. It is not yet confirmed with a live OMP.
+- **A second model reviews the work.** An advisor model reads each turn and adds notes, and the lane is asked to answer them before it says `LANE-FINISHED`. Pi on the Side asks OMP for this. Live runs confirmed it: the advisor runs, writes notes, and the lane answers them.
 - **A restart does not lose a lane.** `pots lane restore <name>` continues a lane that a restart or crash stopped.
 
 ## Example: two small projects

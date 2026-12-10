@@ -8,7 +8,7 @@ An OMP lane can have an advisor. The advisor is a second model that watches each
 
 `pots lane state` reads the newest of those answers and adds the model to the end of the lane's line. For a lane started with `pots lane new` it also says whether the notes that came after the lane finished were answered. It does not call any model, and it changes nothing. It never reads anything from the advisor's answer except the role, the provider, the model and the time.
 
-Why this helps: the model in your settings and the model that answers can differ. A named advisor in OMP's `WATCHDOG.yml` file with its own `model:` line wins over the `advisor` role in `config.yml`. (This comes from reading how OMP 19.4.9 is built and from the saved advisor records on one PC. It is not yet confirmed by a test run, so check it on your own setup.) The line from `pots lane state` shows what really happened.
+Why this helps: the model in your settings and the model that answers can differ. One real cause: the model you chose hit its provider's usage limit, so OMP used the model in its own fallback list. Another: a named advisor in OMP's `WATCHDOG.yml` file with its own `model:` line wins over the `advisor` role in `config.yml`. (This comes from reading how OMP 19.4.9 is built and from the saved advisor records on one PC. It is not yet confirmed by a test run, so check it on your own setup.) The line from `pots lane state` shows what really happened.
 
 ## First-time walkthrough
 
@@ -129,7 +129,7 @@ The preview (with or without `--dry-run`) is allowed inside a lane, because it w
 ### The advisor is not the model I chose
 
 - **What you see:** `advisor <model> (you chose <other model>; OMP used another model)`, or, for a lane started another way, a model that is not the one in your OMP settings.
-- **Why:** OMP used a different advisor than the one asked for. One possible reason is OMP's own named advisor list, `WATCHDOG.yml`: an enabled entry there with its own `model:` line is used before the `advisor` setting. Another is OMP's fallback when the chosen model fails. This is read from how OMP 19.4.9 behaves, it has not been confirmed by a live run, and it is not guaranteed for every OMP version.
+- **Why:** OMP used a different advisor than the one asked for. One possible reason is OMP's own named advisor list, `WATCHDOG.yml`: an enabled entry there with its own `model:` line is used before the `advisor` setting. Another, seen in live runs, is the chosen model's provider usage limit: OMP then uses the model in its own fallback list. The `WATCHDOG.yml` part is read from how OMP 19.4.9 behaves, it has not been confirmed by a live run, and it is not guaranteed for every OMP version.
 - **What to do:**
   1. Run `pots doctor --fix-advisor`. It changes nothing. It says whether OMP's advisor list pins a model, and shows the one line it would remove.
   2. If that is what you want, run `pots doctor --fix-advisor --yes`. It saves a copy of the file next to it first, removes only that line, and says where the copy is.
