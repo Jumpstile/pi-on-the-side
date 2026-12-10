@@ -3,6 +3,7 @@
 ## 1.0.19
 
 - Fixed: `pots lane new` now opens the lane window and OMP starts in it, also when you run it from a remote or background shell. Before, the window could fail to open and the lane stayed stopped.
+- Fixed: the first `pots lane new` after a new release no longer leaves the lane without OMP: its window now starts OMP instead of updating first (`pots upgrade` still updates). The "not ready within a minute" message now says only what is known and points to `pots lane list` and the `pots lane send` line.
 
 ## 1.0.18
 

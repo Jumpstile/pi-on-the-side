@@ -45,7 +45,7 @@ const USAGE = COMMANDS + '\n\n' +
   'Pi on the Side! lets your AI assistant control multiple Oh My Pi (OMP) sessions through a reliable local connection.\n' +
   'It is designed to work across OMP versions; compatibility problems are bugs to fix, though not every past or future release has been tested. Choose a named project, send one approved task, check recorded progress, and cancel before OMP accepts it. Queued work may continue through a temporary assistant-connection interruption only while OMP and its provider remain available; this is not guaranteed. Receipts are observations, not proof of success; work that did not complete is never replayed automatically.\n' +
   'Uninstall: uninstall <installation-root> [--all] [--confirm-offline] [--purge --confirm-purge]\n' +
-  'Usage: bridge.mjs setup-auto (connects every saved session; --session <saved-file> connects only that one) [--root <private-folder>] [--name <connection>] [--session-dir <sessions-folder>] [--clients claude|chatgpt|both] [--coordinator-wakeups | --no-coordinator-wakeups] | connect <connections-folder> <name> <saved-state-folder> | setup <saved-session.jsonl> <new-state-folder> | start <state-folder> [--confirm-offline] | ' +
+  'Usage: bridge.mjs setup-auto (connects every saved session; --session <saved-file> connects only that one) [--root <private-folder>] [--name <connection>] [--session-dir <sessions-folder>] [--clients claude|chatgpt|both] [--coordinator-wakeups | --no-coordinator-wakeups] | connect <connections-folder> <name> <saved-state-folder> | setup <saved-session.jsonl> <new-state-folder> | start <state-folder> [--confirm-offline [--no-update]] | ' +
   'Resume opt-in: --resume-cli none|claude|chatgpt|both --resume-cloud none|claude|chatgpt|both --handoff-file <absolute-file> [--claude-executable <absolute-exe>] [--codex-executable <absolute-exe>] [--claude-session <id> | --claude-continue] [--resume-dry-run] [--resume-poll-ms 1000..15000]. Cloud text is manual best-effort; fresh sessions lack memory/local access and may stall on permissions. CLI resume is the reliable path.\n' +
   'controller-create <new-credential-file> | controller-acquire <state-folder> <credential-file> | controller-handoff <state-folder> <current-credential-file> <next-credential-file> | ' +
   'command <state-folder> <command-id> <slash-command> | command-status <state-folder> <command-id> | command-cancel <state-folder> <command-id> | ' +
@@ -422,7 +422,7 @@ async function refreshNode(deps) {
   deps.stderr(again.ok ? (again.text || 'Done.') : `Refreshing it failed, so this start goes on with the current copy. Next: run pots install.${again.text ? ' ' + again.text : ''}`);
 }
 
-async function start(target, confirm, deps, { restore = false, limits: given = [], relist } = {}) {
+async function start(target, confirm, deps, { restore = false, limits: given = [], relist, noUpdate = false } = {}) {
   const root = path.resolve(target);
   if (confirm) await refreshNode(deps);
   if (restore) { await freeForRestore(root, deps); await relist?.(); }
@@ -435,8 +435,9 @@ async function start(target, confirm, deps, { restore = false, limits: given = [
   // confirmed start activate inside the lock boundary. This process has the
   // old code loaded, so after activating it exits without launching OMP.
   // A failed or deferred update keeps and launches the current version.
+  // --no-update skips all of this: the window of `pots lane new` passes it, because that window has to bring OMP up.
   let update;
-  if (deps.managed && !restore) {
+  if (deps.managed && !restore && !noUpdate) {
     try { update = await applyUpdate(root, { gh: deps.gh, managed: deps.managed, prerelease: true, confirm, io: deps.io, now: deps.now, probe: deps.startCheck ?? startCheck }); }
     catch { update = { status: 'failed' }; }
     update = { ...update, note: noteOf(update) };
@@ -848,9 +849,9 @@ async function dispatch(argv, deps) {
       return 0;
     }
     case 'start': {
-      const confirmed = rest[0] === '--confirm-offline';
+      const confirmed = rest[0] === '--confirm-offline', noUpdate = confirmed && rest[1] === '--no-update';
       requireNode();
-      return start(target, confirmed, deps, { limits: laneLimits(confirmed ? rest.slice(1) : rest) });
+      return start(target, confirmed, deps, { limits: laneLimits(confirmed ? rest.slice(noUpdate ? 2 : 1) : rest), noUpdate });
     }
     case 'watch-lines': {
       if (!(rest.length === 0 || (rest.length === 1 && rest[0] === '--peek'))) usage();

@@ -59,7 +59,7 @@ In this order:
 3. **A session.** OMP makes a new session in that folder with one very short call (the prompt is `Reply with exactly the word ready.`). This is the only money spent before your task. Pi on the Side uses that session only when the call ended with exit code 0 and it can prove the session is its own: it has the id Pi on the Side asked for, or it is the one new session in the new folder. Anything else stops the start, and your task is never sent before that. (Pi on the Side asks OMP for that id; whether a live OMP always saves the session under it is not yet confirmed. If it does not, the one new session in the folder is used, and that choice is a guess from the folder and the time, not a proof.)
 4. **Binding.** The session is added to your lane list, with its own state folder and launcher, the same way `pots install` does it. This happens while Pi on the Side holds its setup lock, so the assistant connection cannot add the session first under an automatic name.
 5. **The lane's own files.** The lane's record, a copy of the rules, a copy of the task, and the advisor settings for this lane are saved in the install folder (see [Where the files are](#where-the-files-are)).
-6. **The window.** One window opens and runs the same `start` command that `pots lane restore` uses later, so a restored lane has the same rules and advisor.
+6. **The window.** One window opens and runs the same `start` command that `pots lane restore` uses later, so a restored lane has the same rules and advisor. Unlike a plain `start`, this window does not look for a newer Pi on the Side first (a start that finds one switches to it and ends without starting OMP). Run `pots upgrade` when you want the newest version.
 7. **The first task.** Pi on the Side waits up to 60 seconds for the lane to be ready, then sends it a short first message that tells it to read your task file. This goes through the same proven model switch as `pots lane send`.
 8. **The summary.** You see the short paragraph from the walkthrough.
 
@@ -234,7 +234,7 @@ When the advisor is off, the first bullet and the last sentence are left out.
 
 A flag used twice, a flag without its value, or a flag that does not exist prints the usage line and exits with code 2.
 
-Exit codes: `0` the lane started and the task was sent; `1` a check failed or something went wrong (the message says what); `2` the command line was wrong; `3` the lane was set up and its window opened, but it was not ready within a minute, so the task was not sent.
+Exit codes: `0` the lane started and the task was sent; `1` a check failed or something went wrong (the message says what); `2` the command line was wrong; `3` the lane was set up and its window was started, but Pi on the Side could not confirm within a minute that OMP is ready, so the task was not sent.
 
 ## When something is off or missing
 
@@ -244,7 +244,7 @@ Exit codes: `0` the lane started and the task was sent; `1` a check failed or so
 - **The lane is not idle yet:** the advisor follow-up waits; nothing is sent to a lane that is working.
 - **OMP's model list cannot be read:** no lane is started. Run `omp models` to see why.
 - **A model is not in OMP's list:** no lane is started; the message suggests close names.
-- **The lane window did not get ready in a minute:** the lane exists but the task was not sent; the message gives the exact `pots lane send` command to send it.
+- **OMP was not confirmed ready in a minute:** the lane exists but the task was not sent; the message tells you to run `pots lane list` and gives the exact `pots lane send` command to send it.
 - **The task was not sent:** see the same two entries in [Troubleshooting](#troubleshooting). The lane is complete; you can send the task yourself.
 
 ## Troubleshooting
@@ -313,11 +313,11 @@ If OMP did save a session but it was not used, the message starts with `The lane
 - **Why:** the short call that creates the session failed (no network, a provider error, a quota or sign-in problem), or OMP saved no matching session, or more than one. Pi on the Side only uses a session it can prove is its own: the call must have ended with exit code 0, and the session must have the id Pi on the Side asked for, or be the one new session in the new folder. It never shows OMP's own text, because that text can contain keys or login lines.
 - **What to do:** run `omp` in a terminal to see what OMP says, fix it, and run the same command again. The lane's folder stays, so use another lane name.
 
-### Lane <name> was set up and its window opened, but it was not ready within a minute
+### Lane <name> was set up and its window was started, but OMP was not confirmed ready
 
-- **What you see:** `Lane docs-fix was set up and its window opened, but it was not ready within a minute, so the task was not sent. Next: when the window shows OMP waiting, send it with: pots lane send docs-fix "<first message>"` and exit code 3. The real command is printed with the full first message.
-- **Why:** OMP was slow to start in the new window, or it is waiting for something (a sign-in, a question).
-- **What to do:** look at the window. When OMP waits for input, run the printed `pots lane send` command. The lane is complete and on your lane list.
+- **What you see:** `Lane docs-fix was set up and its window was started. Pi on the Side could not confirm within a minute that OMP is ready, so the task was not sent. Run pots lane list to see if the lane is running. Next: when the window shows OMP waiting, send it with: pots lane send docs-fix "<first message>"` and exit code 3. The real command is printed with the full first message.
+- **Why:** OMP was slow to start in the new window, or it is waiting for something (a sign-in, a question), or it did not start there. Pi on the Side only sees that OMP did not report ready, so it cannot tell which.
+- **What to do:** run `pots lane list` to see if the lane is running. When OMP waits for input in the window, run the printed `pots lane send` command. The lane is complete and on your lane list.
 
 ### The writer model could not be confirmed
 

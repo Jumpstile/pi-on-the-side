@@ -674,6 +674,18 @@ test('managed start checks and stages on preview, activates on confirmed start w
   assert.equal(w.launches.length, 1);
 });
 
+// The window `pots lane new` opens runs `start --confirm-offline --no-update`. Without --no-update (the test above) a start that finds a newer release switches to it and ends without OMP, which left a new lane with no OMP.
+test('start --no-update launches OMP at once when a newer release is published: GitHub is not asked, nothing is switched, the limits still reach OMP', async t => {
+  const w = await installed(t), feed = w.feed();
+  const result = await w.call(['start', w.state, '--confirm-offline', '--no-update', '--max-time', '2h'], { gh: feed.gh, ...w.managed });
+  assert.equal(result.code, 0, result.err);
+  assert.equal(w.launches.length, 1, 'OMP was started');
+  assert.deepEqual(w.launches[0].args.slice(-2), ['--max-time', '2h']);
+  assert.ok(!w.launches[0].args.includes('--no-update'), 'OMP is not given the option');
+  assert.equal(feed.calls.length, 0, 'GitHub was not asked');
+  assert.deepEqual(await w.pointer(), { version: 1, current: '0.1.0', previous: null }, 'no version was switched');
+});
+
 test('managed start keeps and launches the current version when the check fails or apply defers', async t => {
   const w = await installed(t);
   const down = fakeGh([], {}, { metadata: async () => ({ code: 1, stdout: Buffer.alloc(0), stderr: 'error connecting to api.github.com' }) });

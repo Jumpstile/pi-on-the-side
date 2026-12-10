@@ -315,7 +315,16 @@ test('the window opener really starts the program it is given, in a window with 
     if (!ran) await new Promise(resolve => setTimeout(resolve, 100));
   }
   assert.ok(ran, 'the window command never started the program');
-  assert.deepEqual(ran, { args: ['start', state, '--confirm-offline', '--max-time', '2h'], terminal: true });
+  assert.deepEqual(ran, { args: ['start', state, '--confirm-offline', '--no-update', '--max-time', '2h'], terminal: true });
+});
+
+test('a lane that is not confirmed ready within the wait gets no task, and the message says only what is known and what to do next', async t => {
+  const w = await world(t), late = await w.run(['docs-fix', '--task', w.task, '--folder', w.lanes], { laneDiagnostic: async () => null });
+  const lane = JSON.parse(await w.registryBytes()).connections.find(row => row.name === 'docs-fix');
+  assert.equal(late.code, 3); assert.equal(w.opened.length, 1, 'the window was started'); assert.equal(w.tasks.length, 0, 'no task was sent');
+  assert.doesNotMatch(late.err, /window opened/, 'the starter cannot tell that the window opened');
+  assert.match(late.err, /could not confirm within a minute that OMP is ready, so the task was not sent\. Run pots lane list to see if the lane is running\. Next: /);
+  assert.ok(late.err.endsWith(`pots lane send docs-fix "${firstMessage('docs-fix', lane.root)}"`), 'the exact command that sends the task by hand is printed');
 });
 
 // A lane started by the fake run, ready to be started the way its window would start it.

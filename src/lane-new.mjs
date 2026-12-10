@@ -25,7 +25,7 @@ export const LANE_NEW_MESSAGES = Object.freeze({
   SETUP_BUSY_NEW: 'Another Pi on the Side setup is running right now, so no lane was started. Next: wait a minute and run the same command again.',
   SESSION_NOT_FOUND: 'OMP did not save a new session for the lane, so no lane was started.<OMP result> <cleanup sentence> Next: run omp in a terminal to see what OMP says, then start again.',
   SESSION_NOT_USED: 'The lane could not start: OMP saved a session, but it was not used.<OMP result> <cleanup sentence> Next: run omp in a terminal to see what OMP says, then start again.',
-  NOT_READY: 'Lane <name> was set up and its window opened, but it was not ready within a minute, so the task was not sent. Next: when the window shows OMP waiting, send it with: pots lane send <name> "<first message>"',
+  NOT_READY: 'Lane <name> was set up and its window was started. Pi on the Side could not confirm within a minute that OMP is ready, so the task was not sent. Run pots lane list to see if the lane is running. Next: when the window shows OMP waiting, send it with: pots lane send <name> "<first message>"',
   ROMS: 'Pi on the Side does not create lanes in or copy from a folder named ROMS, so no lane was started.',
   ROMS_INSIDE: 'The folder <source> holds a folder named ROMS, and Pi on the Side never copies one, so no lane was started. Next: pick a --source that has no folder named ROMS in it.',
   TOO_BIG: 'The folder <source> is too big to copy for a lane (more than 50,000 files or 20 GB). No lane was started.',
@@ -195,7 +195,8 @@ function parseFlags(argv) {
   return { ...flags, name };
 }
 
-const OPEN_WINDOW = "$a=@($env:POTS_CLI,'start',$env:POTS_STATE,'--confirm-offline')+@($env:POTS_LIMITS -split ' ' | Where-Object { $_ }); $q=[string][char]34; Start-Process -FilePath $env:POTS_NODE -ArgumentList ($a | ForEach-Object { $q+$_+$q }) -WindowStyle Normal";
+// The window runs `start ... --no-update`: a start that finds a newer release switches to it and ends without launching OMP, which would leave this lane with no OMP (docs/update.md).
+const OPEN_WINDOW = "$a=@($env:POTS_CLI,'start',$env:POTS_STATE,'--confirm-offline','--no-update')+@($env:POTS_LIMITS -split ' ' | Where-Object { $_ }); $q=[string][char]34; Start-Process -FilePath $env:POTS_NODE -ArgumentList ($a | ForEach-Object { $q+$_+$q }) -WindowStyle Normal";
 export const openLaneWindow = ({ node, cli, state, limits, env, spawnFn = spawn }) => spawnFn('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(OPEN_WINDOW, 'utf16le').toString('base64')],
   { windowsHide: true, stdio: 'ignore', env: { ...withoutControllerSecret(env), POTS_NODE: node, POTS_CLI: cli, POTS_STATE: state, POTS_LIMITS: limits.join(' ') } }).unref();
 
