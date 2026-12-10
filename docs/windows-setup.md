@@ -4,6 +4,8 @@ Pi on the Side! lets your AI assistant control multiple OMP sessions through a r
 
 The short guide is [Start here](release-quickstart.md). Everything here is done with the one-line install and the `pots` commands: `pots install`, `pots upgrade`, `pots doctor`, `pots status`, `pots lane new` (see [Starting a lane](lane-starter.md)), `pots lane list`, `pots lane close`, `pots lane restore`, `pots instructions`, `pots --version` and `pots uninstall`. Windows security and organization policy remain in force; nothing here bypasses script policy, SmartScreen or administrator controls.
 
+**How the assistant reaches OMP.** There are two cases. (1) The assistant runs on this PC: Claude Desktop, Claude Code, Codex or the ChatGPT desktop app. `pots install` adds Pi on the Side's own connection to it, a local MCP server with eleven bridge tools. That connection is how tasks reach OMP, so you need no other remote tool. A local MCP server works only while that desktop app is running on this PC. (2) The assistant is not on this PC, for example ChatGPT on the web. ChatGPT on the web cannot use Pi on the Side: it does not read local Codex configuration, and there is no supported callback to this computer. An assistant that is not on this PC needs some other way to run commands here. [Remote Desktop Commander](desktop.md#remote-desktop-commander) is one optional, advanced tool for that. It is not part of this package, not a prerequisite for the local bridge and not a way around provider quotas or approvals.
+
 ## What it can do
 
 - Install and upgrade with one command (`pots install`, or the install line the first time) and connect every saved OMP session it finds, with no questions.

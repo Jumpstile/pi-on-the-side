@@ -79,7 +79,7 @@ ChatGPT web does not read local Codex configuration. Its Secure MCP Tunnel needs
 
 ## Remote Desktop Commander
 
-[Desktop Commander's remote MCP](https://desktopcommander.app/mcp/) (setup: its repository [docs/SETUP.md](https://github.com/desktop-commander/remote-desktop-commander/blob/main/docs/SETUP.md)) is an optional, advanced remote-assistant tool. It is not part of this package, not a prerequisite for the local bridge and not a way around provider quotas or approvals.
+An assistant that is not on this PC (for example ChatGPT on the web, which cannot use Pi on the Side) needs some other way to run commands here. An assistant that runs on this PC uses Pi on the Side's own connection and needs no other remote tool. [Desktop Commander's remote MCP](https://desktopcommander.app/mcp/) (setup: its repository [docs/SETUP.md](https://github.com/desktop-commander/remote-desktop-commander/blob/main/docs/SETUP.md)) is an optional, advanced remote-assistant tool. It is not part of this package, not a prerequisite for the local bridge and not a way around provider quotas or approvals.
 
 ## Named connections
 
