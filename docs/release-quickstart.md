@@ -2,6 +2,8 @@
 
 Pi on the Side! lets your AI assistant (Claude or ChatGPT) send work to your Oh My Pi (OMP) sessions on this PC. One install covers every saved OMP session.
 
+**What it is for:** an AI assistant on your PC (Claude or ChatGPT, Claude Code or Codex) plans and checks. OMP does the coding. Pi on the Side carries the messages between them. Without it, you copy each task into an OMP window, watch the windows, and carry results back. With it, the assistant sends each task to the right project's OMP session, is told when it finishes, and reads the result. You approve every task, and you check the real result yourself. It does not write code, needs OMP and an assistant you already use, and works on Windows only. For the reasons to use it and a worked example, see the [README](../README.md#why-use-pi-on-the-side).
+
 ## Install
 
 Open PowerShell and paste this one line:
@@ -11,6 +13,10 @@ Open PowerShell and paste this one line:
 ```
 
 It downloads the newest release, checks its checksum, installs it and sets up everything the product needs: your assistants (Claude Code, Claude Desktop and Codex, whichever are on this PC), a small scheduled task that starts Claude Code or Codex when a lane finishes, and the `pots` command. It prints one sentence that says what happened and what to do next; when wake-ups are on it also runs a self-test and adds PASS or FAIL for them. You need Node.js 22 or newer, OMP and the GitHub CLI (`gh`) logged in (`gh auth login`); the line downloads none of them, and says which one is missing. For automatic wake-ups, Claude Code or Codex should be installed too. There is nothing to pick and nothing to answer.
+
+**How the assistant reaches OMP.** If your assistant runs on this PC (Claude Desktop, Claude Code, Codex or the ChatGPT desktop app), the install adds Pi on the Side's own connection (eleven bridge tools), and that is how tasks reach OMP. No other remote tool is needed, but it works only while that app is running on this PC. If your assistant is not on this PC, it needs some other way to run commands here; [Remote Desktop Commander](desktop.md#remote-desktop-commander) is one optional, advanced tool for that and is not part of this package. ChatGPT on the web cannot use Pi on the Side.
+
+**You do not need Remote Desktop Commander.** You do need Node.js 22 or newer, OMP, the GitHub CLI (`gh`) logged in, and an assistant app on this PC: Claude Desktop, Claude Code, Codex or the ChatGPT desktop app. Remote Desktop Commander is only an optional way to let an assistant that is not on this PC run commands here.
 
 ## Commands
 
@@ -33,7 +39,7 @@ Type `pots` alone to see this list.
 ## Use it
 
 1. Open your project with its `Start-OMP.ps1` (in the install folder under `launchers`) and type `START` when it asks. Starting OMP this way is what lets your assistant send work to that project. Do not open the same saved session in another OMP terminal.
-2. Ask your assistant for the status of the project, approve one small task, then check the result in OMP. A receipt is an observation, not proof that the task worked.
+2. Ask your assistant for the status of the project, approve one small task, then check the result in OMP. A receipt is an observation, not proof that the task worked. A finished status (`completed`) only means the lane's planned steps ended. It never says whether the work is right, so read the lane's report and look at its changes before you use them.
 3. In OMP, `/bridge disable` pauses new work from your assistant and `/bridge enable` resumes it.
 
 ## What you may still do once

@@ -6,13 +6,44 @@ Pi on the Side! lets your AI assistant (Claude or ChatGPT) send work to the Oh M
 
 Technical name: `omp-session-bridge`. Existing commands, configuration and connection names stay the same. [Changelog](CHANGELOG.md).
 
+## What it is for
+
+You use an AI assistant on your PC: Claude or ChatGPT (the desktop apps), Claude Code or Codex. You use Oh My Pi (OMP) to do the coding in your projects. Pi on the Side is the small bridge between them. The assistant plans and checks. OMP does the coding. Pi on the Side carries the messages.
+
+Without it, you copy each task into the right OMP window yourself, watch the windows to see which one is done, and carry the results back. With it, your assistant sends the task to the right project's OMP session, is told when it finishes, and reads the result.
+
+## Why use Pi on the Side
+
+- **Work goes on while you are away.** When wake-ups are on and a lane finishes, the scheduled watchdog can start Claude Code or Codex (one must be installed) with a handoff file to read, at most once per event. It starts a new session. It cannot type into a chat that is already open, and it has limits: 6 starts an hour in all, 3 per lane, with waits between starts.
+- **Several projects at once, kept apart.** Each project has its own queue, plans and results.
+- **You stay in charge.** You approve each task. `/bridge disable` pauses new work. You can cancel work before OMP accepts it.
+- **One command starts a lane.** `pots lane new <name> --task <file>` makes a folder, starts OMP there on the model you chose, gives it your lane rules and sends the task.
+- **A second model reviews the work.** An advisor model reads each turn and adds notes, and the lane is asked to answer them before it says `LANE-FINISHED`. Pi on the Side asks OMP for this. It is not yet confirmed with a live OMP.
+- **A restart does not lose a lane.** `pots lane restore <name>` continues a lane that a restart or crash stopped.
+
+## Example: two small projects
+
+You ask your assistant to fix a bug in project-a and update the docs in project-b. You approve both tasks. The assistant writes a task file for each and runs one command for each. The sample paths are made up. `--folder` must be a full path, and the folder around it must exist:
+
+```powershell
+pots lane new project-a-bug --task D:\tasks\bug.md --folder D:\lanes --source D:\projects\project-a
+pots lane new project-b-docs --task D:\tasks\docs.md --folder D:\lanes --source D:\projects\project-b
+```
+
+Each lane gets its own folder (a copy of the project) and its own OMP window. You go for a walk. Each lane finishes its work and ends its last reply with `LANE-FINISHED`. The watcher notices. If wake-ups are on, no assistant has been active for 3 minutes and the limits allow it, the watchdog starts Claude Code or Codex once for that event. That assistant runs `pots lane state project-a-bug project-b-docs`, reads each lane's report, and tells you what happened and what to check. If no start happens, the lanes still finish, and you can ask your assistant for their state later.
+
+You still decide. A lane works in its own copy, so you look at the real change before you use it. A receipt says what happened, not whether the work is good. A finished status (`completed`) only means the lane's planned steps ended. It never says whether the work is right, so read the lane's report and look at its changes before you use them.
+
+## What it does not do
+
+- It does not write code. OMP does. You need OMP and an assistant you already use.
+- It works on Windows only. Provider limits and quotas still apply.
+
 ## What it does
 
 - **One line installs everything.** Paste it in PowerShell. Every OMP session you have saved is connected, your assistants are connected and wake-ups are set up. There is nothing to pick and nothing to answer.
 - **Your assistant does the sending, you stay in charge.** You approve a task and the assistant hands it to one project's OMP session, then checks on it. Any of your assistants can send or cancel work, with no setup. `/bridge disable` pauses new work and `/bridge enable` resumes it.
-- **Every project stays separate.** Each has its own queue, plans and results.
 - **You are told when work finishes.** A built-in watcher notices within seconds, and a scheduled wake-up starts Claude Code or Codex for you. Waiting costs no network and no model. See [lane watcher](docs/lane-watch.md) and [waking an assistant](#waking-an-assistant-when-a-lane-finishes).
-- **Honest results.** A receipt says what happened, not whether the work was good. Check OMP's output and the project itself.
 - **Cancel safely.** Cancel work before OMP accepts it. Use OMP's own controls to stop work it already accepted.
 - **Keep the lane list tidy.** `pots lane list` shows every lane, `pots lane close --finished` clears the finished ones, and `pots lane restore <name>` brings one back. When the list is full, finished lanes make room by themselves.
 - **Upgrade with one word:** `pots upgrade`. An open OMP session or a running plan never blocks it, and a failed upgrade puts the old version back.
@@ -35,6 +66,10 @@ Pi on the Side is designed to work across OMP versions. Compatibility problems a
 ```
 
 It finds the newest release (the same one `pots upgrade` uses), checks its sha256, installs it and sets up everything the product needs: your saved sessions, Claude Code, Claude Desktop and Codex connections, the scheduled wake-up watchdog and the `pots` command. It prints one result: what happened, then a real next step or "Nothing else to do." When wake-ups are on, it also runs a wake-up self-test and adds its PASS or FAIL. You need Node.js 22+, OMP and the GitHub CLI (`gh`), logged in; the line downloads none of them.
+
+**How the assistant reaches OMP.** If your assistant runs on this PC (Claude Desktop, Claude Code, Codex or the ChatGPT desktop app), the install adds Pi on the Side's own connection (eleven bridge tools). That connection is how tasks reach OMP, so you need no other remote tool. It works only while that desktop app is running on this PC. If your assistant is not on this PC, it needs some other way to run commands here. The docs name Remote Desktop Commander as one optional, advanced tool for that; it is not part of this package. ChatGPT on the web cannot use Pi on the Side.
+
+**You do not need Remote Desktop Commander.** You do need Node.js 22 or newer, OMP, the GitHub CLI (`gh`) logged in, and an assistant app on this PC: Claude Desktop, Claude Code, Codex or the ChatGPT desktop app. Remote Desktop Commander is only an optional way to let an assistant that is not on this PC run commands here.
 
 After the install, `pots` is a real command: `pots install`, `pots upgrade`, `pots doctor` (checks that your assistant is woken when a lane finishes, and OMP's advisor list; `pots doctor --fix-advisor` shows a fix when the list pins the advisor's model), `pots status` (`--details` for more), `pots lane new <name> --task <file>` (starts a new lane on a task, see [Starting a lane](docs/lane-starter.md)), `pots lane send <name> "<task>"` (queue a task into a lane by name), `pots lane state <name> ...` (a short status for only those lanes, with the advisor model it used and whether its notes were answered), `pots lane list` (shows every lane as running or finished, and the lanes you can bring back), `pots lane restore <name>` (continues a lane that a restart or crash stopped, or puts a closed lane back and continues it), `pots lane close <name>` (takes a lane that is not running off the list to free a place), `pots lane close --finished` (takes every finished lane off the list at once), `pots instructions` (the text to paste into ChatGPT), `pots --version`, `pots uninstall`. Type `pots` alone to see the list.
 
