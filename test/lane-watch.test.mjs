@@ -764,3 +764,33 @@ test('watcher: the advisor hook runs only while the lane is idle, its answer bec
   assert.deepEqual(kinds(await f.log()), ['START', 'IDLE', 'ADVISOR', 'BUSY'], 'the watcher keeps working');
   await watch.stop({ exitCode: 0 });
 });
+
+test('watcher: a change of the advisor that answered is one ADVISOR act=changed line with the usage limit as the reason, even while the lane is busy; a failing look says nothing', async t => {
+  const f = await lane(t); let change, fail = false;
+  const watch = f.make({ advisorChange: async () => { if (fail) throw new Error('x'); const value = change; change = undefined; return value; } });
+  await watch.start();
+  await f.emit('busy'); f.clock.t += 5000; await watch.tick();
+  assert.deepEqual(kinds(await f.log()), ['START'], 'nothing changed, nothing is written');
+  change = { from: 'openai-codex/gpt-6.2-sol', to: 'anthropic/claude-haiku-5-5', why: 'usage_limit' };
+  f.clock.t += 5000; await watch.tick();
+  assert.match((await f.log()).at(-1), /^\S+ 2 ADVISOR act=changed from=openai-codex:gpt-6\.2-sol to=anthropic:claude-haiku-5-5 why=usage_limit$/);
+  const shown = await readNewWatchLines([{ name: 'alpha', loaded: f.loaded }], { alive: () => true });
+  assert.match(shown.lines.at(-1), / ADVISOR act=changed .* - the advisor that answered changed from openai-codex\/gpt-6\.2-sol to anthropic\/claude-haiku-5-5 because the first one reached its usage limit$/);
+  change = { from: 'a/one', to: 'b/two' };
+  f.clock.t += 5000; await watch.tick();
+  assert.match((await f.log()).at(-1), /^\S+ 3 ADVISOR act=changed from=a:one to=b:two$/, 'no reason is invented when the record shows none');
+  fail = true; f.clock.t += 5000; await watch.tick();
+  assert.deepEqual(kinds(await f.log()), ['START', 'ADVISOR', 'ADVISOR'], 'a failing look changes nothing');
+  await watch.stop({ exitCode: 0 });
+});
+
+test('coordinator reader: an advisor-change line that was cut short is shown without words, and the lines after it still arrive once', async t => {
+  const f = await lane(t), file = path.join(f.root, 'control', WATCH_FILES.log), at = ms => new Date(ms).toISOString();
+  await fs.writeFile(file, [`${at(T0)} 1 ADVISOR act=changed from=a:one`, `${at(T0 + 1000)} 2 ADVISOR act=changed to=b:two`,
+    `${at(T0 + 2000)} 3 ADVISOR act=changed from=a:one to=b:two why=usage_limit`].join('\n') + '\n');
+  const first = await readNewWatchLines([{ name: 'alpha', loaded: f.loaded }], { alive: () => true });
+  assert.equal(first.lines.length, 3);
+  assert.ok(first.lines[0].endsWith('ADVISOR act=changed from=a:one') && first.lines[1].endsWith('ADVISOR act=changed to=b:two'), 'a cut line is shown as written');
+  assert.ok(first.lines[2].endsWith(' - the advisor that answered changed from a/one to b/two because the first one reached its usage limit'));
+  assert.deepEqual((await readNewWatchLines([{ name: 'alpha', loaded: f.loaded }], { alive: () => true })).lines, [], 'each line comes once, none is skipped');
+});

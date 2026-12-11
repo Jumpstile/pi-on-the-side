@@ -96,7 +96,7 @@ A lane that is recovering by itself (see [Recovery by itself](lane-watch.md#reco
 
 ### Reading the state line
 
-`pots lane state docs-fix` prints one line, and its advisor part comes last, for example `...; advisor test/advisor-b (you chose test/advisor-a; OMP used another model), 1 note(s) not answered yet - follow-ups used 2 of 2` (the model names here are made up). Every phrase in it, and what to do when the model is not the one you chose, is explained in [Lane state and the advisor model](lane-advisor.md#reading-the-advisor-part). The assistant tool `bridge_lane_state` returns the same words in its `advisor` field.
+`pots lane state docs-fix` prints one line, and its advisor part comes last, for example `...; advisor test/advisor-b (you chose test/advisor-a; OMP used another model), 1 note(s) not answered yet - follow-ups used 2 of 2` (the model names here are made up). Every phrase in it, and what to do when the model is not the one you chose, is explained in [Lane state and the advisor model](lane-advisor.md#reading-the-advisor-part). The assistant tool `bridge_lane_state` returns the same words in its `advisor` field. While a lane shows `busy`, a `turn ...` part comes before the advisor part (for example `turn running, session file last written 8:00 pm, waiting on tool bash`); the assistant tool returns it in its `turn` field.
 
 ## Settings
 

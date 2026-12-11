@@ -592,6 +592,8 @@ export class Supervisor {
         const row = await this.store.receipt(id);
         if (row && !TERMINAL.has(row.state)) {
           row.state = 'failed'; row.reason = 'restart'; row.updatedAt = this.store.now();
+          // A restored OMP goes on with the interrupted work by itself; the plan stays failed and is never replayed, but it says it was resumed.
+          if (this.adapter.restored === true) row.resumed = true;
           await this.store.save(row);
           this.laneEvent('plan_done', {planId: id, state: 'failed', reason: 'restart'});
         }

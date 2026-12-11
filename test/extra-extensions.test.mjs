@@ -27,7 +27,7 @@ async function world(t) {
   const deps = { ...quiet, stdout: text => out.push(text), stderr: text => err.push(text), managed: path.join(root, 'runtime', 'current'),
     home: base, env: { ...process.env, PI_CODING_AGENT_DIR: agent },
     watch: async () => ({ status: 'off', setChildPid() {}, stop: async () => {} }),
-    launch: async call => { calls.push(call); return 0; }, lease: async () => ({ held: [], unknown: [] }) };
+    launch: async call => { calls.push(call); return 0; }, interactive: () => true, lease: async () => ({ held: [], unknown: [] }) };
   const run = async (args, over = {}) => { out.length = err.length = 0; calls.length = 0; const code = await main(args, { ...deps, ...over }); return { code, out: out.join('\n'), err: err.join('\n'), calls: [...calls] }; };
   const extension = async name => { const file = path.join(base, name); await fs.writeFile(file, 'export default function () {}\n'); return file; };
   const list = value => fs.writeFile(path.join(agent, LIST), typeof value === 'string' ? value : JSON.stringify(value));

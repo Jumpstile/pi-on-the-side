@@ -523,6 +523,9 @@ export default createBridge(detectHost);
 const SELF_FILE = fileURLToPath(import.meta.url);
 const copyClaim = globalThis as unknown as Record<symbol, string | undefined>;
 
+// A lane started by `pots lane restore` goes on with the turn its last OMP left open; the bridge cannot match that turn to a plan, so it holds queued tasks.
+// OMP's own continuation turns have been seen to start 25 s after the previous one ended, so the hold is let go only after OMP has stayed idle for more than twice that.
+const RESTORED_QUIET_MS = 60000;
 // `detect` is injectable so offline tests can model the supported host without
 // an OMP binary; production always uses detectHost on the running executable.
 // The optional hook is a test-only barrier for deterministic persistence-race fixtures.
@@ -530,6 +533,7 @@ export function createBridge(detect: () => Promise<string | null>, testHooks?: {
   afterEmptyAdmissionProbe?: () => void | Promise<void>;
   beforeSubmissionFence?: (text: string) => void | Promise<void>;
   modelProof?: { attempts?: number; delayMs?: number };
+  restoredQuietMs?: number;
   stdin?: { emit(event: string, data: string): unknown };
 }) {
   return function bridge(pi: ExtensionAPI) {
@@ -538,6 +542,8 @@ export function createBridge(detect: () => Promise<string | null>, testHooks?: {
   // Set when a stop failed and left this session's own lock file behind: the next enable may take that one file over.
   let ownLockLeft = false;
   let trace: any, laneEvents: InstanceType<typeof LaneEvents> | undefined, lastLaneIdle: boolean | undefined;
+  // Set by the wrapper of `pots lane restore`: the first hold left by an unmatched turn is released once OMP has been quiet (see observeLane).
+  let restoredHold = process.env.OMP_BRIDGE_RESTORED === '1', quietSince: number | undefined;
   // What the lane has seen while commands wait or run (see CommandRuntime). `stdin` is OMP's own keyboard input, the one place a typed command enters.
   const run = newCommandRuntime(() => host, testHooks?.stdin ?? process.stdin, testHooks?.modelProof);
   // Local runtime observations contain only fixed metadata, never task/error text.
@@ -607,6 +613,14 @@ export function createBridge(detect: () => Promise<string | null>, testHooks?: {
     try { idle = ctx.isIdle(); pending = ctx.hasPendingMessages(); } catch { return; }
     if (typeof idle !== 'boolean' || typeof pending !== 'boolean') return;
     const activeId = owned.active?.row.id;
+    // A restored lane: once OMP has stayed idle with nothing of the bridge's in flight for RESTORED_QUIET_MS, the hold is let go (once), as /bridge enable does by hand, and queued tasks wake.
+    if (restoredHold && unownedBlocked) {
+      const quiet = idle && !pending && !activeId && !owned.run && !owned.continuationPending && !terminalConflictPending && !terminalMessagePending;
+      quietSince = quiet ? quietSince ?? Date.now() : undefined;
+      if (quietSince !== undefined && Date.now() - quietSince >= (testHooks?.restoredQuietMs ?? RESTORED_QUIET_MS)) {
+        restoredHold = false; quietSince = undefined; resetRunState(); unownedBlocked = false; unownedRelease = undefined; wake();
+      }
+    }
     // An OMP turn the bridge could not match holds queued tasks (unless its release is already waiting for the next wake), so the lane is not ready then either.
     const ready = idle && !pending && !activeId && (!unownedBlocked || Boolean(unownedRelease));
     if (ready === lastLaneIdle) return;
@@ -751,6 +765,8 @@ export function createBridge(detect: () => Promise<string | null>, testHooks?: {
       try { return exactTarget() && ctx.isIdle() && !ctx.hasPendingMessages(); } catch { return false; }
     };
     const next = new Supervisor(new Store(settings), {
+      // Started by `pots lane restore`: a plan that was in flight is marked failed (never replayed) with a note that OMP went on with its work.
+      restored: process.env.OMP_BRIDGE_RESTORED === '1',
       isIdle: nativeIdle,
       // Same gate, sampled synchronously before the durable reservation.
       canReserve: nativeIdle,

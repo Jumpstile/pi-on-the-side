@@ -274,7 +274,9 @@ const ADVISOR_WORDS = {
   sent: f => ` - asked the lane to answer ${f.notes} advisor note(s) that came after it finished (follow-up ${f.n} of ${f.max})`,
   limit: () => ' - the advisor added notes after the last follow-up; no more follow-ups are sent for this task (see pots lane state)',
   quiet: () => ' - the lane finished and no advisor note came within 3 minutes',
-  failed: () => ' - a follow-up for advisor notes could not be delivered to the lane' };
+  failed: () => ' - a follow-up for advisor notes could not be delivered to the lane',
+  // A line cut short (no `from` or no `to`) is shown as it is, without words: the reader must never throw after it has moved its place past the lines it is about to show.
+  changed: f => f.from && f.to ? ` - the advisor that answered changed from ${f.from.replace(':', '/')} to ${f.to.replace(':', '/')}${f.why === 'usage_limit' ? ' because the first one reached its usage limit' : ''}` : '' };
 const watchWords = (row, name, now) => NOTICE_KINDS[row.kind]
   ? ' - ' + noticeWords({ kind: NOTICE_KINDS[row.kind], reason: row.fields.reason, retryAt: Date.parse(row.fields.retry) || undefined, since: Date.parse(row.fields.since) }, now, name)
   : row.kind === 'RECOVER' ? ` - recovering by itself: ${row.fields.action === 'restart' ? "closing the lane's OMP process, restoring it and asking it to continue" : 'asking it to continue'} (try ${row.fields.count} of ${MAX_RECOVERIES})`
@@ -341,9 +343,10 @@ export async function readWatchState(root) {
 
 // ---- The watcher (runs inside `bridge start`) ------------------------------------------
 // `advise` (optional, given only by a lane started with `pots lane new`): async () => { act, n, max, notes } | undefined, called while the lane is idle. Only sent, limit, quiet and failed are logged.
+// `advisorChange` (optional): async () => { from, to, why? } | undefined, looked at on every poll (it limits itself); a change is logged as ADVISOR act=changed.
 // `recover` (optional, given only by a lane that holds the means to recover itself): async action ('continue' | 'restart') => { ok }. Without it the watcher only reports.
 export function createLaneWatch({ root, sessionId, sessionFile, settings, now = Date.now, readEvents = readLaneEvents, ompLogFolder = defaultOmpLogFolder(),
-  watcherPid = process.pid, setTimer = setTimeout, clearTimer = clearTimeout, recover, advise, sampleCpu }) {
+  watcherPid = process.pid, setTimer = setTimeout, clearTimer = clearTimeout, recover, advise, advisorChange, sampleCpu }) {
   const directory = controlFolder(root), folders = settings.resultFolders;
   const startedAt = now(), machine = createWatchMachine({ idleMs: settings.idleMs });
   let seq = 0, timer, inflight = Promise.resolve(), stopped = false, started = false, childPid = null, usedEvents = false; const expiredSeen = new Set();
@@ -432,6 +435,13 @@ export function createLaneWatch({ root, sessionId, sessionFile, settings, now = 
         const result = await advise();
         if (['sent', 'limit', 'quiet', 'failed'].includes(result?.act)) { lines([{ kind: 'ADVISOR', fields: { act: result.act, n: result.n ?? 0, max: result.max ?? 0, notes: result.notes ?? 0 } }]); await flush(); }
       } catch { /* the follow-up is best effort */ }
+    }
+    // Which advisor answered (any lane): a change from one model to another is one line. Best effort like the follow-up above; `/` is written as `:` because the log format has no `/`.
+    if (advisorChange && !finalTick) {
+      try {
+        const change = await advisorChange();
+        if (change) { const field = value => String(value).replace('/', ':').replace(/[^A-Za-z0-9._:+-]/g, '_').slice(0, 64); lines([{ kind: 'ADVISOR', fields: { act: 'changed', from: field(change.from), to: field(change.to), why: change.why } }]); await flush(); }
+      } catch { /* the line is best effort */ }
     }
     // The line saying what will be done is already written when it is done; the record and a failure line follow.
     for (const row of rows) {

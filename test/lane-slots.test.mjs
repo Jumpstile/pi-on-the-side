@@ -50,7 +50,7 @@ const names = async hub => (await readConnections(hub)).connections.map(row => r
 const pots = dir => async argv => {
   const out = [], err = [], calls = [];
   const code = await main(argv, { ...quiet, managed: path.join(dir, 'install', 'runtime', 'current'), stdout: text => out.push(text), stderr: text => err.push(text),
-    watch: async () => ({ status: 'off', setChildPid() {}, stop: async () => {} }), launch: async call => { calls.push(call); return 0; }, lease: async () => ({ held: [], unknown: [] }) });
+    watch: async () => ({ status: 'off', setChildPid() {}, stop: async () => {} }), launch: async call => { calls.push(call); return 0; }, interactive: () => true, lease: async () => ({ held: [], unknown: [] }) });
   return { code, out: out.join('\n'), err: err.join('\n'), calls };
 };
 

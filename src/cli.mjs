@@ -7,7 +7,7 @@ import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { config, initialize, isStaleLock, planStepText, readJson, Store, plain, unlinkRetry, writeJson, QUEUE_LIMIT_MS } from './control.mjs';
 import { hasSavedUserTurn, LANE_ERRORS, laneBriefs, laneSessionRunning, lanesStatus, NOT_RUNNING_NOTE, NOT_RUNNING_WARNING, planBusy, readDiagnostic, requireModelProven, startLaneTask, switchModel, unstartedPlans, UNSTARTED_TEXT } from './lane-status.mjs';
-import { advisorNext, advisorStateFor, advisorStep, readAdvisorState, readAdvisorView, readStarterRecord, writeAdvisorState } from './lane-advisor.mjs';
+import { ADVISOR_LOOK_MS, advisorNext, advisorStateFor, advisorStep, readAdvisorModel, readAdvisorState, readAdvisorView, readStarterRecord, writeAdvisorState } from './lane-advisor.mjs';
 import { followUpText, newLane, starterArgs, defaultRun } from './lane-new.mjs';
 import { advisorRows, applyFix, checkAdvisor, previewText, ROSTER_MESSAGES } from './advisor-roster.mjs';
 import { validateSavedSession } from './transcript.mjs';
@@ -353,6 +353,7 @@ const DEFAULTS = {
   ompRun: defaultRun,
   detect: executable => detectHost(executable),
   launch: launchForeground,
+  interactive: () => process.stdin.isTTY === true && process.stdout.isTTY === true,
   watch: startLaneWatch,
   lease: askLease,
   now: Date.now,
@@ -460,7 +461,7 @@ async function start(target, confirm, deps, { restore = false, limits: given = [
   const record = await readStarterRecord(settings.root), starter = await starterArgs(settings.root);
   const argsFor = restoring => ['--no-extensions', '--extension', EXTENSION, ...extra.files.flatMap(file => ['--extension', file]), ...starter, restoring ? '--restore' : '--resume', launch.sessionFile, ...limits];
   const args = argsFor(restore);
-  const environment = { OMP_BRIDGE_CONFIG: current.configFile };
+  const environment = { OMP_BRIDGE_CONFIG: current.configFile, ...(restore ? { OMP_BRIDGE_RESTORED: '1' } : {}) };
   if (!confirm) {
     deps.stdout(JSON.stringify({ started: false, foreground: true, sessionId: settings.sessionId, sessionFile: launch.sessionFile,
       cwd: settings.cwd, executable: launch.executable, extension: EXTENSION, args, environment, host,
@@ -573,16 +574,29 @@ async function start(target, confirm, deps, { restore = false, limits: given = [
     if (result.skipped || result.held) return undefined;
     return done(result.ok ? 'sent' : 'failed', { sent: state.sent + 1 });
   };
+  // The advisor model that answered, looked at no more than every ADVISOR_LOOK_MS. A change from one model to another is one watch line (ADVISOR act=changed), with the usage limit as the reason when the record shows it.
+  // A look that only finds a model whose newest answer is its own usage-limit error is not an answer, so a failed try of the usual advisor does not show as a change.
+  let seenAdvisor, lookedAt = 0;
+  const advisorChange = async () => {
+    const at = deps.now();
+    if (at - lookedAt < ADVISOR_LOOK_MS) return undefined;
+    lookedAt = at;
+    const found = await readAdvisorModel(launch.sessionFile, {}, record?.advisor.chosen); // {}: only the model is wanted, not the display-name fallback that reads the session
+    if (!found?.model || found.limited?.includes(found.model)) return undefined;
+    const before = seenAdvisor;
+    seenAdvisor = found.model;
+    return before && before !== found.model ? { from: before, to: found.model, ...(found.limited?.includes(before) ? { why: 'usage_limit' } : {}) } : undefined;
+  };
   // The lane watcher lives inside this wrapper for exactly as long as OMP runs: no extra process,
   // window or Startup entry. It can never block or fail the launch.
-  const watch = await deps.watch({ root: settings.root, sessionId: settings.sessionId, sessionFile: launch.sessionFile, cwd: settings.cwd, recover, sampleCpu: laneChildCpu, advise }).catch(() => ({ status: 'failed', setChildPid() {}, stop: async () => {} }));
+  const watch = await deps.watch({ root: settings.root, sessionId: settings.sessionId, sessionFile: launch.sessionFile, cwd: settings.cwd, recover, sampleCpu: laneChildCpu, advise, advisorChange }).catch(() => ({ status: 'failed', setChildPid() {}, stop: async () => {} }));
   deps.stderr(WATCH_NOTES[watch.status] ?? WATCH_NOTES.failed);
   if (watch.status === 'running') deps.stderr(WATCH_NOTES.recover);
   let code, attempt = null;
   try {
     for (;;) {
       code = await deps.launch({ executable: launch.executable, args: attempt ? argsFor(true) : args, cwd: settings.cwd,
-        env: { ...withoutControllerSecret(process.env), ...environment }, onSpawn: (pid, stop) => {
+        env: { ...withoutControllerSecret(process.env), ...environment, ...(attempt ? { OMP_BRIDGE_RESTORED: '1' } : {}) }, onSpawn: (pid, stop) => {
           watch.setChildPid(pid, Boolean(attempt)); stopChild = stop; currentPid = Number.isSafeInteger(pid) ? pid : undefined;
           if (attempt && Number.isSafeInteger(pid)) {
             const currentAttempt = attempt;
@@ -678,7 +692,7 @@ async function dispatch(argv, deps) {
     const registry = path.join(installRoot(deps), 'connections'), names = [...new Set(argv.slice(2))];
     const saved = (await exists(path.join(registry, 'connections.json'))) ? (await readConnections(registry)).connections : [];
     const { rows } = await loadConnections({ connections: saved.filter(row => names.includes(row.name)) }, deps.now);
-    for (const lane of await laneBriefs(rows, names)) deps.stdout(lane.model === undefined ? `${lane.lane}: ${lane.state}` : `${lane.lane}: ${lane.state}; model ${lane.model ?? 'unknown'}; last plan ${lane.lastPlan}; last event ${lane.lastEvent ?? 'none'}${lane.advisor ? `; ${lane.advisor}${advisorNext(lane.advisor)}` : ''}`);
+    for (const lane of await laneBriefs(rows, names)) deps.stdout(lane.model === undefined ? `${lane.lane}: ${lane.state}` : `${lane.lane}: ${lane.state}; model ${lane.model ?? 'unknown'}; last plan ${lane.lastPlan}; last event ${lane.lastEvent ?? 'none'}${lane.turn ? `; ${lane.turn}` : ''}${lane.advisor ? `; ${lane.advisor}${advisorNext(lane.advisor)}` : ''}`);
     return 0;
   }
   // Queues one task into a running lane by its name.
@@ -690,6 +704,7 @@ async function dispatch(argv, deps) {
     await requireModelProven(store);
     deps.stdout(`Queued task ${await queuePrompt(store, argv[3], deps)} for lane ${name}.`);
     if (!await laneSessionRunning(store)) { deps.stderr(NOT_RUNNING_WARNING); return 3; }
+    if ((await lanesStatus([loaded])).lanes[0]?.status === 'busy') deps.stdout(`Lane ${name} is busy now, so this task waits until its current work ends. Next: run pots lane state ${name} to see what it is doing.`);
     return 0;
   }
   // The safe retry: one "continue" task queued the normal way (same as pots queue), only for a running lane that stopped by an error and whose wait is over. Nothing is ever sent by itself.
@@ -773,6 +788,8 @@ async function dispatch(argv, deps) {
     requireNode();
     const registry = path.join(installRoot(deps), 'connections'), name = argv[2];
     if (target === 'close') { deps.stdout((await closeConnection(registry, name)).note); return 0; }
+    // OMP needs a real console: started from a hidden or redirected process it reads the lane's prompt from that pipe and waits for ever.
+    if (!deps.interactive()) { deps.stderr(`Lane restore needs a visible terminal window, and this command was started without one (hidden, or with its input or output redirected), so nothing was started. Next: open a PowerShell window yourself and run pots lane restore ${name.slice(0, 40)} there.`); return 1; }
     const saved = (await exists(path.join(registry, 'connections.json'))) ? (await readConnections(registry)).connections : [];
     const row = saved.find(item => item.name === name), state = row?.root ?? await savedLaneState(registry, name);
     if (!state) { deps.stderr(`There is no lane called ${name.slice(0, 40)}. Next: run pots lane list to see the lane names.`); return 1; }

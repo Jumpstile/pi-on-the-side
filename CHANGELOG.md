@@ -3,6 +3,12 @@
 ## Unreleased
 
 - Fixed: when the advisor you chose hit its provider's usage limit, `pots lane state` now says `its usage limit was reached` and no longer sends you to `pots doctor --fix-advisor`. It says to wait for the limit to reset or start a new lane with another advisor.
+- Fixed: a lane restored with `pots lane restore` no longer shows `busy` for ever after OMP has finished the work it picked back up. Once OMP has been idle for a minute, the lane shows idle and the tasks queued for it start. Before, they waited until someone typed `/bridge enable` in the lane's window.
+- New: `pots lane state` (and `bridge_lane_state`) now says, for a lane that shows busy, whether a turn is running or has ended, when its saved session was last written, and the tool it is waiting on. `pots lane send` says plainly when the lane is busy and the task waits.
+- Fixed: after a restore, a task that was running is still shown as failed (it is never run again), but now carries `resumed: true` and says in words that OMP went on with the same work in the restored session. Before, it looked as if the work had stopped.
+- New: when the advisor model that answers changes (for example because the usage limit of the one you chose was reached), the lane's watch log gets one line, `ADVISOR act=changed from=... to=...`, with `why=usage_limit` when the advisor record shows it.
+- Fixed: `pots lane restore` started from a hidden or redirected process (no console) now stops at once with one sentence and starts nothing. Before, OMP started and waited for ever on that pipe. Run it from a normal PowerShell window.
+- Not yet confirmed with a live OMP: the idle-after-restore fix. The stuck lane could not be recreated with a live OMP (three restores of a test lane all went idle by themselves), so the fix was tested with a fake OMP and against the saved records of the lane that got stuck. The `pots lane restore` refusal without a console was seen to be needed with a live OMP (it waits for ever on the pipe), but the refusal itself was tested only with a fake OMP.
 
 ## 1.0.19
 

@@ -10,6 +10,8 @@ import { scanSessionTail } from './lane-status.mjs';
 export const ADVISOR_FINISH_LINE = 'LANE-FINISHED';
 export const ADVISOR_GRACE_MS = 30000;
 export const ADVISOR_FIRST_NOTE_MS = 180000;
+// How often the lane watcher looks at which advisor model answered (a change is written to the watch log once).
+export const ADVISOR_LOOK_MS = 30000;
 // The most follow-ups per task that a setting or a lane record may ask for (docs/lane-starter.md, "The settings").
 export const MAX_FOLLOW_UPS = 5;
 export const ADVISOR_FILE = 'lane-advisor.json';

@@ -60,7 +60,7 @@ test('the session tail: an unanswered ask is found, also after a restore ran it 
 });
 
 test('the session tail keeps the start time of an open tool even when another tool finished', async t => {
-  const opened = { kind: 'tool', at: T0 + 1100 };
+  const opened = { kind: 'tool', at: T0 + 1100, tool: 'bash' };
   assert.deepEqual(await tailOf(t, [user(T0), reply(T0 + 1000), start(T0 + 1100, 'bash', 'a')]), opened);
   assert.deepEqual(await tailOf(t, [user(T0), reply(T0 + 1000), start(T0 + 1100, 'bash', 'a'), start(T0 + 1200, 'read', 'b'), result(T0 + 1300, 'b'), usage(T0 + 1400)]), opened);
 });
@@ -123,7 +123,8 @@ test('lane list: a restored lane whose last reply was a rate limit still says it
 test('lane list: a lane waiting for an answer to a question says so, with when it was asked, instead of busy', async t => {
   const now = Date.now();
   const f = await lane(t, { events: [busy], rows: [user(now - HOUR), reply(now - 30 * MINUTE), start(now - 20 * MINUTE, 'ask', 'q'), usage(now - 10 * MINUTE)] });
-  assert.match(await listed(f), /^waiting for your answer to a question \(asked \d{1,2}:\d\d [ap]m, the lane's local time\); answer or cancel it in the lane's window, because restoring the lane would ask it again$/);
+  // The words add the date when the time is not today (just after midnight, 20 minutes ago is yesterday), so the date is optional here.
+  assert.match(await listed(f), /^waiting for your answer to a question \(asked (?:[A-Z][a-z]{2} \d{1,2} at )?\d{1,2}:\d\d [ap]m, the lane's local time\); answer or cancel it in the lane's window, because restoring the lane would ask it again$/);
   const status = (await lanesStatus([f.row])).lanes[0];
   assert.equal(status.status, 'busy'); assert.equal(status.notice.kind, 'question'); assert.equal(status.needsAttention, true);
 });
@@ -131,7 +132,8 @@ test('lane list: a lane waiting for an answer to a question says so, with when i
 test('lane list: a message that nothing answered says not responding after the timeout, but a running tool or a recent message does not', async t => {
   const now = Date.now();
   const silent = await lane(t, { events: [busy], rows: [reply(now - HOUR, 'stop'), user(now - 2 * NO_REPLY_MS)] });
-  assert.match(await listed(silent), /^not responding: no reply to a message since \d{1,2}:\d\d [ap]m \(the lane's local time\); if it does not recover by itself, close its window, then run pots lane restore lane-a$/);
+  // The words add the date when the time is not today (just after midnight, 10 minutes ago is yesterday), so the date is optional here.
+  assert.match(await listed(silent), /^not responding: no reply to a message since (?:[A-Z][a-z]{2} \d{1,2} at )?\d{1,2}:\d\d [ap]m \(the lane's local time\); if it does not recover by itself, close its window, then run pots lane restore lane-a$/);
   for (const rows of [[user(now - 20 * MINUTE), reply(now - 19 * MINUTE), start(now - 19 * MINUTE, 'bash', 'a')], [user(now - 60000)], [user(now - 30 * MINUTE), reply(now - 29 * MINUTE, 'stop')]]) {
     assert.equal(await listed(await lane(t, { events: [busy], rows })), 'running');
   }
@@ -538,7 +540,7 @@ test('a "continue" is queued only for a running lane with nothing queued or runn
 test('a restore keeps the limits the lane was started with; limits typed with the restore replace them; a damaged record refuses', async t => {
   const f = await lane(t, { running: false }), calls = [], errors = [];
   const deps = { ...quiet, stderr: text => errors.push(text), watch: async () => ({ status: 'off', setChildPid() {}, stop: async () => {} }),
-    launch: async spec => { calls.push(spec); return 0; }, lease: async () => ({ held: [], unknown: [] }) };
+    launch: async spec => { calls.push(spec); return 0; }, interactive: () => true, lease: async () => ({ held: [], unknown: [] }) };
   const restore = argv => main(['lane', 'restore', 'lane-a', ...argv], { ...deps, managed: path.join(f.dir, 'install', 'runtime', 'current') });
   const tail = spec => spec.args.slice(spec.args.findIndex(arg => arg === '--resume' || arg === '--restore'));
   assert.equal(await main(['start', f.state, '--confirm-offline', '--max-time', '2h', '--max-cost', '5'], deps), 0);

@@ -222,6 +222,26 @@ test('a receipt an older version wrote as unknown is shown as failed with the ne
   assert.deepEqual([lane.lastPlanState, lane.needsAttention], ['failed', true]);
 });
 
+test('a plan that was running when its lane was restored shows resumed, with words that say OMP went on and the plan is not replayed; any other extra field is still refused', async t => {
+  const f = await fixture(t);
+  await f.ready();
+  const store = new Store(await readJson(path.join(f.state, 'config.json')), () => NOW);
+  await store.enqueue({ version: 1, id: PLAN, sessionId, expiresAt: NOW + 60000, steps: [{ prompt: SECRET, continueAfterEnd: false }] });
+  const file = path.join(f.state, 'receipts', PLAN + '.json');
+  const receiptWith = extra => JSON.stringify({ version: 1, id: PLAN, sessionId, state: 'failed', reason: 'restart', nextStep: 0, updatedAt: NOW, outcomes: [], taskSuccess: 'unverified', automaticReplay: false, ...extra }) + '\n';
+  await fs.writeFile(file, receiptWith({ resumed: true }));
+  await fs.writeFile(path.join(f.state, 'control', 'lane-events.jsonl'), JSON.stringify({ version: 1, seq: 1, time: NOW, pid: process.pid, sessionId, event: 'plan_done', planId: PLAN, state: 'failed', reason: 'restart' }) + '\n');
+  const receipt = ok(await f.call('bridge_receipt', { id: PLAN }));
+  assert.deepEqual([receipt.state, receipt.reason, receipt.resumed, receipt.automaticReplay], ['failed', 'restart', true, false]);
+  assert.match(ok(await f.call('bridge_status')).note, /resumed: true.*not replayed/);
+  assert.match(ok(await f.call('bridge_lanes_status')).lanes[0].lastPlanReason, /restored.*went on with the same work.*not replayed/);
+  await fs.writeFile(file, receiptWith({}));
+  assert.equal(ok(await f.call('bridge_receipt', { id: PLAN })).resumed, undefined, 'an ordinary restart carries no resumed note');
+  assert.doesNotMatch(ok(await f.call('bridge_lanes_status')).lanes[0].lastPlanReason, /went on with the same work/);
+  await fs.writeFile(file, receiptWith({ resumed: false }));
+  assert.equal(ok(await f.call('bridge_status')).plans[0].state, 'unreadable');
+});
+
 test('a receipt an older version wrote as exhausted, with unknown outcome values, is shown as completed with not_seen, and an old exhausted lane row reads as completed', async t => {
   const f = await fixture(t);
   await f.ready();

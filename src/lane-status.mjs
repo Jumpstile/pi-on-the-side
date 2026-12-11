@@ -81,7 +81,7 @@ function sessionTurn(lines, since) {
       const start = typeof startedAt === 'number' ? startedAt : Date.parse(startedAt);
       const opened = Number.isFinite(start) ? start : at;
       if (toolName === 'ask') ask ??= { kind: 'ask', at: opened };
-      else if (!running || opened < running.at) running = { kind: 'tool', at: opened };
+      else if (!running || opened < running.at) running = { kind: 'tool', at: opened, ...(typeof toolName === 'string' && /^[A-Za-z0-9_.:-]{1,64}$/.test(toolName) ? { tool: toolName } : {}) };
       continue;
     }
     if (row?.type !== 'message') continue;
@@ -314,7 +314,8 @@ export async function startLaneTask({ store, model, enqueue, env, tries = 6, ret
 // Plain words for why a plan did not complete. Only the reasons a person meets after closing or restarting a lane are spelled out; any other reason is shown as its own words.
 const PLAN_REASONS = { supervisor_shutdown: 'the lane was closed before OMP reported the task finished', restart: 'OMP was closed or restarted while the task was running',
   end_not_matched_to_message: "OMP's end of turn could not be matched to the task" };
-const planReasonWords = reason => typeof reason === 'string' && reason ? PLAN_REASONS[reason] ?? reason.replace(/_/g, ' ') : null;
+const RESUMED_WORDS = 'OMP was restored while the task was running and went on with the same work; the plan itself is not replayed';
+const planReasonWords = (reason, resumed) => reason === 'restart' && resumed ? RESUMED_WORDS : typeof reason === 'string' && reason ? PLAN_REASONS[reason] ?? reason.replace(/_/g, ' ') : null;
 
 async function laneSummary({ store, lockFile, launch }, connection) {
   const directory = path.join(store.config.root, 'control');
@@ -355,7 +356,7 @@ async function laneSummary({ store, lockFile, launch }, connection) {
     (lastEvent?.event === 'busy' ? 'busy' : lastReceipt?.state || (lastQueuedId ? 'queued' : null));
   // The reason a plan did not complete, from the same source as its state. A lane whose last plan completed is never called stopped (it has nothing to continue).
   const reasonSource = eventReceipt || (lastEvent?.state ? lastEvent : lastEvent?.event === 'busy' ? null : lastReceipt);
-  const lastPlanReason = ['failed','malformed','aborted','expired'].includes(lastPlanState) ? planReasonWords(reasonSource?.reason) : null;
+  const lastPlanReason = ['failed','malformed','aborted','expired'].includes(lastPlanState) ? planReasonWords(reasonSource?.reason, reasonSource?.resumed === true) : null;
   const stopped = Boolean(running) && lastPlanState !== 'completed' && (!lockPresent || (lastState !== undefined && pidGone(lastState.pid)));
   const finishedIdle = status === 'idle' && ['completed','failed','aborted','expired','malformed'].includes(lastPlanState);
   // `actual` is OMP's own live report written by the adapter each sample; the last
@@ -427,18 +428,33 @@ export async function lanesStatus(connections, { internal = false } = {}) {
   return { lanes, anyRunning, nextWakeUpSeconds: anyRunning ? 120 : null,
     note: 'Read-only state summary. Every finished plan has a definite state (completed, failed, malformed, aborted or expired) with a plain reason; none is ever replayed, and a plan that did not complete holds queued plans for only a few seconds. Schedule any wake-up at the shortest interval your client allows; nextWakeUpSeconds is only a ceiling.' };
 }
+// A lane that shows busy, in words: is a turn running or has it ended, when the saved session was last written, and the tool the turn waits on. From the lane's own snapshot (written every 2 seconds) and its session file; it never changes the state.
+// The words say "turn ended" only when OMP itself says it is idle (fresh snapshot, nothing pending, no plan active): the bridge is then holding the lane busy (see docs/operations.md), and the one way out by hand is /bridge enable in the lane's window.
+const SNAPSHOT_FRESH_MS = 30000;
+export async function turnWords(store, sessionFile, now) {
+  const snapshot = await readDiagnostic(store).catch(() => null);
+  const tail = await readSessionTail(sessionFile).catch(() => null);
+  const written = typeof sessionFile === 'string' ? await fs.stat(sessionFile).then(stat => stat.mtimeMs, () => null) : null;
+  const wrote = written === null ? '' : `session file last written ${clockWords(written, now)}`;
+  if (snapshot && now - snapshot.observedAt < SNAPSHOT_FRESH_MS && snapshot.idle === true && snapshot.pendingMessages === false && !snapshot.activeState)
+    return `turn ended: OMP is idle but the bridge still shows busy${wrote ? ` (${wrote})` : ''}; if this lasts, type /bridge enable in the lane's window`;
+  const waiting = tail?.kind === 'ask' ? 'waiting for your answer to a question' : tail?.kind === 'tool' && tail.tool ? `waiting on tool ${tail.tool}` : '';
+  return ['turn running', wrote, waiting].filter(Boolean).join(', ');
+}
 // The short answer for the named lanes only: state, model, last plan result and when the lane last changed. Same numbers as lanesStatus, nothing more.
 export async function laneBriefs(connections, names) {
   const { lanes } = await lanesStatus(connections.filter(row => names.includes(row.name)));
   const found = new Map(lanes.map(row => [row.connection, row]));
-  const sessions = new Map(connections.map(row => [row.name, row.loaded?.launch?.sessionFile])), roots = new Map(connections.map(row => [row.name, row.loaded?.settings?.root]));
+  const sessions = new Map(connections.map(row => [row.name, row.loaded?.launch?.sessionFile])), roots = new Map(connections.map(row => [row.name, row.loaded?.settings?.root])), stores = new Map(connections.map(row => [row.name, row.loaded?.store]));
   return Promise.all(names.map(async name => {
     const row = found.get(name);
     if (!row) return { lane: name, state: 'not on the lane list' };
     const advisor = await advisorBrief({ root: roots.get(name), sessionFile: sessions.get(name) }).catch(() => undefined);
     const state = row.status === 'unknown' ? 'unreadable' : row.stopped ? 'stopped: a task was running and no bridge is running it' : row.status === 'gone' ? 'lost: OMP ended while working' : row.notice?.text ?? row.status;
+    const turn = row.status === 'busy' && !row.stopped ? await turnWords(stores.get(name), sessions.get(name), Date.now()).catch(() => undefined) : undefined;
     return { lane: name, state, model: row.model.actual, lastPlan: row.lastPlanState ? row.lastPlanState + (row.lastPlanReason ? ` (${row.lastPlanReason})` : '') : 'none',
       lastEvent: row.lastEventTime ? new Date(row.lastEventTime).toISOString() : null,
+      ...(turn ? { turn } : {}),
       ...(advisor ? { advisor } : {}) };
   }));
 }

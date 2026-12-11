@@ -25,7 +25,7 @@ async function world(t) {
   const out = [], err = [];
   const deps = { ...quiet, stdout: text => out.push(text), stderr: text => err.push(text), managed: path.join(root, 'runtime', 'current'),
     watch: async () => ({ status: 'off', setChildPid() {}, stop: async () => {} }),
-    launch: async call => { calls.push(call); return 0; }, lease: async () => ({ held: [], unknown: [] }) };
+    launch: async call => { calls.push(call); return 0; }, interactive: () => true, lease: async () => ({ held: [], unknown: [] }) };
   const run = async (args, over = {}) => { out.length = err.length = 0; calls.length = 0; const code = await main(args, { ...deps, ...over }); return { code, out: out.join('\n'), err: err.join('\n'), calls: [...calls] }; };
   const lock = path.join(state, `supervisor-${sessionId}.lock`);
   return { base, session, sessionId, state, root, lock, run };
@@ -139,4 +139,74 @@ test('pots lane restore waits out a lock another program holds for a moment; a l
   fs.unlink = async (file, ...rest) => { if (String(file) === w.lock) { await unlink.call(fs, file); throw Object.assign(new Error('gone'), { code: 'ENOENT' }); } return unlink.call(fs, file, ...rest); };
   const gone = await w.run(['lane', 'restore', 'alpha']);
   assert.equal(gone.code, 0, gone.err); assert.equal(gone.calls.length, 1);
+});
+
+test('pots lane restore started without a console (hidden or redirected) refuses in plain words and starts nothing, because OMP would wait for ever on the pipe', async t => {
+  const w = await world(t);
+  await writeLock(w, deadPid());
+  const refused = await w.run(['lane', 'restore', 'alpha'], { interactive: () => false });
+  assert.equal(refused.code, 1); assert.equal(refused.calls.length, 0);
+  assert.match(refused.err, /needs a visible terminal window.*nothing was started\. Next: open a PowerShell window yourself and run pots lane restore alpha there\./);
+  await fs.lstat(w.lock); // not even the dead lock was cleaned up
+  assert.equal((await w.run(['lane', 'restore', 'alpha'])).code, 0, 'from a console it works');
+});
+
+test('a restored OMP is told it was restored, so its bridge can let go of the hold that the turn OMP continues leaves; a plain start is not', async t => {
+  const w = await world(t);
+  const started = await w.run(['start', w.state, '--confirm-offline']);
+  assert.equal(started.calls[0].env.OMP_BRIDGE_RESTORED, undefined);
+  await writeLock(w, deadPid());
+  assert.equal((await w.run(['lane', 'restore', 'alpha'])).calls[0].env.OMP_BRIDGE_RESTORED, '1');
+});
+
+// A lane that is running now (its lock names this process) and shows busy.
+async function busyLane(w, { snapshot, session = [] }) {
+  await writeLock(w, process.pid);
+  const control = path.join(w.state, 'control'), now = Date.now();
+  await fs.writeFile(path.join(control, 'lane-events.jsonl'), JSON.stringify({ version: 1, seq: 1, time: now, pid: process.pid, sessionId: w.sessionId, event: 'busy', reason: 'native_busy' }) + '\n');
+  await fs.writeFile(path.join(control, 'dispatch-diagnostic.json'), JSON.stringify({ version: 1, observedAt: now, supervisorClosed: false, supervisorLockHeld: true, pendingMessages: false, activeState: null, ...snapshot }));
+  if (session.length) await fs.appendFile(w.session, session.map(row => JSON.stringify(row)).join('\n') + '\n');
+}
+const at = ms => new Date(ms).toISOString();
+
+test('pots lane state for a busy lane says whether OMP is working or has ended its turn while the bridge still shows busy, when the session was last written, and the tool it waits on', async t => {
+  const w = await world(t), now = Date.now();
+  await busyLane(w, { snapshot: { idle: false }, session: [{ type: 'message', timestamp: at(now - 5000), message: { role: 'user', content: 'go' } },
+    { type: 'custom', customType: 'tool_execution_start', timestamp: at(now - 4000), data: { toolCallId: 't1', toolName: 'bash', startedAt: now - 4000 } }] });
+  const working = (await w.run(['lane', 'state', 'alpha'])).out;
+  assert.match(working, /^alpha: busy; model unknown; last plan busy; last event \S+; turn running, session file last written .*, waiting on tool bash$/);
+  await busyLane(w, { snapshot: { idle: true } });
+  const ended = (await w.run(['lane', 'state', 'alpha'])).out;
+  assert.match(ended, /; turn ended: OMP is idle but the bridge still shows busy \(session file last written .*\); if this lasts, type \/bridge enable in the lane's window$/);
+  await fs.writeFile(path.join(w.state, 'control', 'lane-events.jsonl'), JSON.stringify({ version: 1, seq: 2, time: Date.now(), pid: process.pid, sessionId: w.sessionId, event: 'idle', reason: 'native_idle' }) + '\n');
+  assert.equal((await w.run(['lane', 'state', 'alpha'])).out.includes('turn '), false, 'an idle lane needs no turn words');
+});
+
+test('pots lane send says in plain words that a busy lane keeps the task waiting', async t => {
+  const w = await world(t);
+  await busyLane(w, { snapshot: { idle: false } });
+  const sent = await w.run(['lane', 'send', 'alpha', 'next step']);
+  assert.equal(sent.code, 0, sent.err);
+  assert.match(sent.out, /^Queued task [0-9a-f-]{36} for lane alpha\.\nLane alpha is busy now, so this task waits until its current work ends\. Next: run pots lane state alpha to see what it is doing\.$/);
+  await fs.writeFile(path.join(w.state, 'control', 'lane-events.jsonl'), JSON.stringify({ version: 1, seq: 2, time: Date.now(), pid: process.pid, sessionId: w.sessionId, event: 'idle', reason: 'native_idle' }) + '\n');
+  assert.doesNotMatch((await w.run(['lane', 'send', 'alpha', 'again'])).out, /busy now/);
+});
+
+test('a restored lane watches which advisor answers: a change is reported once, with the usage limit as the reason when the record shows it', async t => {
+  const w = await world(t), folder = w.session.slice(0, -6), record = path.join(folder, '__advisor.test.jsonl');
+  await fs.mkdir(folder);
+  const row = (provider, model, stopReason = 'stop', errorMessage) => JSON.stringify({ type: 'message', message: { role: 'assistant', provider, model, stopReason, content: [], ...(errorMessage ? { errorMessage } : {}) } }) + '\n';
+  await fs.writeFile(record, row('openai-codex', 'gpt-6.2-sol'));
+  let clock = 1000000, change;
+  await w.run(['lane', 'restore', 'alpha'], { now: () => clock, watch: async options => { change = options.advisorChange; return { status: 'off', setChildPid() {}, stop: async () => {} }; } });
+  assert.equal(await change(), undefined, 'the first look only remembers the advisor');
+  await fs.appendFile(record, row('openai-codex', 'gpt-6.2-sol', 'error', 'Codex error event: The usage limit has been reached (code=usage_limit_reached)'));
+  clock += 31000;
+  assert.equal(await change(), undefined, 'a failed try of the usual advisor is not an answer, so it is not a change');
+  await fs.appendFile(record, row('anthropic', 'claude-haiku-5-5'));
+  assert.equal(await change(), undefined, 'looks are at least 30 seconds apart');
+  clock += 31000;
+  assert.deepEqual(await change(), { from: 'openai-codex/gpt-6.2-sol', to: 'anthropic/claude-haiku-5-5', why: 'usage_limit' });
+  clock += 31000;
+  assert.equal(await change(), undefined, 'one change is reported once');
 });
