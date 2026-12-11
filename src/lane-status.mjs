@@ -315,7 +315,10 @@ export async function startLaneTask({ store, model, enqueue, env, tries = 6, ret
 const PLAN_REASONS = { supervisor_shutdown: 'the lane was closed before OMP reported the task finished', restart: 'OMP was closed or restarted while the task was running',
   end_not_matched_to_message: "OMP's end of turn could not be matched to the task" };
 const RESUMED_WORDS = 'OMP was restored while the task was running and went on with the same work; the plan itself is not replayed';
-const planReasonWords = (reason, resumed) => reason === 'restart' && resumed ? RESUMED_WORDS : typeof reason === 'string' && reason ? PLAN_REASONS[reason] ?? reason.replace(/_/g, ' ') : null;
+const CONTINUED_WORDS = "OMP said it would go on by itself after its turn, and the bridge could not match what followed, so it cannot confirm the result; check the lane's files before running it again";
+// A receipt for an end that could not be matched after OMP's last matched turn end said it would go on by itself (control.mjs sets `continued`).
+const continuedEnd = row => row?.reason === 'end_not_matched_to_message' && row.continued === true;
+const planReasonWords = (reason, resumed, continued) => reason === 'restart' && resumed ? RESUMED_WORDS : continued ? CONTINUED_WORDS : typeof reason === 'string' && reason ? PLAN_REASONS[reason] ?? reason.replace(/_/g, ' ') : null;
 
 async function laneSummary({ store, lockFile, launch }, connection) {
   const directory = path.join(store.config.root, 'control');
@@ -356,7 +359,8 @@ async function laneSummary({ store, lockFile, launch }, connection) {
     (lastEvent?.event === 'busy' ? 'busy' : lastReceipt?.state || (lastQueuedId ? 'queued' : null));
   // The reason a plan did not complete, from the same source as its state. A lane whose last plan completed is never called stopped (it has nothing to continue).
   const reasonSource = eventReceipt || (lastEvent?.state ? lastEvent : lastEvent?.event === 'busy' ? null : lastReceipt);
-  const lastPlanReason = ['failed','malformed','aborted','expired'].includes(lastPlanState) ? planReasonWords(reasonSource?.reason, reasonSource?.resumed === true) : null;
+  const lastPlanContinued = lastPlanState === 'failed' && continuedEnd(reasonSource);
+  const lastPlanReason = ['failed','malformed','aborted','expired'].includes(lastPlanState) ? planReasonWords(reasonSource?.reason, reasonSource?.resumed === true, lastPlanContinued) : null;
   const stopped = Boolean(running) && lastPlanState !== 'completed' && (!lockPresent || (lastState !== undefined && pidGone(lastState.pid)));
   const finishedIdle = status === 'idle' && ['completed','failed','aborted','expired','malformed'].includes(lastPlanState);
   // `actual` is OMP's own live report written by the adapter each sample; the last
@@ -403,7 +407,7 @@ async function laneSummary({ store, lockFile, launch }, connection) {
   const eventId = needsAttention && UUID.test(store.config.sessionId) && facts.length
     ? crypto.createHash('sha256').update(JSON.stringify([1, store.config.sessionId, facts])).digest('hex') : null;
   return { connection, lane: store.config.sessionId, status, lastEventTime: lastEvent?.time ?? null,
-    lastPlanId, lastPlanState, ...(lastPlanReason ? { lastPlanReason } : {}), queuedCount, ...(queuedCount > 0 && !alive ? { queuedNote: NOT_RUNNING_NOTE } : {}),
+    lastPlanId, lastPlanState, ...(lastPlanContinued ? { lastPlanContinued } : {}), ...(lastPlanReason ? { lastPlanReason } : {}), queuedCount, ...(queuedCount > 0 && !alive ? { queuedNote: NOT_RUNNING_NOTE } : {}),
     needsAttention, eventId, model, ...(commands ? { commands } : {}), ...(notice ? { notice } : {}), ...(recovery ? { recovery } : {}), ...(stopped ? { stopped: true, next: connection === 'default' ? 'Stopped: a task was running and no bridge is running it any more. Next: this lane is not a named connection, so run pots install, then pots status to see its name.' : `Stopped: a task was running and no bridge is running it any more. Next: run pots lane restore ${connection} to continue it.` } : {}), ...(unreadable.length ? { unreadable } : {}) };
 }
 // The one event id of a lane whose files cannot be read. The watchdog forgets it once the lane reads normally, so a later failure wakes the coordinator again.
@@ -452,7 +456,7 @@ export async function laneBriefs(connections, names) {
     const advisor = await advisorBrief({ root: roots.get(name), sessionFile: sessions.get(name) }).catch(() => undefined);
     const state = row.status === 'unknown' ? 'unreadable' : row.stopped ? 'stopped: a task was running and no bridge is running it' : row.status === 'gone' ? 'lost: OMP ended while working' : row.notice?.text ?? row.status;
     const turn = row.status === 'busy' && !row.stopped ? await turnWords(stores.get(name), sessions.get(name), Date.now()).catch(() => undefined) : undefined;
-    return { lane: name, state, model: row.model.actual, lastPlan: row.lastPlanState ? row.lastPlanState + (row.lastPlanReason ? ` (${row.lastPlanReason})` : '') : 'none',
+    return { lane: name, state, model: row.model.actual, lastPlan: row.lastPlanState ? (row.lastPlanContinued ? 'not confirmed' : row.lastPlanState) + (row.lastPlanReason ? ` (${row.lastPlanReason})` : '') : 'none',
       lastEvent: row.lastEventTime ? new Date(row.lastEventTime).toISOString() : null,
       ...(turn ? { turn } : {}),
       ...(advisor ? { advisor } : {}) };

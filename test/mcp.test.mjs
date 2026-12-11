@@ -242,6 +242,32 @@ test('a plan that was running when its lane was restored shows resumed, with wor
   assert.equal(ok(await f.call('bridge_status')).plans[0].state, 'unreadable');
 });
 
+test('a failed plan whose end could not be matched after OMP said it would go on by itself says so in the receipt, the lane status and pots lane state; an ordinary unmatched end does not', async t => {
+  const f = await fixture(t);
+  await f.ready();
+  const store = new Store(await readJson(path.join(f.state, 'config.json')), () => NOW);
+  await store.enqueue({ version: 1, id: PLAN, sessionId, expiresAt: NOW + 60000, steps: [{ prompt: SECRET, continueAfterEnd: false }] });
+  const file = path.join(f.state, 'receipts', PLAN + '.json');
+  const receiptWith = (reason, extra) => JSON.stringify({ ...receiptOf(PLAN, 'failed', reason, NOW), ...extra }) + '\n';
+  await laneRows(f, [{ event: 'plan_done', planId: PLAN, state: 'failed', reason: 'end_not_matched_to_message' }, { event: 'idle' }]);
+  await fs.writeFile(file, receiptWith('end_not_matched_to_message', { continued: true }));
+  const receipt = ok(await f.call('bridge_receipt', { id: PLAN }));
+  assert.deepEqual([receipt.state, receipt.reason, receipt.continued, receipt.taskSuccess, receipt.automaticReplay], ['failed', 'end_not_matched_to_message', true, 'unverified', false]);
+  assert.match(ok(await f.call('bridge_status')).note, /continued: true.*go on by itself.*cannot confirm.*Check the lane's files/);
+  const lane = ok(await f.call('bridge_lanes_status')).lanes[0];
+  assert.deepEqual([lane.lastPlanState, lane.lastPlanContinued], ['failed', true]);
+  assert.match(lane.lastPlanReason, /said it would go on by itself.*could not match what followed.*cannot confirm the result.*check the lane's files before running it again/);
+  const brief = ok(await f.call('bridge_lane_state', { lanes: ['default'] })).lanes[0];
+  assert.match(brief.lastPlan, /^not confirmed \(OMP said it would go on by itself/);
+  await fs.writeFile(file, receiptWith('end_not_matched_to_message', {}));
+  const plain = ok(await f.call('bridge_lanes_status')).lanes[0];
+  assert.equal(plain.lastPlanContinued, undefined);
+  assert.equal(plain.lastPlanReason, "OMP's end of turn could not be matched to the task");
+  assert.match(ok(await f.call('bridge_lane_state', { lanes: ['default'] })).lanes[0].lastPlan, /^failed \(/);
+  await fs.writeFile(file, receiptWith('restart', { continued: true }));
+  assert.equal(ok(await f.call('bridge_status')).plans[0].state, 'unreadable', 'the note is only valid on an unmatched end');
+});
+
 test('a receipt an older version wrote as exhausted, with unknown outcome values, is shown as completed with not_seen, and an old exhausted lane row reads as completed', async t => {
   const f = await fixture(t);
   await f.ready();

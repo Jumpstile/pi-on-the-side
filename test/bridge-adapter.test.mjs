@@ -506,6 +506,55 @@ test('adapter: a continuing END after a failed model call keeps the plan open an
   assert.equal(row.nextStep,1); assert.equal(row.outcomes[0].admission,'exact_user_record_observed');
   assert.equal(row.automaticReplay,false); assert.equal(h.sent.length,1,'nothing is sent again');
 });
+// Seen on a real lane: the task's turn ended with "will continue" while background helpers still ran, and the turn OMP started later (its last
+// user message is OMP's own notice, not the bridge's message) cannot be matched to the plan. The plan stays failed and unverified, but says why.
+test('adapter: an unmarked continuation turn after a continuing END fails closed and the receipt says OMP said it would go on by itself', async t => {
+  const h = await phaseFixture(t), first = phaseMessage(0), later = phaseMessage(1);
+  h.handlers.get('agent_start')({});
+  h.handlers.get('message_end')({message:first});
+  endEvent(h,[first],{willContinue:true});
+  await new Promise(resolve => setTimeout(resolve, 50));
+  assert.equal((await h.store.receipt(h.id)).state,'submitted','a continuing END alone does not end the plan');
+  h.handlers.get('agent_start')({});
+  h.handlers.get('message_end')({message:later});
+  const notice = {role:'user',content:[{type:'text',text:'A background task finished.'}]};
+  h.handlers.get('agent_end')({messages:[{role:'user',content:[{type:'text',text:h.sent[0]}]},first,notice,later],willContinue:false});
+  const row = await reach(h.store,h.id,'failed',h.notes);
+  assert.equal(row.reason,'end_not_matched_to_message'); assert.equal(row.continued,true);
+  assert.equal(row.taskSuccess,'unverified'); assert.equal(row.automaticReplay,false);
+  assert.equal(row.nextStep,0); assert.equal(h.sent.length,1,'nothing is sent again');
+});
+test('adapter: an ordinary END that cannot be matched is still failed end_not_matched_to_message, with no continued note', async t => {
+  const h = await phaseFixture(t), first = phaseMessage(0);
+  h.handlers.get('agent_start')({});
+  h.handlers.get('message_end')({message:first});
+  h.handlers.get('agent_end')({messages:[{role:'user',content:[{type:'text',text:'something typed by a person'}]},first],willContinue:false});
+  const row = await reach(h.store,h.id,'failed',h.notes);
+  assert.equal(row.reason,'end_not_matched_to_message'); assert.equal(row.continued,undefined);
+  assert.equal(row.taskSuccess,'unverified'); assert.equal(h.sent.length,1);
+});
+// The continuation note belongs to the step that went on: step 1 continues and ends cleanly, then an ordinary unmatched END on step 2 is plain failed.
+test('adapter: a continuation in step 1 does not label an ordinary unmatched END on step 2 as not confirmed', async t => {
+  const h = await harness(t, adapter.createBridge(async () => ANY_OMP[0])), id = crypto.randomUUID(), first = phaseMessage(0), second = phaseMessage(1), later = phaseMessage(2);
+  await h.store.enqueue({version:1,id,sessionId,expiresAt:Date.now()+60000,
+    steps:[{prompt:'Inspect step one of the synthetic fixture.',continueAfterEnd:true},{prompt:'Inspect step two of the synthetic fixture.',continueAfterEnd:false}]});
+  h.tick(); await reach(h.store,id,'submitted',h.notes);
+  h.handlers.get('agent_start')({});
+  h.handlers.get('message_end')({message:first});
+  endEvent(h,[first],{willContinue:true});
+  h.handlers.get('agent_start')({});
+  h.handlers.get('message_end')({message:second});
+  endEvent(h,[first,second],{willContinue:false});
+  await reach(h.store,id,'waiting',h.notes);
+  for (const end = Date.now() + SETTLE_MS; h.sent.length < 2 && Date.now() < end; await new Promise(resolve => setTimeout(resolve,10))) h.tick();
+  assert.equal(h.sent.length,2,'step two was sent');
+  h.handlers.get('agent_start')({});
+  h.handlers.get('message_end')({message:later});
+  h.handlers.get('agent_end')({messages:[{role:'user',content:[{type:'text',text:'something typed by a person'}]},later],willContinue:false});
+  const row = await reach(h.store,id,'failed',h.notes);
+  assert.equal(row.reason,'end_not_matched_to_message'); assert.equal(row.nextStep,1);
+  assert.equal(row.continued,undefined,'step 1 went on and ended cleanly; step 2 did not continue');
+});
 // The last events of the real lane (a long run with an advisor note): tool calls, an answer that stopped, a failed model call, END that says
 // "will continue", then the retried turn ends with a stop and the true END. OMP sent the new START right after the continuing END there;
 // the adapter must give the same result with the START before it and with no new START at all before the true END.

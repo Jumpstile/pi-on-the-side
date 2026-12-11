@@ -603,6 +603,8 @@ export class Supervisor {
   async finish(state, reason) {
     const row = this.active.row;
     row.state = state; row.reason = reason; row.updatedAt = this.store.now();
+    // The last matched turn end said OMP would go on by itself, and its next turn could not be matched: the receipt says so (state and reason stay).
+    if (reason === 'end_not_matched_to_message' && this.active.continued === true) row.continued = true;
     await this.store.save(row);
     delete this.active.admissionAbort;
     this.adapter.retired?.(this.active);
@@ -669,7 +671,7 @@ export class Supervisor {
     if (!this.adapter.isIdle()) return this.finish('failed', 'session_changed_before_submission');
     const step = row.nextStep;
     this.active.submissionInvoked = false;
-    this.active.prematureStart = false; this.active.startSeen = false;
+    this.active.prematureStart = false; this.active.startSeen = false; this.active.continued = false; // per step: an earlier step's continuation is not this step's
     row.state = 'submitting'; row.updatedAt = this.store.now();
     row.outcomes.push({ step, submission: 'not_seen', terminalObservation: 'not_seen' });
     await this.store.save(row);
@@ -809,6 +811,7 @@ export class Supervisor {
     if (willContinue) {
       this.run = null;
       this.continuationPending = true;
+      this.active.continued = true; // Kept for the receipt: if the next turn cannot be matched, the receipt says OMP went on by itself.
       return;
     }
     if (await this.store.cancelled(this.active.row.id)) return this.finish('aborted', 'future_steps_cancelled_execution_may_continue');

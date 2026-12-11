@@ -102,7 +102,7 @@ const REASONS = new Set(['restart', 'future_steps_cancelled_execution_may_contin
   'session_changed_before_submission', 'admission_fence_unavailable', 'context_changed_before_submission', 'submission_exception',
   'overlapping_or_unexpected_run', 'start_event_missing', 'end_not_matched_to_message', 'cancel_check_failed', 'malformed_end', 'message_not_confirmed_in_transcript',
   'all_planned_submissions_ended_success_unverified', 'continuation_not_authorized', 'supervisor_shutdown']);
-const RECEIPT_KEYS = new Set(['version', 'id', 'sessionId', 'state', 'reason', 'resumed', 'nextStep', 'updatedAt', 'outcomes', 'taskSuccess', 'automaticReplay']);
+const RECEIPT_KEYS = new Set(['version', 'id', 'sessionId', 'state', 'reason', 'resumed', 'continued', 'nextStep', 'updatedAt', 'outcomes', 'taskSuccess', 'automaticReplay']);
 const OUTCOME_KEYS = new Set(['step', 'submission', 'admission', 'terminalObservation', 'observedAt',
   'admissionFence', 'admissionProgress', 'admissionProof']);
 const step = value => Number.isSafeInteger(value) && value >= 0 && value <= 8;
@@ -171,10 +171,11 @@ function safeOutcome(row, receipt) {
 }
 function safeReceipt(row) {
   if (!Object.keys(row).every(key => RECEIPT_KEYS.has(key)) || row.version !== 1 || !STATES.has(row.state) || !optional(row.resumed, value => value === true) ||
+      !optional(row.continued, value => value === true && row.state === 'failed' && row.reason === 'end_not_matched_to_message') ||
       !optional(row.reason, value => REASONS.has(value)) || !step(row.nextStep) ||
       !Number.isSafeInteger(row.updatedAt) || !Array.isArray(row.outcomes) || row.outcomes.length > 8 ||
       row.taskSuccess !== 'unverified' || row.automaticReplay !== false) fail('receipt not recognized');
-  return { id: row.id, state: row.state, ...(row.reason === undefined ? {} : { reason: row.reason }), ...(row.resumed === true ? { resumed: true } : {}), nextStep: row.nextStep,
+  return { id: row.id, state: row.state, ...(row.reason === undefined ? {} : { reason: row.reason }), ...(row.resumed === true ? { resumed: true } : {}), ...(row.continued === true ? { continued: true } : {}), nextStep: row.nextStep,
     updatedAt: row.updatedAt, outcomes: row.outcomes.map(outcome => safeOutcome(outcome, row)), taskSuccess: 'unverified', automaticReplay: false };
 }
 const planFile = (store, id) => store.file('plans', id);
@@ -209,7 +210,7 @@ const OPERATIONS = {
       catch { plans.push({ id, state: 'unreadable', problem: 'This plan or its receipt file could not be read. The other plans are shown normally.', taskSuccess: 'unverified', automaticReplay: false }); }
     }
     return { supervisorLock: await exists(lockFile) ? 'present' : 'absent', plans,
-      note: 'A lock does not prove OMP is running. Receipts are observations; taskSuccess is always unverified. A failed plan with resumed: true was running when its lane was restored: OMP went on with the same work, but the plan is not replayed.' };
+      note: 'A lock does not prove OMP is running. Receipts are observations; taskSuccess is always unverified. A failed plan with resumed: true was running when its lane was restored: OMP went on with the same work, but the plan is not replayed. A failed plan with continued: true ended a turn in which OMP said it would go on by itself; the bridge could not match what followed, so it cannot confirm the result. Check the lane\'s files before running it again.' };
   },
   async bridge_enqueue({ store }, { id, prompt }, now) {
     const value = single(id, store.config.sessionId, prompt, now() + QUEUE_LIMIT_MS);
