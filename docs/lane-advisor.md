@@ -62,7 +62,8 @@ The advisor words, exactly:
 | `advisor off was chosen, but OMP's advisor still answered (<model>)` | The lane was started with the advisor off, but OMP did not stay off: the session holds a note or a record from the advisor. Pi on the Side only asks OMP to turn it off; it cannot make it. |
 | `advisor: no notes yet` | The lane was started with `pots lane new` and the advisor has not written anything yet. |
 | `advisor <model>` | This model answered. You chose it, or chose nothing. |
-| `advisor <model> (you chose <other>; OMP used another model)` | A different model answered than the one you chose. Pi on the Side does not say why. |
+| `advisor <model> (you chose <other>; OMP used another model)` | A different model answered than the one you chose. Pi on the Side does not say why. The line ends with `Next: run pots doctor --fix-advisor to see why.` |
+| `advisor <model> (you chose <other>; its usage limit was reached, so OMP used another model)` | The model you chose answered with a usage-limit error in OMP's advisor record, and OMP used another model. Nothing in OMP's settings needs fixing. The line ends with `Next: wait for the limit to reset, or start a new lane with another advisor (pots lane new --advisor <model>).` |
 | `advisor "<name>"` | Only the advisor's display name is known, taken from its note, because the advisor's own record could not be read. |
 | `, waiting for its notes` | The lane finished less than 3 minutes ago and no note came after it yet. |
 | `, no note after the finish` | The lane finished more than 3 minutes ago and no note came. |
@@ -116,7 +117,7 @@ The preview (with or without `--dry-run`) is allowed inside a lane, because it w
 ## When something is off or missing
 
 - **Advisor off:** the line says `advisor off` for a lane started with `--no-advisor`, unless the session shows that OMP's advisor answered anyway; then it says so (see the table above). For any other lane, the `advisor ...` part is left out when there is no advisor record.
-- **Advisor on another model:** the line shows the model that answered and says `OMP used another model` when you chose a different one. A fallback shows up as the fallback model. It does not say that a fallback happened or why. See "The advisor is not the model I chose" below.
+- **Advisor on another model:** the line shows the model that answered and says `OMP used another model` when you chose a different one. A fallback shows up as the fallback model. When OMP's advisor record shows that the model you chose failed with a usage limit, the line says so (`its usage limit was reached`). For any other reason it does not say why. See "The advisor is not the model I chose" below.
 - **No network:** `pots lane state` works without a network. It only reads files on your PC. It never talks to a model.
 - **Lane not idle:** the line still shows. The state part says what the lane is doing (for example `busy`). The advisor part shows the last answer saved so far, and no follow-up is sent while the lane is working.
 - **Record cannot be read:** if the advisor file is damaged, locked, or too odd to read, the model part falls back to the advisor's name from its note, or is left out. The lane's other facts still show.
@@ -128,13 +129,14 @@ The preview (with or without `--dry-run`) is allowed inside a lane, because it w
 
 ### The advisor is not the model I chose
 
-- **What you see:** `advisor <model> (you chose <other model>; OMP used another model)`, or, for a lane started another way, a model that is not the one in your OMP settings.
-- **Why:** OMP used a different advisor than the one asked for. One possible reason is OMP's own named advisor list, `WATCHDOG.yml`: an enabled entry there with its own `model:` line is used before the `advisor` setting. Another, seen in live runs, is the chosen model's provider usage limit: OMP then uses the model in its own fallback list. The `WATCHDOG.yml` part is read from how OMP 19.4.9 behaves, it has not been confirmed by a live run, and it is not guaranteed for every OMP version.
+- **What you see:** `advisor <model> (you chose <other model>; OMP used another model)`, or, for a lane started another way, a model that is not the one in your OMP settings. If the line says `its usage limit was reached` after `you chose <other model>`, see "Usage limit" at the end of this section.
+- **Why:** OMP used a different advisor than the one asked for. One possible reason is OMP's own named advisor list, `WATCHDOG.yml`: an enabled entry there with its own `model:` line is used before the `advisor` setting. Another is the chosen model's provider usage limit: OMP then uses the model in its own fallback list. Pi on the Side says so only when OMP's advisor record shows the usage-limit error. The `WATCHDOG.yml` part is read from how OMP 19.4.9 behaves, it has not been confirmed by a live run, and it is not guaranteed for every OMP version.
 - **What to do:**
   1. Run `pots doctor --fix-advisor`. It changes nothing. It says whether OMP's advisor list pins a model, and shows the one line it would remove.
   2. If that is what you want, run `pots doctor --fix-advisor --yes`. It saves a copy of the file next to it first, removes only that line, and says where the copy is.
   3. Start a new lane (or restore one) to see the change. A lane that is already running keeps its advisor.
   4. If it says `Nothing was changed`, it names the reason. Open the file it names yourself: removing the `model:` line of the turned-on entry, or turning the entry off with `enabled: false`, lets the advisor setting apply. Do this in OMP's folder, not in your project.
+  5. **Usage limit:** if the line says `its usage limit was reached`, there is nothing to fix with `pots doctor --fix-advisor`. The limit resets on its own, and a new lane then uses the advisor you chose. To carry on sooner, start a new lane with another advisor: `pots lane new <name> --task <file> --advisor <model>`.
 
 ### There is no advisor part at all
 

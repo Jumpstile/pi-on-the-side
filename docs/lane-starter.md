@@ -81,7 +81,7 @@ Exact rules:
 - A new task for the lane (for example with `pots lane send`) starts the count again.
 - Only lanes started with `pots lane new` get follow-ups, because only they were told about `LANE-FINISHED`.
 
-`pots lane state` shows which advisor model actually ran, and says `OMP used another model` when it is not the one you chose, without guessing why. That is explained in [Lane state and the advisor model](lane-advisor.md).
+`pots lane state` shows which advisor model actually ran, and says `OMP used another model` when it is not the one you chose. When OMP's advisor record shows that the model you chose hit its usage limit, it says `its usage limit was reached` instead of leaving you to guess. That is explained in [Lane state and the advisor model](lane-advisor.md).
 
 The lane watcher writes one `ADVISOR` line when it acts, in [the watcher log](lane-watch.md#line-format):
 
@@ -239,7 +239,7 @@ Exit codes: `0` the lane started and the task was sent; `1` a check failed or so
 ## When something is off or missing
 
 - **Advisor off** (`--no-advisor` or the setting `"off"`): the lane runs without notes and nothing is sent after it finishes. `pots lane state` says `advisor off`. If OMP's advisor answered anyway, it says `advisor off was chosen, but OMP's advisor still answered (<model>)`. Advisor off and the lane rules are requested from OMP; that OMP honors them has not yet been confirmed with a live OMP.
-- **Advisor on a different model than you chose:** the lane keeps working. `pots lane state` says `OMP used another model` and names the model that answered, without guessing why. One real cause is that the model you chose hit its provider's usage limit and OMP used its fallback model. See [The advisor is not the model I chose](#the-advisor-is-not-the-model-i-chose).
+- **Advisor on a different model than you chose:** the lane keeps working. `pots lane state` says `OMP used another model` and names the model that answered. If the model you chose hit its provider's usage limit, the line says `its usage limit was reached` and OMP used its fallback model; the limit resets on its own, or you can start a new lane with another advisor. For any other reason it does not guess why. See [The advisor is not the model I chose](#the-advisor-is-not-the-model-i-chose).
 - **No network:** the lane is not started. The message `OMP did not save a new session for the lane...` says that OMP stopped and with which exit code; it never shows OMP's own words. The lane's folder stays (nothing in it is deleted), and the message says so.
 - **The lane is not idle yet:** the advisor follow-up waits; nothing is sent to a lane that is working.
 - **OMP's model list cannot be read:** no lane is started. Run `omp models` to see why.
@@ -376,8 +376,8 @@ If OMP did save a session but it was not used, the message starts with `The lane
 ### The advisor is not the model I chose
 
 - **What you see:** `pots lane state` says `advisor <model> (you chose <other model>; OMP used another model)`.
-- **Why:** OMP used a different advisor model than the one Pi on the Side asked for, and Pi on the Side does not guess why. OMP can have a named advisor list in its own `WATCHDOG.yml` file that wins over the advisor setting (read from how OMP 19.4.9 behaves, not guaranteed for every OMP version), or the model you chose hit its provider's usage limit and OMP used the model in its own fallback list (seen in live runs).
-- **What to do:** Run `pots doctor --fix-advisor` to see whether OMP's advisor list pins a model, and `pots doctor --fix-advisor --yes` to remove that line. The steps are in [The advisor is not the model I chose](lane-advisor.md#the-advisor-is-not-the-model-i-chose).
+- **Why:** OMP used a different advisor model than the one Pi on the Side asked for. If the line says `its usage limit was reached`, the model you chose hit its provider's usage limit and OMP used the model in its own fallback list; there is nothing to fix, so the line does not point at `pots doctor --fix-advisor`. For any other reason Pi on the Side does not guess why. OMP can have a named advisor list in its own `WATCHDOG.yml` file that wins over the advisor setting (read from how OMP 19.4.9 behaves, not guaranteed for every OMP version).
+- **What to do:** If the line says `its usage limit was reached`, wait for the limit to reset or start a new lane with another advisor (`--advisor <model>`). For any other reason, run `pots doctor --fix-advisor` to see whether OMP's advisor list pins a model, and `pots doctor --fix-advisor --yes` to remove that line. The steps are in [The advisor is not the model I chose](lane-advisor.md#the-advisor-is-not-the-model-i-chose).
 
 ### The lane never writes LANE-FINISHED
 

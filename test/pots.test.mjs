@@ -694,3 +694,35 @@ test('pots lane state points at pots doctor --fix-advisor when OMP used another 
   const shown = await w.pots(['lane', 'state', lane.name]);
   assert.match(shown.out, /\(you chose test\/advisor-a; OMP used another model\)[^\n]* Next: run pots doctor --fix-advisor to see why\.$/);
 });
+
+const laneStateWith = async (w, rows) => {
+  const root = path.dirname(path.dirname(w.managed));
+  const { connections } = JSON.parse(await fs.readFile(path.join(root, 'connections', 'connections.json'), 'utf8')), lane = connections[0];
+  const start = path.join(path.dirname(path.dirname(lane.root)), 'lane-starter', 'lanes', path.basename(lane.root));
+  await fs.mkdir(start, { recursive: true });
+  await fs.writeFile(path.join(start, 'record.json'), JSON.stringify({ version: 1, finishLine: 'LANE-FINISHED', followUps: 2, advisor: { mode: 'on', chosen: 'test/advisor-a' } }));
+  const folder = path.join(w.base, 'agent', 'sessions', 's0'); await fs.mkdir(folder);
+  await fs.writeFile(path.join(folder, '__advisor.test-advisor.jsonl'), rows.map(row => JSON.stringify({ type: 'message', message: { role: 'assistant', content: [], ...row } })).join('\n') + '\n');
+  return (await w.pots(['lane', 'state', lane.name])).out;
+};
+
+test('pots lane state says the chosen advisor hit its usage limit, and does not send you to pots doctor --fix-advisor', async t => {
+  const w = await world(t, 1);
+  const out = await laneStateWith(w, [
+    { provider: 'test', model: 'advisor-a', stopReason: 'error', errorMessage: 'Codex error event: The usage limit has been reached (code=usage_limit_reached)' },
+    { provider: 'test', model: 'advisor-b', stopReason: 'stop' }]);
+  assert.match(out, /advisor test\/advisor-b \(you chose test\/advisor-a; its usage limit was reached, so OMP used another model\)/);
+  assert.match(out, / Next: wait for the limit to reset, or start a new lane with another advisor \(pots lane new --advisor <model>\)\.$/);
+  assert.doesNotMatch(out, /fix-advisor/);
+});
+
+test('pots lane state keeps the old words and the pots doctor --fix-advisor hint when the chosen advisor failed for another reason', async t => {
+  const w = await world(t, 1);
+  const out = await laneStateWith(w, [
+    { provider: 'test', model: 'advisor-a', stopReason: 'error', errorMessage: 'The usage limit has been reached (code=usage_limit_reached)' },
+    { provider: 'test', model: 'advisor-b', stopReason: 'stop' },
+    { provider: 'test', model: 'advisor-a', stopReason: 'error', errorMessage: 'Overloaded' },
+    { provider: 'test', model: 'advisor-b', stopReason: 'stop' }]);
+  assert.match(out, /\(you chose test\/advisor-a; OMP used another model\)[^\n]* Next: run pots doctor --fix-advisor to see why\.$/);
+  assert.doesNotMatch(out, /usage limit/);
+});

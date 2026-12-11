@@ -105,7 +105,7 @@ Every command the bridge sends gets a receipt. `done` with `confirmed: true` mea
 
 ## When the advisor is not the model you chose
 
-`pots lane state <name>` says `OMP used another model` when the advisor that answered is not the one you chose. The usual reason is OMP's own advisor list. Another real one: the model you chose hit its provider's usage limit, so OMP used the model in its own fallback list. Run `pots doctor --fix-advisor` to see it, and `pots doctor --fix-advisor --yes` to remove the one line that pins the model. See [Letting your advisor choice apply](lane-advisor.md#letting-your-advisor-choice-apply-pots-doctor---fix-advisor).
+`pots lane state <name>` says `OMP used another model` when the advisor that answered is not the one you chose. If the model you chose hit its provider's usage limit, the line says `its usage limit was reached`: wait for the limit to reset, or start a new lane with another advisor (`pots lane new --advisor <model>`). For other reasons the usual cause is OMP's own advisor list. Run `pots doctor --fix-advisor` to see it, and `pots doctor --fix-advisor --yes` to remove the one line that pins the model. See [Letting your advisor choice apply](lane-advisor.md#letting-your-advisor-choice-apply-pots-doctor---fix-advisor).
 
 ## Sending OMP commands to a lane
 

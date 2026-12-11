@@ -107,3 +107,17 @@ test('pots lane state words: model used versus chosen, unanswered notes with fol
   assert.equal(await advisorBrief({ root: state, sessionFile: session }), "advisor off was chosen, but OMP's advisor still answered (test/advisor-b)", 'OMP did not turn the advisor off: the line says so');
   assert.equal(await advisorBrief({ root: state, sessionFile: bare }), 'advisor off', 'no advisor record and no note: it is off');
 });
+
+test('the usage-limit failure of the chosen advisor is found even when the fallback wrote more than 64 KiB after it', async t => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'lane-advisor-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const state = path.join(dir, 'sessions', 'state'), start = path.join(dir, 'lane-starter', 'lanes', 'state'), session = path.join(dir, 's1.jsonl');
+  await fs.mkdir(start, { recursive: true }); await fs.mkdir(path.join(state, 'control'), { recursive: true }); await fs.mkdir(path.join(dir, 's1'));
+  await fs.writeFile(path.join(start, 'record.json'), JSON.stringify(record));
+  await fs.writeFile(session, jsonl([user(0, 'task'), assistant(1000, 'done\nLANE-FINISHED')]));
+  const row = (model, extra) => ({ type: 'message', message: { role: 'assistant', provider: 'test', model, content: [], ...extra } });
+  const failed = row('advisor-a', { stopReason: 'error', errorMessage: 'Codex error event: The usage limit has been reached (code=usage_limit_reached)' });
+  const work = Array.from({ length: 10 }, () => row('advisor-b', { stopReason: 'toolUse', content: [{ type: 'text', text: 'x'.repeat(10000) }] }));
+  await fs.writeFile(path.join(dir, 's1', '__advisor.x.jsonl'), jsonl([failed, ...work]));
+  assert.match(await advisorBrief({ root: state, sessionFile: session }), /^advisor test\/advisor-b \(you chose test\/advisor-a; its usage limit was reached, so OMP used another model\)/);
+});

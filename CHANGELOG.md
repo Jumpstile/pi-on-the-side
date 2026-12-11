@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Fixed: when the advisor you chose hit its provider's usage limit, `pots lane state` now says `its usage limit was reached` and no longer sends you to `pots doctor --fix-advisor`. It says to wait for the limit to reset or start a new lane with another advisor.
+
 ## 1.0.19
 
 - Fixed: `pots lane new` now opens the lane window and OMP starts in it, also when you run it from a remote or background shell. Before, the window could fail to open and the lane stayed stopped.
