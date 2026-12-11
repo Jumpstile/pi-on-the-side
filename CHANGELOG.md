@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.0.20
 
 - Fixed: when the advisor you chose hit its provider's usage limit, `pots lane state` now says `its usage limit was reached` and no longer sends you to `pots doctor --fix-advisor`. It says to wait for the limit to reset or start a new lane with another advisor.
 - Fixed: a lane restored with `pots lane restore` no longer shows `busy` for ever after OMP has finished the work it picked back up. Once OMP has been idle for a minute, the lane shows idle and the tasks queued for it start. Before, they waited until someone typed `/bridge enable` in the lane's window.
@@ -8,8 +8,8 @@
 - Fixed: after a restore, a task that was running is still shown as failed (it is never run again), but now carries `resumed: true` and says in words that OMP went on with the same work in the restored session. Before, it looked as if the work had stopped.
 - New: when the advisor model that answers changes (for example because the usage limit of the one you chose was reached), the lane's watch log gets one line, `ADVISOR act=changed from=... to=...`, with `why=usage_limit` when the advisor record shows it.
 - Fixed: `pots lane restore` started from a hidden or redirected process (no console) now stops at once with one sentence and starts nothing. Before, OMP started and waited for ever on that pipe. Run it from a normal PowerShell window.
-- Fixed: a task whose turn ended with OMP saying it would go on by itself (for example while background helpers were still running) is no longer shown as plain `failed`. It is still not marked done (the bridge cannot confirm it), but its receipt carries `continued: true` and `pots lane state` says `not confirmed` with the advice to check the lane's files before running it again. Tested with a fake OMP; not yet seen with a live OMP.
-- Not yet confirmed with a live OMP: the idle-after-restore fix. The stuck lane could not be recreated with a live OMP (three restores of a test lane all went idle by themselves), so the fix was tested with a fake OMP and against the saved records of the lane that got stuck. The `pots lane restore` refusal without a console was seen to be needed with a live OMP (it waits for ever on the pipe), but the refusal itself was tested only with a fake OMP.
+- Fixed: a task whose turn ended with OMP saying it would go on by itself (for example while background helpers were still running) is no longer shown as plain `failed`. It is still not marked done (the bridge cannot confirm it), but its receipt carries `continued: true` and `pots lane state` says `not confirmed` with the advice to check the lane's files before running it again. This has been seen on a live OMP lane: after its first background helper finished, the lane showed `not confirmed (...)`, and both helpers' files had really been written.
+- Not yet confirmed with a live OMP: the idle-after-restore fix. The stuck lane could not be recreated with a live OMP (three restores of a test lane all went idle by themselves), so the fix was tested with a fake OMP and against the saved records of the lane that got stuck. The `pots lane restore` refusal without a console was seen to be needed with a live OMP (it waits for ever on the pipe), and the refusal itself was seen with a live OMP too: on a lane with no console it exited with code 1 and started nothing.
 
 ## 1.0.19
 

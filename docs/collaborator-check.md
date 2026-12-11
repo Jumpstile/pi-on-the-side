@@ -4,7 +4,7 @@ Pi on the Side! lets your AI assistant control multiple OMP sessions through a l
 
 Features include connecting saved projects, keeping named connections separate, checking progress and receipts, cancelling future bridge work, pausing or resuming new dispatch, reviewing uncertain outcomes without automatic replay, verified updates with rollback, and recoverable removal. Queued work may continue through a temporary assistant-connection interruption only while OMP and its provider remain available; receipts are observations, not proof of success.
 
-Use the **v1.0.19 release** once it is published. Confirm its tag commit and the update bundle and MCPB checksums against the digests GitHub shows for that release's files before testing. The withdrawn v0.2.0 draft is not an accepted install. This checklist does not authorize outreach or model invocation by itself.
+Use the **v1.0.20 release** once it is published. Confirm its tag commit and the update bundle and MCPB checksums against the digests GitHub shows for that release's files before testing. The withdrawn v0.2.0 draft is not an accepted install. This checklist does not authorize outreach or model invocation by itself.
 
 1. Confirm the candidate checksum. Follow [Start here](release-quickstart.md) on
    a disposable local project. Setup connects every saved session it finds, so
