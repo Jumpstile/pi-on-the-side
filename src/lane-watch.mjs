@@ -2,7 +2,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { acquireLock, commandRunning, plain, readJson, unlinkRetry, writeJson } from './control.mjs';
-import { laneNotice, MAX_RECOVERIES, NO_REPLY_MS, noticeWords, readLaneEvents, readSessionTail, RECOVER_GAP_MS, RECOVERY_FILE, STOP_WAIT_MS } from './lane-status.mjs';
+import { laneNotice, MAX_RECOVERIES, NO_REPLY_MS, noticeWords, readDiagnostic, readLaneEvents, readSessionTail, RECOVER_GAP_MS, RECOVERY_FILE, STOP_WAIT_MS } from './lane-status.mjs';
 
 // Lane watcher: tells a coordinator, within seconds and with zero network and
 // zero model calls, that a lane (a) finished its turn and stayed idle, (b) is
@@ -376,15 +376,18 @@ export function createLaneWatch({ root, sessionId, sessionFile, settings, now = 
     let signal = null, src = 'events', results = null, problem = null, tail;
     let childWorking = false;
     if (!finalTick) {
+      // The launched omp.exe starts a second omp.exe, and the extension (the writer of the lane events, and of the OMP log the fallback reads) runs in that one. It names its parent in its own snapshot.
+      const ours = [childPid];
+      if (childPid) { const snap = await readDiagnostic({ config: { root } }).catch(() => null); if (snap?.parentPid === childPid && Number.isSafeInteger(snap.pid) && snap.pid !== childPid) ours.push(snap.pid); }
       try {
-        const all = await readEvents(root, sessionId), events = all.filter(row => (row.event === 'idle' || row.event === 'busy') && row.time >= (restoredAt ?? startedAt) && (!childPid || row.pid === childPid));
+        const all = await readEvents(root, sessionId), events = all.filter(row => (row.event === 'idle' || row.event === 'busy') && row.time >= (restoredAt ?? startedAt) && (!childPid || ours.includes(row.pid)));
         // A queued task that never started because its time ran out is reported once (plan id only, no task text).
         for (const row of all) if (row.event === 'plan_done' && row.reason === 'expired_before_submission' && row.time >= startedAt && typeof row.planId === 'string' && !expiredSeen.has(row.planId)) { expiredSeen.add(row.planId); lines([{ kind: 'EXPIRED', fields: { plan: row.planId } }]); }
         const last = events.at(-1);
         if (last) { signal = { kind: last.event, time: last.time, pid: last.pid }; usedEvents = true; }
       } catch { problem = 'read'; }
       if (!signal && !usedEvents && childPid && time - startedAt >= WATCH_LIMITS.fallbackAfterMs) {
-        try { signal = await readOmpLogSignal(ompLogFolder, childPid); src = 'omplog'; } catch { /* Fallback is best effort; the feed is the contract. */ }
+        try { src = 'omplog'; for (const pid of ours) { const found = await readOmpLogSignal(ompLogFolder, pid); if (found) { signal = { ...found, pid }; break; } } } catch { /* Fallback is best effort; the feed is the contract. */ }
       }
       // After a restart an idle event or an activation row is not proof of new work.
       if (sessionFile && (restoredAt !== undefined || signal?.kind === 'busy' || machine.phase === 'busy' ||
