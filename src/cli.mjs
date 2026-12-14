@@ -695,7 +695,7 @@ async function dispatch(argv, deps) {
     const registry = path.join(installRoot(deps), 'connections'), names = [...new Set(argv.slice(2))];
     const saved = (await exists(path.join(registry, 'connections.json'))) ? (await readConnections(registry)).connections : [];
     const { rows } = await loadConnections({ connections: saved.filter(row => names.includes(row.name)) }, deps.now);
-    for (const lane of await laneBriefs(rows, names)) deps.stdout(lane.model === undefined ? `${lane.lane}: ${lane.state}` : `${lane.lane}: ${lane.state}; model ${lane.model ?? 'unknown'}; last plan ${lane.lastPlan}; last event ${lane.lastEvent ?? 'none'}${lane.turn ? `; ${lane.turn}` : ''}${lane.advisor ? `; ${lane.advisor}${advisorNext(lane.advisor)}` : ''}`);
+    for (const lane of await laneBriefs(rows, names)) deps.stdout(lane.model === undefined ? `${lane.lane}: ${lane.state}` : `${lane.lane}: ${lane.state}${lane.waiting ? `; ${lane.waiting}` : ''}; model ${lane.model ?? 'unknown'}; last plan ${lane.lastPlan}${lane.restored ? `; ${lane.restored}` : ''}; last event ${lane.lastEvent ?? 'none'}${lane.turn ? `; ${lane.turn}` : ''}${lane.advisor ? `; ${lane.advisor}${advisorNext(lane.advisor)}` : ''}`);
     return 0;
   }
   // Queues one task into a running lane by its name.
