@@ -4,6 +4,7 @@
 
 - Added: `pots lane restore <name> --window` opens the restored lane in its own new window, so it also works from a shell that is not a console (hidden or redirected, such as a background or remote one), where plain `pots lane restore` still refuses. The window opens on the desktop of the signed-in user session that the shell runs in; a remote shell in a separate session cannot show one there, and then the command says so and starts nothing. It checks that the lane is stopped first, then says a window was opened; it cannot see inside the window, so run `pots lane list` to check that OMP is running.
 - New: when its saved session shows it, `pots lane state` (and `bridge_lane_state`) now says that an idle lane is waiting on a background command or helper that is still running (`OMP is waiting on a background command that is still running (started 8:04 pm)`), and says `restored at <time>` for a lane that was restored while a task was running. Before, such a lane read like one that had finished or stopped. A lane with nothing running reads as before.
+- Fixed: `pots lane state` (and `bridge_lane_state`) now says `restored at <time>` for every restored lane, also when no task was running at the restore. Before, only a lane restored while a task was running said it, so a restore with nothing running left no sign. A lane that was never restored reads as before.
 
 ## 1.0.20
 

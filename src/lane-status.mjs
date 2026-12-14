@@ -380,9 +380,9 @@ async function laneSummary({ store, lockFile, launch }, connection) {
   // What a person must be told about a lane that is running now (see laneNotice); it never changes the busy/idle status or how finished lanes are reported.
   const lock = await laneSessionLock(store), alive = lock !== null;
   const notice = alive && status !== 'gone' ? await runningLaneNotice(events, launch?.sessionFile, Date.now(), connection, store.config.root) : null;
-  // The one saved record of a restore: a plan that was running when OMP was restored carries `resumed`, stamped when that OMP's bridge opened (control.mjs, Supervisor.open).
-  // Only the OMP running now counts (stamped at or after its own lock); a restore with no plan running leaves no record, so nothing is said then.
-  const restoredAt = alive ? Math.max(0, ...receipts.filter(row => row.resumed === true && row.updatedAt >= lock.startedAt).map(row => row.updatedAt)) : 0;
+  // When the OMP running now was restored: its own lock says so (`restored`, written when its bridge opened: control.mjs, Supervisor.open), whether or not a task was running then. A plan that was running then also carries `resumed`, stamped just after; the later time wins.
+  // Only the OMP running now counts: its lock, or a receipt stamped at or after that lock. A lock without `restored` (an older version, or a lane that was never restored) says nothing.
+  const restoredAt = alive ? Math.max(0, lock.restored === true ? lock.startedAt : 0, ...receipts.filter(row => row.resumed === true && row.updatedAt >= lock.startedAt).map(row => row.updatedAt)) : 0;
   const found = alive ? await readRecovery(store.config.root) : null, recovery = found && { ...found, text: recoveryWords(found, Date.now()) }, ownerNeeded = Boolean(found?.ownerNeeded);
   // Commands sent to the lane (see commands.mjs). A failed or timed-out one that is newer than the lane's last idle row needs attention.
   // A model change has its own rule above (model.state and the failed-start row), so it is not counted twice.

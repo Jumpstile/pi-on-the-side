@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { initialize, Store, writeJson } from '../src/control.mjs';
-import { readLaneEvents } from '../src/lane-status.mjs';
+import { laneBriefs, lanesStatus, readLaneEvents } from '../src/lane-status.mjs';
 import { createBridge } from '../extension/bridge.ts';
 
 // A lane restored with `pots lane restore`: OMP goes on with the turn the last process left open. The bridge did not start that turn, so it cannot match it
@@ -42,7 +42,7 @@ async function lane(t, { restored, quietMs = 200, prepare } = {}) {
       await fs.rm(base, { recursive: true, force: true });
     }
   });
-  return { store, handlers, sent, root, tick: () => timer?.(), setIdle: value => { idle = value; },
+  return { store, handlers, sent, root, sessionFile, tick: () => timer?.(), setIdle: value => { idle = value; },
     rows: async () => (await readLaneEvents(root, sessionId)).filter(row => row.event === 'idle' || row.event === 'busy').map(row => row.event) };
 }
 const plan = () => ({ version: 1, id: crypto.randomUUID(), sessionId, expiresAt: Date.now() + 60000, steps: [{ prompt: 'Disposable restored-lane fixture task.', continueAfterEnd: false }] });
@@ -104,3 +104,18 @@ test('a plan that was running when the restored bridge opened is failed (restart
     await h.handlers.get('session_shutdown')?.();
   }
 });
+
+// What `pots lane state` reads for a lane restored with no task running: the real bridge opens (so the lock it writes is the real one) and the lane's own files are read back.
+// One test per case, so that each lane()'s environment restore runs on its own (two lanes in one test would leave the first one's value behind).
+for (const restored of [true, false]) {
+  test(restored ? 'a lane restored with no task running says restored at <time>, the time its bridge opened' : 'a lane that was not restored says nothing about a restore', async t => {
+    const before = Date.now(), h = await lane(t, { restored });
+    const rows = [{ name: 'alpha', loaded: { store: h.store, lockFile: path.join(h.root, `supervisor-${sessionId}.lock`), launch: { sessionFile: h.sessionFile }, settings: { root: h.root } } }];
+    const [brief] = await laneBriefs(rows, ['alpha']), [status] = (await lanesStatus(rows)).lanes;
+    assert.equal(brief.state, 'idle', 'the lane reads normally, so a missing note is not an unreadable lane');
+    if (restored) {
+      assert.match(brief.restored, /^restored at (?:[A-Z][a-z]{2} \d{1,2} at )?\d{1,2}:\d{2} [ap]m$/);
+      assert.ok(status.restoredAt >= before && status.restoredAt <= Date.now(), 'the time is when the restored OMP opened its bridge');
+    } else assert.deepEqual([brief.restored, status.restoredAt], [undefined, undefined]);
+  });
+}
