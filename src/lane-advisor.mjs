@@ -85,6 +85,7 @@ export const advisorNext = advisor => !advisor.includes('OMP used another model'
 
 // The advisor model that really answered, as provider/model, from the newest __advisor.<name>.jsonl in the folder next to the session file.
 // Only role, provider, model, stop reason and the error text are read from a line (it also holds a credential id, which is never read). A display name from the newest note is the fallback.
+// With view.taskAt, answers written before the task was sent are left out: the one-word call that creates the session is not the lane's advisor work. A line without a readable time still counts.
 export async function readAdvisorModel(sessionFile, view, chosen) {
   if (typeof sessionFile !== 'string' || !sessionFile.endsWith('.jsonl')) return null;
   try {
@@ -98,7 +99,9 @@ export async function readAdvisorModel(sessionFile, view, chosen) {
     const used = await scanSessionTail(files[0]?.file, lines => {
       let model; const limited = [], seen = new Set();
       for (let i = lines.length - 1; i >= 0; i--) {
-        let message; try { message = JSON.parse(lines[i])?.message; } catch { continue; }
+        let row; try { row = JSON.parse(lines[i]); } catch { continue; }
+        const message = row?.message;
+        if (Date.parse(row?.timestamp) < view?.taskAt) continue;
         if (message?.role !== 'assistant' || !MODEL_PART.test(message.provider) || !MODEL_PART.test(message.model)) continue;
         const name = `${message.provider}/${message.model}`;
         model ??= name;
@@ -151,7 +154,7 @@ export async function advisorBrief({ root, sessionFile, now = Date.now() }) {
   const record = await readStarterRecord(root);
   if (record?.advisor.mode === 'off') {
     // The lane asked OMP to run without the advisor, but that is OMP's to honor: a note or an advisor record in the session shows it did not.
-    const ran = await readAdvisorModel(sessionFile);
+    const ran = await readAdvisorModel(sessionFile, await readAdvisorView(sessionFile, record.finishLine));
     return ran ? `advisor off was chosen, but OMP's advisor still answered (${ran.model ?? `"${ran.display}"`})` : 'advisor off';
   }
   const view = await readAdvisorView(sessionFile, record?.finishLine), found = await readAdvisorModel(sessionFile, view, record?.advisor.chosen);

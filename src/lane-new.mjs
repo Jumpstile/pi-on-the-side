@@ -267,7 +267,12 @@ export async function newLane(argv, deps, host) {
       await stageFolder(source, `${work}.starting-${crypto.randomBytes(6).toString('hex')}`, work, left);
       left.push(`the lane folder ${work}`);
       const sessionId = crypto.randomUUID(), began = (deps.now ?? Date.now)() - 2000;
-      const created = await run(omp, ['--print', `--cwd=${work}`, `--model=${chosen.writer}`, `--session-id=${sessionId}`, '--no-title'], { cwd: work, input: 'Reply with exactly the word ready.', timeout: 120000 }).catch(error => ({ code: -1, timedOut: error?.message === 'timed out' }));
+      // The call is one word of output, so it runs with the advisor off (the lane's own overlay does not exist yet): an advisor there only costs money and leaves a record that is not the lane's.
+      const noAdvisor = path.join(host.root, `create-${crypto.randomBytes(6).toString('hex')}.yml`);
+      await fs.writeFile(noAdvisor, overlayText(flags.name, { mode: 'off', chosen: '' }), { flag: 'wx', mode: 0o600 });
+      let created;
+      try { created = await run(omp, ['--print', `--config=${noAdvisor}`, `--cwd=${work}`, `--model=${chosen.writer}`, `--session-id=${sessionId}`, '--no-title'], { cwd: work, input: 'Reply with exactly the word ready.', timeout: 120000 }).catch(error => ({ code: -1, timedOut: error?.message === 'timed out' })); }
+      finally { await unlinkRetry(noAdvisor); }
       const agent = env.PI_CODING_AGENT_DIR || path.join(deps.home, '.omp/agent');
       const sessions = (await discoverSessions([path.join(agent, 'sessions')]).catch(() => [])), byId = sessions.filter(item => item.sessionId === sessionId);
       const byFolder = sessions.filter(item => same(item.cwd, work) && item.time >= began), picked = byId.length ? byId : byFolder;
