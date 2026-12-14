@@ -243,9 +243,10 @@ const turnEnd = ms => ({ type: 'message', timestamp: at(ms), message: { role: 'a
 const CLOCK = '(?:[A-Z][a-z]{2} \\d{1,2} at )?\\d{1,2}:\\d{2} [ap]m';
 
 // A lane whose OMP runs now (the lock names this process; its bridge opened 10 minutes ago) with the given saved session rows. Returns the time of its last lane event.
-async function runningLane(w, rows, { event = 'idle', snapshot } = {}) {
+// `restored`: the lock carries the mark that a restored OMP's bridge writes (an older lock, and the lock of a lane never restored, has none).
+async function runningLane(w, rows, { event = 'idle', snapshot, restored } = {}) {
   const now = Date.now(), control = path.join(w.state, 'control');
-  await fs.writeFile(w.lock, JSON.stringify({ version: 1, pid: process.pid, up: os.uptime(), startedAt: now - 600000, sessionId: w.sessionId }));
+  await fs.writeFile(w.lock, JSON.stringify({ version: 1, pid: process.pid, up: os.uptime(), startedAt: now - 600000, sessionId: w.sessionId, ...(restored ? { restored: true } : {}) }));
   await fs.writeFile(path.join(control, 'lane-events.jsonl'), JSON.stringify({ version: 1, seq: 1, time: now - 1000, pid: process.pid, sessionId: w.sessionId, event, reason: event === 'idle' ? 'native_idle' : 'native_busy' }) + '\n');
   const file = path.join(control, 'dispatch-diagnostic.json');
   if (snapshot) await fs.writeFile(file, JSON.stringify({ version: 1, pid: process.pid, observedAt: now, supervisorClosed: false, supervisorLockHeld: true, pendingMessages: false, activeState: null, ...snapshot }));
@@ -327,6 +328,23 @@ test('pots lane state says when a lane was restored while a task was running: re
   await stamp(Date.now() - 300000);
   await fs.rm(w.lock);
   assert.doesNotMatch(await line(), /; restored at /);
+});
+
+test('pots lane state says restored at <time> for a lane restored with no task running, also while OMP works again; a lock without the mark, or an OMP that is gone, says nothing', async t => {
+  const w = await world(t), line = async () => (await w.run(['lane', 'state', 'alpha'])).out, session = () => [turnEnd(Date.now() - 60000)];
+  const plainLine = lastEvent => `alpha: idle; model unknown; last plan none; last event ${new Date(lastEvent).toISOString()}`;
+  const never = await runningLane(w, session());
+  assert.equal(await line(), plainLine(never), 'a lane never restored, or an older lock with no mark: reads exactly as before');
+  assert.equal((await briefsOf(w))[0].restored, undefined);
+  await runningLane(w, session(), { restored: true });
+  assert.match(await line(), new RegExp(`^alpha: idle; model unknown; last plan none; restored at ${CLOCK}; last event \\S+$`));
+  assert.match((await briefsOf(w))[0].restored, new RegExp(`^restored at ${CLOCK}$`));
+  await runningLane(w, session(), { event: 'busy', snapshot: { idle: false }, restored: true });
+  assert.match(await line(), new RegExp(`^alpha: busy; model unknown; last plan busy; restored at ${CLOCK}, working again; last event \\S+; turn running`));
+  // Only the OMP running now counts: a marked lock whose OMP is gone says nothing.
+  const lastEvent = await runningLane(w, session(), { restored: true });
+  await fs.writeFile(w.lock, JSON.stringify({ version: 1, pid: deadPid(), up: os.uptime(), startedAt: Date.now() - 600000, sessionId: w.sessionId, restored: true }));
+  assert.equal(await line(), plainLine(lastEvent));
 });
 
 test('pots lane state for an ordinary idle lane (OMP running, a finished background job, never restored) reads exactly as before', async t => {

@@ -578,7 +578,8 @@ export class Supervisor {
     }
     this.lockFile = file;
     try {
-      await this.lock.writeFile(JSON.stringify({ version: 1, pid: process.pid, up: os.uptime(), startedAt: this.store.now(), sessionId: this.store.config.sessionId }));
+      // A restored OMP marks its lock: a restore with no task running leaves no receipt, so the lock is the one record that this OMP was restored (lane-status.mjs reads it).
+      await this.lock.writeFile(JSON.stringify({ version: 1, pid: process.pid, up: os.uptime(), startedAt: this.store.now(), sessionId: this.store.config.sessionId, ...(this.adapter.restored === true ? { restored: true } : {}) }));
       await this.lock.sync();
     } catch (error) {
       // This call made the file: take it away again so the next try is not refused by a lock nobody can claim.
