@@ -196,9 +196,15 @@ function parseFlags(argv) {
 }
 
 // The window runs `start ... --no-update`: a start that finds a newer release switches to it and ends without launching OMP, which would leave this lane with no OMP (docs/update.md).
-const OPEN_WINDOW = "$a=@($env:POTS_CLI,'start',$env:POTS_STATE,'--confirm-offline','--no-update')+@($env:POTS_LIMITS -split ' ' | Where-Object { $_ }); $q=[string][char]34; Start-Process -FilePath $env:POTS_NODE -ArgumentList ($a | ForEach-Object { $q+$_+$q }) -WindowStyle Normal";
-export const openLaneWindow = ({ node, cli, state, limits, env, spawnFn = spawn }) => spawnFn('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(OPEN_WINDOW, 'utf16le').toString('base64')],
-  { windowsHide: true, stdio: 'ignore', env: { ...withoutControllerSecret(env), POTS_NODE: node, POTS_CLI: cli, POTS_STATE: state, POTS_LIMITS: limits.join(' ') } }).unref();
+// With `restore` (a lane name) the window runs `lane restore <name>` instead: `pots lane restore --window` uses this.
+// The helper PowerShell only starts the window and ends; it answers true when it ended cleanly, false when it failed to start the window (or took more than 30 seconds). It never rejects.
+const OPEN_WINDOW = "$ErrorActionPreference='Stop'; $h=@('start',$env:POTS_STATE,'--confirm-offline','--no-update'); if ($env:POTS_RESTORE) { $h=@('lane','restore',$env:POTS_RESTORE) }; $a=@($env:POTS_CLI)+$h+@($env:POTS_LIMITS -split ' ' | Where-Object { $_ }); $q=[string][char]34; Start-Process -FilePath $env:POTS_NODE -ArgumentList ($a | ForEach-Object { $q+$_+$q }) -WindowStyle Normal";
+export const openLaneWindow = ({ node, cli, state = '', restore = '', limits, env, spawnFn = spawn }) => new Promise(resolve => {
+  const helper = spawnFn('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(OPEN_WINDOW, 'utf16le').toString('base64')],
+    { windowsHide: true, stdio: 'ignore', timeout: 30000, env: { ...withoutControllerSecret(env), POTS_NODE: node, POTS_CLI: cli, POTS_STATE: state, POTS_RESTORE: restore, POTS_LIMITS: limits.join(' ') } });
+  helper.once('error', () => resolve(false));
+  helper.once('exit', code => resolve(code === 0));
+});
 
 const MAX_TASK = 65536, MAX_FILES = 50000, MAX_BYTES = 20 * 1024 ** 3, EXCLUDED = '.git';
 const pause = ms => new Promise(resolve => setTimeout(resolve, ms));

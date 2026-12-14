@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Added: `pots lane restore <name> --window` opens the restored lane in its own new window, so it also works from a shell that is not a console (hidden or redirected, such as a background or remote one), where plain `pots lane restore` still refuses. The window opens on the desktop of the signed-in user session that the shell runs in; a remote shell in a separate session cannot show one there, and then the command says so and starts nothing. It checks that the lane is stopped first, then says a window was opened; it cannot see inside the window, so run `pots lane list` to check that OMP is running.
+
 ## 1.0.20
 
 - Fixed: when the advisor you chose hit its provider's usage limit, `pots lane state` now says `its usage limit was reached` and no longer sends you to `pots doctor --fix-advisor`. It says to wait for the limit to reset or start a new lane with another advisor.

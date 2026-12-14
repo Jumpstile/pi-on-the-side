@@ -151,6 +151,49 @@ test('pots lane restore started without a console (hidden or redirected) refuses
   assert.equal((await w.run(['lane', 'restore', 'alpha'])).code, 0, 'from a console it works');
 });
 
+test('pots lane restore --window from a shell without a console opens one new window that restores the lane, and starts no OMP in that shell; without the flag it still refuses', async t => {
+  const w = await world(t), opened = [], noConsole = { interactive: () => false, laneOpen: async o => { opened.push(o); return true; } };
+  const plain = await w.run(['lane', 'restore', 'alpha'], noConsole);
+  assert.equal(plain.code, 1); assert.match(plain.err, /needs a visible terminal window.*nothing was started/); assert.equal(opened.length, 0);
+  const win = await w.run(['lane', 'restore', 'alpha', '--max-time', '2h', '--window'], noConsole);
+  assert.equal(win.code, 0, win.err); assert.equal(win.calls.length, 0, 'OMP is not started in this shell');
+  assert.equal(opened.length, 1); assert.equal(opened[0].restore, 'alpha'); assert.deepEqual(opened[0].limits, ['--max-time', '2h']);
+  assert.equal(path.basename(opened[0].cli), 'bridge.mjs');
+  assert.match(win.out, /new window was opened to continue lane alpha.*not confirmed running yet.*pots lane list/);
+});
+
+test('pots lane restore --window still refuses a lane that is running or unknown, and opens no window', async t => {
+  const w = await world(t), opened = [], noConsole = { interactive: () => false, laneOpen: async o => { opened.push(o); return true; } };
+  const held = await w.run(['lane', 'restore', 'alpha', '--window'], { ...noConsole, lease: async () => ({ held: [w.sessionId], unknown: [] }) });
+  assert.equal(held.code, 1); assert.match(held.err, /still running in an OMP window/);
+  const unknown = await w.run(['lane', 'restore', 'nobody', '--window'], noConsole);
+  assert.equal(unknown.code, 1); assert.match(unknown.err, /no lane called nobody/);
+  assert.equal(opened.length, 0);
+});
+
+test('pots lane restore --help shows the --window flag, also without a console, and starts nothing', async t => {
+  const w = await world(t), help = await w.run(['lane', 'restore', '--help'], { interactive: () => false });
+  assert.equal(help.code, 0); assert.equal(help.calls.length, 0); assert.match(help.out, /pots lane restore <name>.*--window opens it in a new window/);
+});
+
+test('pots lane restore --window says so, and exits 1 without a success message, when the new window could not be opened; the stale lock is left for the window to remove', async t => {
+  const w = await world(t);
+  await writeLock(w, deadPid());
+  const failed = await w.run(['lane', 'restore', 'alpha', '--window'], { interactive: () => false, laneOpen: async () => false });
+  assert.equal(failed.code, 1); assert.equal(failed.calls.length, 0);
+  await fs.lstat(w.lock);
+  assert.match(failed.err, /new window could not be opened, so nothing was started.*run pots lane restore alpha there/); assert.doesNotMatch(failed.out, /was opened/);
+});
+
+test('pots lane restore rejects a flag it does not know, with --window or without, and starts and opens nothing', async t => {
+  const w = await world(t), opened = [], noConsole = { interactive: () => false, laneOpen: async o => { opened.push(o); return true; } };
+  for (const [args, over] of [[['--window', '--bogus'], noConsole], [['--max-time', '2h', '--window', '--wait'], noConsole], [['--bogus'], { laneOpen: noConsole.laneOpen }]]) {
+    const bad = await w.run(['lane', 'restore', 'alpha', ...args], over);
+    assert.equal(bad.code, 1); assert.match(bad.err, /limits were not understood.*nothing was started/); assert.equal(bad.calls.length, 0);
+  }
+  assert.equal(opened.length, 0);
+});
+
 test('a restored OMP is told it was restored, so its bridge can let go of the hold that the turn OMP continues leaves; a plain start is not', async t => {
   const w = await world(t);
   const started = await w.run(['start', w.state, '--confirm-offline']);
