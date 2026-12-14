@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.0.22
 
 - Fixed: the advisor follow-up and the automatic "continue" were never queued, because the start wrapper only accepted the launched OMP as the lane's session process, and OMP's session is held by the second OMP it starts. It now also accepts that child process, and still refuses a lock held by any other process.
 - Fixed: the lane watcher saw no lane go busy or idle, so the watch log held only its START line, there was no stall detection or automatic recovery, and an advisor note that arrived after the lane finished was never answered. OMP starts a second OMP process that writes the lane events, and the watcher only accepted events from the first one. It now also accepts events from the process the launched OMP started, and still ignores any other process.
