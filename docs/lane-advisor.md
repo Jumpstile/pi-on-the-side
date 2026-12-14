@@ -49,8 +49,10 @@ The parts of the line:
 | Part of the line | Meaning | Example |
 | --- | --- | --- |
 | `idle`, `busy`, ... | The lane's state | `idle` |
+| `OMP is waiting on ...` | Only for an idle lane: OMP is waiting on a background command or helper that is still running, and since when | `OMP is waiting on a background command that is still running (started 8:04 pm)` |
 | `model ...` | The lane's own model, or `unknown` | `model unknown` |
 | `last plan ...` | Result of the last task, or `none` | `last plan completed` |
+| `restored at ...` | The lane was restored while a task was running (`, working again` is added when OMP itself says it is working) | `restored at 7:58 pm` |
 | `last event ...` | Time of the last change, or `none` | `last event none` |
 | `advisor ...` | The advisor, in the words below | `advisor test/advisor-a` |
 

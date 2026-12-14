@@ -227,13 +227,15 @@ export async function requireModelProven(store) {
 }
 
 // A lane is running only while its supervisor lock names a live process. A task queued for a lane that is not running waits until the lane is restored.
-export async function laneSessionRunning(store, expectedPid) {
+// The lock row of a running lane ({ pid, startedAt, ... }: startedAt is when this OMP process's bridge opened), or null.
+export async function laneSessionLock(store, expectedPid) {
   let lock;
-  try { lock = await readJson(path.join(store.config.root, 'supervisor-' + store.config.sessionId + '.lock')); } catch { return false; }
+  try { lock = await readJson(path.join(store.config.root, 'supervisor-' + store.config.sessionId + '.lock')); } catch { return null; }
   if (!Number.isSafeInteger(lock?.pid) || lock.pid < 1 ||
-      (expectedPid !== undefined && (lock.pid !== expectedPid || lock.sessionId !== store.config.sessionId))) return false;
-  try { process.kill(lock.pid, 0); return true; } catch (error) { return error.code === 'EPERM'; }
+      (expectedPid !== undefined && (lock.pid !== expectedPid || lock.sessionId !== store.config.sessionId))) return null;
+  try { process.kill(lock.pid, 0); return lock; } catch (error) { return error.code === 'EPERM' ? lock : null; }
 }
+export async function laneSessionRunning(store, expectedPid) { return await laneSessionLock(store, expectedPid) !== null; }
 // Any queued task, or one that is running: nothing more may be queued for the lane then.
 export async function planBusy(store, expiredRecoveryIds) {
   for (const id of await store.ids()) {
@@ -376,8 +378,11 @@ async function laneSummary({ store, lockFile, launch }, connection) {
   const lastSwitch = sideEvents.filter(row => row.event === 'model_switched').at(-1);
   const startFailed = Boolean(lastStart) && ![lastEvent, lastSwitch].some(row => row && row.time > lastStart.time);
   // What a person must be told about a lane that is running now (see laneNotice); it never changes the busy/idle status or how finished lanes are reported.
-  const alive = await laneSessionRunning(store);
+  const lock = await laneSessionLock(store), alive = lock !== null;
   const notice = alive && status !== 'gone' ? await runningLaneNotice(events, launch?.sessionFile, Date.now(), connection, store.config.root) : null;
+  // The one saved record of a restore: a plan that was running when OMP was restored carries `resumed`, stamped when that OMP's bridge opened (control.mjs, Supervisor.open).
+  // Only the OMP running now counts (stamped at or after its own lock); a restore with no plan running leaves no record, so nothing is said then.
+  const restoredAt = alive ? Math.max(0, ...receipts.filter(row => row.resumed === true && row.updatedAt >= lock.startedAt).map(row => row.updatedAt)) : 0;
   const found = alive ? await readRecovery(store.config.root) : null, recovery = found && { ...found, text: recoveryWords(found, Date.now()) }, ownerNeeded = Boolean(found?.ownerNeeded);
   // Commands sent to the lane (see commands.mjs). A failed or timed-out one that is newer than the lane's last idle row needs attention.
   // A model change has its own rule above (model.state and the failed-start row), so it is not counted twice.
@@ -408,7 +413,7 @@ async function laneSummary({ store, lockFile, launch }, connection) {
     ? crypto.createHash('sha256').update(JSON.stringify([1, store.config.sessionId, facts])).digest('hex') : null;
   return { connection, lane: store.config.sessionId, status, lastEventTime: lastEvent?.time ?? null,
     lastPlanId, lastPlanState, ...(lastPlanContinued ? { lastPlanContinued } : {}), ...(lastPlanReason ? { lastPlanReason } : {}), queuedCount, ...(queuedCount > 0 && !alive ? { queuedNote: NOT_RUNNING_NOTE } : {}),
-    needsAttention, eventId, model, ...(commands ? { commands } : {}), ...(notice ? { notice } : {}), ...(recovery ? { recovery } : {}), ...(stopped ? { stopped: true, next: connection === 'default' ? 'Stopped: a task was running and no bridge is running it any more. Next: this lane is not a named connection, so run pots install, then pots status to see its name.' : `Stopped: a task was running and no bridge is running it any more. Next: run pots lane restore ${connection} to continue it.` } : {}), ...(unreadable.length ? { unreadable } : {}) };
+    needsAttention, eventId, model, ...(commands ? { commands } : {}), ...(notice ? { notice } : {}), ...(recovery ? { recovery } : {}), ...(restoredAt ? { restoredAt } : {}), ...(stopped ? { stopped: true, next: connection === 'default' ? 'Stopped: a task was running and no bridge is running it any more. Next: this lane is not a named connection, so run pots install, then pots status to see its name.' : `Stopped: a task was running and no bridge is running it any more. Next: run pots lane restore ${connection} to continue it.` } : {}), ...(unreadable.length ? { unreadable } : {}) };
 }
 // The one event id of a lane whose files cannot be read. The watchdog forgets it once the lane reads normally, so a later failure wakes the coordinator again.
 export const unreadableEventId = lane => UUID.test(lane) ? crypto.createHash('sha256').update(JSON.stringify([1, lane, [['lane-unreadable']]])).digest('hex') : null;
@@ -434,16 +439,76 @@ export async function lanesStatus(connections, { internal = false } = {}) {
 }
 // A lane that shows busy, in words: is a turn running or has it ended, when the saved session was last written, and the tool the turn waits on. From the lane's own snapshot (written every 2 seconds) and its session file; it never changes the state.
 // The words say "turn ended" only when OMP itself says it is idle (fresh snapshot, nothing pending, no plan active): the bridge is then holding the lane busy (see docs/operations.md), and the one way out by hand is /bridge enable in the lane's window.
+// Returns { text, ended, working }: `ended` is true when the words say "turn ended"; `working` only when OMP itself says it is not idle (a fresh snapshot written by the OMP process `pid`).
+// "turn running" below is only the absence of "turn ended" (it is also said when there is no snapshot), so it is not proof that OMP is working.
 const SNAPSHOT_FRESH_MS = 30000;
-export async function turnWords(store, sessionFile, now) {
+export async function turnWords(store, sessionFile, now, pid) {
   const snapshot = await readDiagnostic(store).catch(() => null);
   const tail = await readSessionTail(sessionFile).catch(() => null);
   const written = typeof sessionFile === 'string' ? await fs.stat(sessionFile).then(stat => stat.mtimeMs, () => null) : null;
   const wrote = written === null ? '' : `session file last written ${clockWords(written, now)}`;
-  if (snapshot && now - snapshot.observedAt < SNAPSHOT_FRESH_MS && snapshot.idle === true && snapshot.pendingMessages === false && !snapshot.activeState)
-    return `turn ended: OMP is idle but the bridge still shows busy${wrote ? ` (${wrote})` : ''}; if this lasts, type /bridge enable in the lane's window`;
+  const fresh = Boolean(snapshot) && now - snapshot.observedAt < SNAPSHOT_FRESH_MS;
+  if (fresh && snapshot.idle === true && snapshot.pendingMessages === false && !snapshot.activeState)
+    return { ended: true, working: false, text: `turn ended: OMP is idle but the bridge still shows busy${wrote ? ` (${wrote})` : ''}; if this lasts, type /bridge enable in the lane's window` };
   const waiting = tail?.kind === 'ask' ? 'waiting for your answer to a question' : tail?.kind === 'tool' && tail.tool ? `waiting on tool ${tail.tool}` : '';
-  return ['turn running', wrote, waiting].filter(Boolean).join(', ');
+  return { ended: false, working: fresh && snapshot.idle === false && Number.isSafeInteger(pid) && snapshot.pid === pid, text: ['turn running', wrote, waiting].filter(Boolean).join(', ') };
+}
+// What an idle OMP is waiting on: background jobs that OMP tracks and its session does not show as ended. Row shapes seen in OMP 19.5.1 (see docs/operations.md):
+// a job starts in a toolResult, in message.details.backgroundJobs[] ({ id, deadlineAt, observeOnly }) for `cmd &`, or in message.details.async ({ state: 'running', jobId, jobIds, type }) for a call OMP moved to the background and for helpers;
+// it ends in any row that lists it with a status other than running (details.jobs[]: the async-result message, or the result of wait), in its job_result row (which also says in progress[] which helpers of the call are finished),
+// or in the result of a kill (details.proc.cancelled[]), which OMP writes before the async-result row.
+// Only rows since `since` (when this OMP's bridge opened) count, because jobs end with their OMP process; a job past its deadline is not counted. A process a command starts by itself is not a job and leaves no row.
+// Rows are read newest first. `reached`: the rows given go back to `since`, so nothing older matters.
+function openJobs(lines, since, now) {
+  const ended = new Set(), began = new Map(), started = new Map();
+  let reached = false;
+  for (let i = lines.length - 1; i >= 0; i--) {
+    let row;
+    try { row = JSON.parse(lines[i]); } catch { continue; }
+    const at = Date.parse(row?.timestamp);
+    if (Number.isFinite(at) && at < since) { reached = true; break; }
+    if (row?.type === 'custom') {
+      if (row.customType === 'tool_execution_start') began.set(row.data?.toolCallId, typeof row.data?.startedAt === 'number' ? row.data.startedAt : Date.parse(row.data?.startedAt));
+      else if (row.customType === 'job_result') {
+        const { async: call, progress } = row.data?.result?.details ?? {};
+        ended.add(call?.jobId);
+        for (const helper of Array.isArray(progress) ? progress : []) if (typeof helper?.status === 'string' && helper.status !== 'pending' && helper.status !== 'running') ended.add(helper.id);
+      }
+      continue;
+    }
+    const details = (row?.type === 'custom_message' ? row : row?.message)?.details;
+    for (const job of Array.isArray(details?.jobs) ? details.jobs : []) if (job?.status !== 'running') ended.add(job?.jobId ?? job?.id);
+    for (const job of Array.isArray(details?.proc?.cancelled) ? details.proc.cancelled : []) if (job?.status === 'cancelled') ended.add(job.id);
+    if (row?.message?.role !== 'toolResult' || !Number.isFinite(at)) continue;
+    const call = row.message.toolCallId;
+    for (const job of Array.isArray(details?.backgroundJobs) ? details.backgroundJobs : [])
+      if (typeof job?.id === 'string' && job.observeOnly !== true) started.set(job.id, { call, at, type: row.message.toolName === 'bash' ? 'bash' : 'other', deadline: job.deadlineAt });
+    // A call that started several helpers lists them all in jobIds (jobId is the first); each one ends on its own row.
+    const { state, jobId, jobIds, type } = details?.async ?? {};
+    if (state === 'running') for (const id of Array.isArray(jobIds) && jobIds.length ? jobIds : [jobId]) if (typeof id === 'string') started.set(id, { call, at, type: type === 'bash' || type === 'task' ? type : 'other', seconds: details.timeoutSeconds });
+  }
+  const jobs = [];
+  for (const [id, job] of started) {
+    const begun = began.get(job.call), from = Number.isFinite(begun) ? begun : job.at;
+    const deadline = Number.isFinite(job.deadline) ? job.deadline : job.seconds > 0 ? from + job.seconds * 1000 : Infinity;
+    if (!ended.has(id) && deadline > now) jobs.push({ type: job.type, at: from });
+  }
+  return { reached, jobs };
+}
+// [{ type: 'bash' | 'task' | 'other', at }] for the jobs openJobs finds. The window grows (as for the session tail) until it reaches `since`; a job that starts before the biggest window is not seen.
+export async function readBackgroundJobs(file, since, now) {
+  let jobs = [];
+  await scanSessionTail(file, lines => { const pass = openJobs(lines, since, now); jobs = pass.jobs; return pass.reached ? true : undefined; });
+  return jobs;
+}
+// One clause for an idle lane, undefined when its session shows no job still running. Only the kind, the count and the first start time are said, never a command or an id.
+async function waitingWords(sessionFile, since, now) {
+  if (!Number.isSafeInteger(since)) return undefined;
+  const jobs = await readBackgroundJobs(sessionFile, since, now);
+  if (!jobs.length) return undefined;
+  const types = new Set(jobs.map(job => job.type)), kind = types.size === 1 && types.has('bash') ? 'background command' : types.size === 1 && types.has('task') ? 'helper' : 'background job';
+  const first = clockWords(Math.min(...jobs.map(job => job.at)), now);
+  return jobs.length === 1 ? `OMP is waiting on a ${kind} that is still running (started ${first})` : `OMP is waiting on ${jobs.length} ${kind}s that are still running (the first started ${first})`;
 }
 // The short answer for the named lanes only: state, model, last plan result and when the lane last changed. Same numbers as lanesStatus, nothing more.
 export async function laneBriefs(connections, names) {
@@ -455,10 +520,17 @@ export async function laneBriefs(connections, names) {
     if (!row) return { lane: name, state: 'not on the lane list' };
     const advisor = await advisorBrief({ root: roots.get(name), sessionFile: sessions.get(name) }).catch(() => undefined);
     const state = row.status === 'unknown' ? 'unreadable' : row.stopped ? 'stopped: a task was running and no bridge is running it' : row.status === 'gone' ? 'lost: OMP ended while working' : row.notice?.text ?? row.status;
-    const turn = row.status === 'busy' && !row.stopped ? await turnWords(stores.get(name), sessions.get(name), Date.now()).catch(() => undefined) : undefined;
+    const now = Date.now(), store = stores.get(name), sessionFile = sessions.get(name);
+    const lock = row.status === 'idle' || row.status === 'busy' ? await laneSessionLock(store).catch(() => null) : null; // the OMP running now
+    const turn = row.status === 'busy' && !row.stopped ? await turnWords(store, sessionFile, now, lock?.pid).catch(() => undefined) : undefined;
+    // OMP is idle when the lane shows idle, or shows busy while its turn has ended (the bridge is holding it). A lane with a notice of its own (stopped, question, not responding) keeps its words.
+    const waiting = lock && !row.notice && (row.status === 'idle' || turn?.ended) ? await waitingWords(sessionFile, lock.startedAt, now).catch(() => undefined) : undefined;
+    const restored = row.restoredAt ? `restored at ${clockWords(row.restoredAt, now)}${turn?.working ? ', working again' : ''}` : undefined;
     return { lane: name, state, model: row.model.actual, lastPlan: row.lastPlanState ? (row.lastPlanContinued ? 'not confirmed' : row.lastPlanState) + (row.lastPlanReason ? ` (${row.lastPlanReason})` : '') : 'none',
       lastEvent: row.lastEventTime ? new Date(row.lastEventTime).toISOString() : null,
-      ...(turn ? { turn } : {}),
+      ...(waiting ? { waiting } : {}),
+      ...(restored ? { restored } : {}),
+      ...(turn ? { turn: turn.text } : {}),
       ...(advisor ? { advisor } : {}) };
   }));
 }

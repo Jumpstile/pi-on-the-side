@@ -8,7 +8,7 @@ import { spawnSync } from 'node:child_process';
 import { main } from '../src/cli.mjs';
 import { registerConnection, loadConnections, readConnections } from '../src/connections.mjs';
 import { withoutControllerSecret } from '../src/controller.mjs';
-import { lanesStatus } from '../src/lane-status.mjs';
+import { laneBriefs, lanesStatus } from '../src/lane-status.mjs';
 import { loadSetup } from '../src/setup.mjs';
 
 // A fake lane folder and a fake OMP: no real OMP is started and nothing outside the temporary folder is touched.
@@ -180,6 +180,118 @@ test('pots lane state for a busy lane says whether OMP is working or has ended i
   assert.match(ended, /; turn ended: OMP is idle but the bridge still shows busy \(session file last written .*\); if this lasts, type \/bridge enable in the lane's window$/);
   await fs.writeFile(path.join(w.state, 'control', 'lane-events.jsonl'), JSON.stringify({ version: 1, seq: 2, time: Date.now(), pid: process.pid, sessionId: w.sessionId, event: 'idle', reason: 'native_idle' }) + '\n');
   assert.equal((await w.run(['lane', 'state', 'alpha'])).out.includes('turn '), false, 'an idle lane needs no turn words');
+});
+
+// ---- What an idle lane waits on, and when a lane was restored -----------------------------------------
+// Session rows in the shapes OMP 19.5.1 writes for background work (read from a real lane's saved session).
+const callStart = (ms, toolName, toolCallId) => ({ type: 'custom', customType: 'tool_execution_start', timestamp: at(ms), data: { toolCallId, toolName, startedAt: at(ms) } });
+const toolResult = (ms, toolName, toolCallId, details) => ({ type: 'message', timestamp: at(ms), message: { role: 'toolResult', toolCallId, toolName, content: [], details } });
+// `cmd &`: the command's own result lists the job it left running.
+const leftRunning = (ms, id, deadlineAt) => [callStart(ms - 20, 'bash', `c-${id}`), toolResult(ms, 'bash', `c-${id}`, { backgroundJobs: [{ id, token: 1, label: 'x', deadlineAt, observeOnly: false, streams: true }] })];
+// A bash call OMP moved to the background, or helpers (the task tool; one call that starts several lists them all in jobIds).
+const wentBackground = (ms, id, type, extra = {}, jobIds) => [callStart(ms - 20, type, `c-${id}`), toolResult(ms, type, `c-${id}`, { async: { state: 'running', jobId: id, ...(jobIds ? { jobIds } : {}), type }, ...extra })];
+const delivered = (ms, id) => ({ type: 'custom_message', customType: 'async-result', timestamp: at(ms), details: { jobs: [{ jobId: id, type: 'bash', status: 'completed' }] } });
+const waitedFor = (ms, id) => toolResult(ms, 'wait', `w-${id}`, { op: 'wait', jobs: [{ id, type: 'bash', status: 'completed' }] });
+// One job_result row per call: `async.jobId` is the first helper, `progress` has the status of every helper of the call.
+const finished = (ms, id, type, progress) => ({ type: 'custom', customType: 'job_result', timestamp: at(ms), data: { toolCallId: `c-${id}`, toolName: type, result: { details: { async: { state: 'completed', jobId: id, type }, ...(progress ? { progress } : {}) } } } });
+// The result of killing a job: OMP lists it as cancelled (and still running in its own snapshot) before it writes the end row.
+const killed = (ms, id) => toolResult(ms, 'write', `k-${id}`, { proc: { op: 'cancel', jobs: [{ id, type: 'bash', status: 'running' }], cancelled: [{ id, status: 'cancelled' }] } });
+const turnEnd = ms => ({ type: 'message', timestamp: at(ms), message: { role: 'assistant', stopReason: 'stop', content: [] } });
+const CLOCK = '(?:[A-Z][a-z]{2} \\d{1,2} at )?\\d{1,2}:\\d{2} [ap]m';
+
+// A lane whose OMP runs now (the lock names this process; its bridge opened 10 minutes ago) with the given saved session rows. Returns the time of its last lane event.
+async function runningLane(w, rows, { event = 'idle', snapshot } = {}) {
+  const now = Date.now(), control = path.join(w.state, 'control');
+  await fs.writeFile(w.lock, JSON.stringify({ version: 1, pid: process.pid, up: os.uptime(), startedAt: now - 600000, sessionId: w.sessionId }));
+  await fs.writeFile(path.join(control, 'lane-events.jsonl'), JSON.stringify({ version: 1, seq: 1, time: now - 1000, pid: process.pid, sessionId: w.sessionId, event, reason: event === 'idle' ? 'native_idle' : 'native_busy' }) + '\n');
+  const file = path.join(control, 'dispatch-diagnostic.json');
+  if (snapshot) await fs.writeFile(file, JSON.stringify({ version: 1, pid: process.pid, observedAt: now, supervisorClosed: false, supervisorLockHeld: true, pendingMessages: false, activeState: null, ...snapshot }));
+  else await fs.rm(file, { force: true });
+  const [header] = (await fs.readFile(w.session, 'utf8')).split('\n');
+  await fs.writeFile(w.session, [header, ...rows.map(row => JSON.stringify(row))].join('\n') + '\n');
+  return now - 1000;
+}
+const briefsOf = async w => laneBriefs((await loadConnections(await readConnections(path.join(w.root, 'connections')))).rows, ['alpha']);
+
+test('pots lane state for an idle lane says what OMP is waiting on when its session shows a background command or helper still running, and says nothing once the job ended', async t => {
+  const w = await world(t), ago = ms => Date.now() - ms, later = () => Date.now() + 600000;
+  const words = (what, count = '') => new RegExp(`^alpha: idle; OMP is waiting on ${what} that ${count ? 'are' : 'is'} still running \\(${count ? 'the first ' : ''}started ${CLOCK}\\); model unknown; last plan none; last event \\S+$`);
+  const cases = [
+    ['a command left running with &', [...leftRunning(ago(120000), 'sleep-1', later()), turnEnd(ago(60000))], words('a background command')],
+    ['a bash call OMP moved to the background (deadline from its timeout)', [...wentBackground(ago(120000), 'sleep-2', 'bash', { timeoutSeconds: 3600 }), turnEnd(ago(60000))], words('a background command')],
+    ['two commands', [...leftRunning(ago(120000), 'sleep-1', later()), ...wentBackground(ago(90000), 'sleep-2', 'bash'), turnEnd(ago(60000))], words('2 background commands', 'plural')],
+    ['a helper', [...wentBackground(ago(120000), 'Scout', 'task'), turnEnd(ago(60000))], words('a helper')],
+    ['a command and a helper', [...leftRunning(ago(120000), 'sleep-1', later()), ...wentBackground(ago(90000), 'Scout', 'task'), turnEnd(ago(60000))], words('2 background jobs', 'plural')],
+    ['two helpers started by one call', [...wentBackground(ago(120000), 'A', 'task', {}, ['A', 'B']), turnEnd(ago(60000))], words('2 helpers', 'plural')],
+    ['two helpers started by one call, the first one ended', [...wentBackground(ago(120000), 'A', 'task', {}, ['A', 'B']), delivered(ago(100000), 'A'), turnEnd(ago(60000))], words('a helper')],
+    ['the job ended and OMP delivered the result', [...leftRunning(ago(120000), 'sleep-1', later()), delivered(ago(100000), 'sleep-1'), turnEnd(ago(60000))], null],
+    ['the job result was taken by wait (no delivery row is written then)', [...leftRunning(ago(120000), 'sleep-1', later()), waitedFor(ago(100000), 'sleep-1'), turnEnd(ago(60000))], null],
+    ['a helper that finished before OMP delivered its result', [...wentBackground(ago(120000), 'Scout', 'task'), finished(ago(100000), 'Scout', 'task'), turnEnd(ago(60000))], null],
+    ['two helpers that finished together before OMP delivered either result (job_result lists both as completed)', [...wentBackground(ago(120000), 'A', 'task', {}, ['A', 'B']), finished(ago(100000), 'A', 'task', [{ id: 'A', status: 'completed' }, { id: 'B', status: 'completed' }]), turnEnd(ago(60000))], null],
+    ['job_result says only the first of two helpers is completed', [...wentBackground(ago(120000), 'A', 'task', {}, ['A', 'B']), finished(ago(100000), 'A', 'task', [{ id: 'A', status: 'completed' }, { id: 'B', status: 'running' }]), turnEnd(ago(60000))], words('a helper')],
+    ['a job killed, before OMP wrote its end row', [...leftRunning(ago(120000), 'sleep-1', later()), killed(ago(100000), 'sleep-1'), turnEnd(ago(60000))], null],
+    ['a job from before this OMP opened its bridge (it died with the old OMP)', [...leftRunning(ago(700000), 'sleep-1', later()), turnEnd(ago(650000))], null],
+    ['a job past its deadline', [...leftRunning(ago(120000), 'sleep-1', ago(1000)), turnEnd(ago(60000))], null],
+    ['no job at all', [turnEnd(ago(60000))], null],
+  ];
+  for (const [what, rows, expected] of cases) {
+    const lastEvent = await runningLane(w, rows), out = (await w.run(['lane', 'state', 'alpha'])).out;
+    if (expected) assert.match(out, expected, what);
+    else assert.equal(out, `alpha: idle; model unknown; last plan none; last event ${new Date(lastEvent).toISOString()}`, `${what}: reads exactly as before`);
+  }
+  await runningLane(w, [...leftRunning(ago(120000), 'sleep-1', later()), turnEnd(ago(60000))]);
+  const [brief] = await briefsOf(w);
+  assert.equal(brief.state, 'idle', 'the state name does not change');
+  assert.match(brief.waiting, /^OMP is waiting on a background command that is still running \(started /);
+  assert.equal(JSON.stringify(brief).includes('sleep-1'), false, 'no job id or command is given to the assistant');
+});
+
+test('pots lane state says what OMP waits on also when the bridge still shows busy after OMP ended its turn, and not while a turn is running', async t => {
+  const w = await world(t), rows = () => [...leftRunning(Date.now() - 120000, 'sleep-1', Date.now() + 600000), turnEnd(Date.now() - 60000)];
+  await runningLane(w, rows(), { event: 'busy', snapshot: { idle: true } });
+  assert.match((await w.run(['lane', 'state', 'alpha'])).out, new RegExp(`^alpha: busy; OMP is waiting on a background command that is still running \\(started ${CLOCK}\\); model unknown; last plan busy; last event \\S+; turn ended: OMP is idle but the bridge still shows busy \\(`));
+  await runningLane(w, rows(), { event: 'busy', snapshot: { idle: false } });
+  assert.doesNotMatch((await w.run(['lane', 'state', 'alpha'])).out, /waiting on a background/, 'a turn that is running is not waiting');
+});
+
+test('pots lane state says when a lane was restored while a task was running: restored at <time>, working again only while a turn runs, and only for the OMP that is running now', async t => {
+  const w = await world(t), { store } = await loadSetup(w.state), id = crypto.randomUUID();
+  await store.enqueue({ version: 1, id, sessionId: w.sessionId, expiresAt: Date.now() + 3600000, steps: [{ prompt: 'x', continueAfterEnd: false }] });
+  // What the restored OMP's bridge writes for a task that was running: failed, restart, resumed, stamped after that bridge opened (runningLane opens it 10 minutes ago; the stamp is 5 minutes ago).
+  const stamp = updatedAt => store.save({ version: 1, id, sessionId: w.sessionId, state: 'failed', reason: 'restart', resumed: true, nextStep: 0, updatedAt });
+  const line = async () => (await w.run(['lane', 'state', 'alpha'])).out;
+  await stamp(Date.now() - 300000);
+  await runningLane(w, [turnEnd(Date.now() - 60000)]);
+  assert.match(await line(), new RegExp(`^alpha: idle; model unknown; last plan failed \\(OMP was restored while the task was running and went on with the same work; the plan itself is not replayed\\); restored at ${CLOCK}; last event \\S+$`));
+  await runningLane(w, [turnEnd(Date.now() - 60000)], { event: 'busy', snapshot: { idle: false } });
+  assert.match(await line(), new RegExp(`^alpha: busy; model unknown; last plan busy; restored at ${CLOCK}, working again; last event \\S+; turn running`));
+  // "turn running" is also what a lane without proof reads (nothing in the snapshot says OMP works): then only "restored at" is said.
+  for (const [what, snapshot] of [['no snapshot', undefined], ['a snapshot older than 30 seconds', { idle: false, observedAt: Date.now() - 120000 }], ['a snapshot written by another process', { idle: false, pid: process.pid + 1 }]]) {
+    await runningLane(w, [turnEnd(Date.now() - 60000)], { event: 'busy', snapshot });
+    const out = await line();
+    assert.match(out, new RegExp(`^alpha: busy; model unknown; last plan busy; restored at ${CLOCK}; last event \\S+; turn running`), what);
+    assert.doesNotMatch(out, /working again/, what);
+  }
+  await runningLane(w, [turnEnd(Date.now() - 60000)], { event: 'busy', snapshot: { idle: true } });
+  assert.match(await line(), new RegExp(`; restored at ${CLOCK}; last event \\S+; turn ended: OMP is idle`), 'busy only because the bridge holds the lane: not "working again"');
+  const [brief] = await briefsOf(w);
+  assert.match(brief.restored, new RegExp(`^restored at ${CLOCK}$`));
+  assert.equal((await lanesStatus((await loadConnections(await readConnections(path.join(w.root, 'connections')))).rows)).lanes[0].restoredAt > 0, true);
+  // A task stamped before this OMP's bridge opened belongs to an older OMP: nothing is said. Nor is anything said when no OMP is running.
+  await stamp(Date.now() - 700000);
+  await runningLane(w, [turnEnd(Date.now() - 60000)]);
+  assert.doesNotMatch(await line(), /; restored at /);
+  await stamp(Date.now() - 300000);
+  await fs.rm(w.lock);
+  assert.doesNotMatch(await line(), /; restored at /);
+});
+
+test('pots lane state for an ordinary idle lane (OMP running, a finished background job, never restored) reads exactly as before', async t => {
+  const w = await world(t), now = Date.now();
+  const lastEvent = await runningLane(w, [{ type: 'message', timestamp: at(now - 300000), message: { role: 'user', content: 'go' } }, ...leftRunning(now - 280000, 'sleep-1', now + 600000), delivered(now - 200000, 'sleep-1'), turnEnd(now - 60000)]);
+  assert.equal((await w.run(['lane', 'state', 'alpha'])).out, `alpha: idle; model unknown; last plan none; last event ${new Date(lastEvent).toISOString()}`);
+  const [brief] = await briefsOf(w);
+  assert.deepEqual(Object.keys(brief), ['lane', 'state', 'model', 'lastPlan', 'lastEvent'], 'no new field appears');
 });
 
 test('pots lane send says in plain words that a busy lane keeps the task waiting', async t => {

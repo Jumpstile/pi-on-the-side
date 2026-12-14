@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- New: when its saved session shows it, `pots lane state` (and `bridge_lane_state`) now says that an idle lane is waiting on a background command or helper that is still running (`OMP is waiting on a background command that is still running (started 8:04 pm)`), and says `restored at <time>` for a lane that was restored while a task was running. Before, such a lane read like one that had finished or stopped. A lane with nothing running reads as before.
+
 ## 1.0.20
 
 - Fixed: when the advisor you chose hit its provider's usage limit, `pots lane state` now says `its usage limit was reached` and no longer sends you to `pots doctor --fix-advisor`. It says to wait for the limit to reset or start a new lane with another advisor.
