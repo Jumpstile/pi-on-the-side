@@ -371,14 +371,14 @@ test('start gives a lane with a starter record its rules, overlay and --advisor,
 
 // A finished lane with an advisor note older than 30 seconds, started the way its window would start it. `deliver` false: OMP never saves the queued follow-up as a user turn.
 // The fake OMP reads nothing but the plans folder, so it delivers whether or not the saved count can be read.
-async function followUpRun(t, { deliver = true, saved, cap } = {}) {
+async function followUpRun(t, { deliver = true, saved, cap, lockPid = process.pid, launchedPid = process.pid, parentPid } = {}) {
   const { w, row, state, session } = await startedLane(t), now = Date.now(), at = ms => new Date(now + ms).toISOString();
   const line = value => JSON.stringify(value) + '\n', counter = path.join(state, 'control', 'lane-advisor.json');
   await fs.writeFile(session, (await fs.readFile(session, 'utf8')) +
     line({ type: 'message', timestamp: at(-60000), message: { role: 'user', content: 'Pi on the Side task for lane docs-fix.' } }) +
     line({ type: 'message', timestamp: at(-41000), message: { role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: 'Report written.\nLANE-FINISHED' }] } }) +
     line({ type: 'custom_message', customType: 'advisor', timestamp: at(-40000), content: '<advisory advisor="Test advisor" severity="concern">x</advisory>' }));
-  await fs.writeFile(path.join(state, 'control', 'dispatch-diagnostic.json'), JSON.stringify({ version: 1, observedAt: now, supervisorClosed: false, supervisorLockHeld: true, idle: true, sessionMatches: true }));
+  await fs.writeFile(path.join(state, 'control', 'dispatch-diagnostic.json'), JSON.stringify({ version: 1, observedAt: now, supervisorClosed: false, supervisorLockHeld: true, idle: true, sessionMatches: true, ...(parentPid ? { pid: lockPid, parentPid } : {}) }));
   if (cap) { const record = path.join(w.root, 'lane-starter', 'lanes', path.basename(state), 'record.json'); await fs.writeFile(record, JSON.stringify({ ...JSON.parse(await fs.readFile(record, 'utf8')), followUps: cap })); }
   if (saved !== undefined) await fs.writeFile(counter, typeof saved === 'function' ? saved(at(-60000)) : saved);
   // The first task has long been handled by OMP.
@@ -397,7 +397,7 @@ async function followUpRun(t, { deliver = true, saved, cap } = {}) {
   t.after(() => clearInterval(omp));
   const code = await main(['start', state, '--confirm-offline'], { ...w.deps, managed: undefined, continueWaitMs: deliver ? 5000 : 300, recoverPollMs: 10, lease: async () => ({ held: [], unknown: [] }),
     watch: async options => { advise = options.advise; return { status: 'off', setChildPid() {}, stop: async () => {} }; },
-    launch: async call => { await fs.writeFile(path.join(state, `supervisor-${row.binding.sessionId}.lock`), JSON.stringify({ version: 1, pid: process.pid, up: os.uptime(), startedAt: now, sessionId: row.binding.sessionId })); call.onSpawn(process.pid, async () => true); acts.push(await advise(), await advise()); return 0; } });
+    launch: async call => { await fs.writeFile(path.join(state, `supervisor-${row.binding.sessionId}.lock`), JSON.stringify({ version: 1, pid: lockPid, up: os.uptime(), startedAt: now, sessionId: row.binding.sessionId })); call.onSpawn(launchedPid, async () => true); acts.push(await advise(), await advise()); return 0; } });
   clearInterval(omp);
   assert.equal(code, 0, w.err.join('\n'));
   const prompts = []; for (const name of (await fs.readdir(path.join(state, 'plans'))).filter(item => item.endsWith('.json'))) prompts.push(JSON.parse(await fs.readFile(path.join(state, 'plans', name), 'utf8')).steps[0].prompt);
@@ -412,6 +412,18 @@ test('a finished lane with an advisor note older than 30 seconds gets exactly on
   assert.equal(JSON.parse(counted).sent, 1);
   const shown = []; await main(['lane', 'state', 'docs-fix'], { ...w.deps, managed: w.managed, stdout: text => shown.push(text) });
   assert.match(shown.join('\n'), /; advisor "Test advisor", 1 note\(s\) not answered yet - follow-ups used 1 of 2$/);
+});
+
+test('a follow-up is queued when the lane session is held by the child of the launched OMP', async t => {
+  const { acts, followUps } = await followUpRun(t, { launchedPid: process.pid + 100000, parentPid: process.pid + 100000 });
+  assert.deepEqual(acts[0], { act: 'sent', n: 1, max: 2, notes: 1 });
+  assert.equal(followUps.length, 1);
+});
+
+test('a lock held by an unrelated process is still refused, so no follow-up is queued', async t => {
+  const { acts, followUps } = await followUpRun(t, { launchedPid: process.pid + 100000, parentPid: process.pid + 100001 });
+  assert.notEqual(acts[0]?.act, 'sent');
+  assert.equal(followUps.length, 0);
 });
 
 test('a follow-up whose delivery is not confirmed stays counted, so the limit of follow-ups cannot be passed', async t => {
