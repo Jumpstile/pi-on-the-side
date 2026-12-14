@@ -765,6 +765,59 @@ test('watcher: the advisor hook runs only while the lane is idle, its answer bec
   await watch.stop({ exitCode: 0 });
 });
 
+// OMP starts a second OMP process that runs the extension, so the lane events carry that process's pid, not the launched one's.
+const snapshot = (f, pid, parentPid) => writeJson(path.join(f.root, 'control', 'dispatch-diagnostic.json'), { version: 1, observedAt: T0, supervisorClosed: false, supervisorLockHeld: true, pid, parentPid });
+
+test('watcher: events from a process the launched OMP started are seen, so the lane goes busy then idle and reaches the advisor follow-up', async t => {
+  const f = await lane(t); let calls = 0;
+  const watch = f.make({ advise: async () => { calls++; return { act: 'sent', n: 1, max: 2, notes: 1 }; } });
+  await watch.start(); watch.setChildPid(4242);
+  await snapshot(f, 5555, 4242);
+  await f.emit('busy', T0, 5555); f.clock.t += 5000; await watch.tick();
+  await f.emit('idle', f.clock.t, 5555); f.clock.t += 5000; await watch.tick();
+  f.clock.t += 5000; await watch.tick();
+  assert.deepEqual(kinds(await f.log()), ['START', 'IDLE', 'ADVISOR']);
+  assert.match((await f.log())[1], / IDLE pid=5555 since=\S+ src=events$/);
+  assert.equal(calls, 1);
+  await f.emit('busy', f.clock.t, 5555); f.clock.t += 5000; await watch.tick();
+  assert.deepEqual(kinds(await f.log()), ['START', 'IDLE', 'ADVISOR', 'BUSY']);
+  await watch.stop({ exitCode: 0 });
+});
+
+test('OMP log fallback: the log of the process the launched OMP started is read too', async t => {
+  const f = await lane(t);
+  const logs = path.join(f.base, 'omp-logs'); await fs.mkdir(logs);
+  const row = (offset, message, extra = {}) => JSON.stringify({ timestamp: new Date(T0 + offset).toISOString(), message, ...extra });
+  await fs.writeFile(path.join(logs, 'omp.2027-01-15.7777.log'), [row(1000, 'work'), row(2000, 'agent_end maintenance routing', { route: 'entered' })].join('\n') + '\n');
+  const watch = f.make({ ompLogFolder: logs }); await watch.start(); watch.setChildPid(4321);
+  await snapshot(f, 7777, 4321);
+  f.clock.t += 35000; await watch.tick();
+  assert.match((await f.log())[1], / IDLE pid=7777 since=\S+ src=omplog$/);
+  await watch.stop();
+});
+
+test('watcher: events from any other process are still ignored (not the launched one, not a child of it)', async t => {
+  const f = await lane(t);
+  const watch = f.make();
+  await watch.start(); watch.setChildPid(4242);
+  await snapshot(f, 5555, 1111); // the snapshot's process was started by someone else (an older run)
+  await f.emit('idle', T0, 5555); await f.emit('idle', T0, 9999); f.clock.t += 20000; await watch.tick();
+  f.clock.t += 20000; await watch.tick();
+  assert.deepEqual(kinds(await f.log()), ['START'], 'only the launched process and its own child count');
+  await watch.stop({ exitCode: 0 });
+});
+
+test('watcher: a lane with no snapshot (an older bridge) still sees events from the launched process', async t => {
+  const f = await lane(t);
+  const watch = f.make();
+  await watch.start(); watch.setChildPid(4242);
+  await f.emit('busy'); f.clock.t += 5000; await watch.tick();
+  await f.emit('idle'); f.clock.t += 5000; await watch.tick();
+  f.clock.t += 5000; await watch.tick();
+  assert.deepEqual(kinds(await f.log()), ['START', 'IDLE']);
+  await watch.stop({ exitCode: 0 });
+});
+
 test('watcher: a change of the advisor that answered is one ADVISOR act=changed line with the usage limit as the reason, even while the lane is busy; a failing look says nothing', async t => {
   const f = await lane(t); let change, fail = false;
   const watch = f.make({ advisorChange: async () => { if (fail) throw new Error('x'); const value = change; change = undefined; return value; } });

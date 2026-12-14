@@ -231,8 +231,12 @@ export async function requireModelProven(store) {
 export async function laneSessionLock(store, expectedPid) {
   let lock;
   try { lock = await readJson(path.join(store.config.root, 'supervisor-' + store.config.sessionId + '.lock')); } catch { return null; }
-  if (!Number.isSafeInteger(lock?.pid) || lock.pid < 1 ||
-      (expectedPid !== undefined && (lock.pid !== expectedPid || lock.sessionId !== store.config.sessionId))) return null;
+  if (!Number.isSafeInteger(lock?.pid) || lock.pid < 1) return null;
+  if (expectedPid !== undefined) {
+    if (lock.sessionId !== store.config.sessionId) return null;
+    // The launched OMP starts a second OMP that holds the session; its own snapshot names the launched one as its parent.
+    if (lock.pid !== expectedPid) { const snap = await readDiagnostic(store).catch(() => null); if (snap?.pid !== lock.pid || snap.parentPid !== expectedPid) return null; }
+  }
   try { process.kill(lock.pid, 0); return lock; } catch (error) { return error.code === 'EPERM' ? lock : null; }
 }
 export async function laneSessionRunning(store, expectedPid) { return await laneSessionLock(store, expectedPid) !== null; }

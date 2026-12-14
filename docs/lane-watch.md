@@ -38,7 +38,7 @@ A lane that was started some other way (plain `omp`, another launcher) has no wa
 ## Where the news comes from
 
 1. **Primary: the bridge's lane events.** The bridge extension inside OMP already writes `control/lane-events.jsonl` on every idle/busy change; it samples OMP every 2 seconds, so an event is recorded up to 2 seconds after the real change (see [protocol](protocol.md)). The watcher reads that file. Only events written after the lane started count.
-2. **Fallback: the OMP log.** If the lane-event file stays silent for 30 seconds while OMP runs, the watcher reads the tail of OMP's own log for that process (`omp.<date>.<pid>.log` in OMP's log folder) and looks for the `agent_end maintenance routing` row with route `entered`. The turn counts as ended at that row, and the lane as busy again when a later row is more than 15 seconds newer. This is a heuristic. It is used only until the primary source speaks, and every line says which source it used (`src=events` or `src=omplog`).
+2. **Fallback: the OMP log.** If the lane-event file stays silent for 30 seconds while OMP runs, the watcher reads the tail of OMP's own log for that process, or for the second OMP process it started (`omp.<date>.<pid>.log` in OMP's log folder) and looks for the `agent_end maintenance routing` row with route `entered`. The turn counts as ended at that row, and the lane as busy again when a later row is more than 15 seconds newer. This is a heuristic. It is used only until the primary source speaks, and every line says which source it used (`src=events` or `src=omplog`).
 
 Result files and process exit do not depend on either source.
 
