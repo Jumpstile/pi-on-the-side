@@ -8,7 +8,7 @@ import { spawn } from 'node:child_process';
 import { config, initialize, isStaleLock, planStepText, readJson, Store, plain, unlinkRetry, writeJson, QUEUE_LIMIT_MS } from './control.mjs';
 import { hasSavedUserTurn, LANE_ERRORS, laneBriefs, laneSessionRunning, lanesStatus, NOT_RUNNING_NOTE, NOT_RUNNING_WARNING, planBusy, readDiagnostic, requireModelProven, startLaneTask, switchModel, unstartedPlans, UNSTARTED_TEXT } from './lane-status.mjs';
 import { ADVISOR_LOOK_MS, advisorNext, advisorStateFor, advisorStep, readAdvisorModel, readAdvisorState, readAdvisorView, readStarterRecord, writeAdvisorState } from './lane-advisor.mjs';
-import { followUpText, newLane, starterArgs, defaultRun } from './lane-new.mjs';
+import { followUpText, newLane, openLaneWindow, starterArgs, defaultRun } from './lane-new.mjs';
 import { advisorRows, applyFix, checkAdvisor, previewText, ROSTER_MESSAGES } from './advisor-roster.mjs';
 import { validateSavedSession } from './transcript.mjs';
 import { detectHost } from './host.mjs';
@@ -24,6 +24,8 @@ import { COMMAND_IN_TASK, isFinishedView, say } from './commands.mjs';
 import { cancelTicket, proveTyping, sendCommand, statusLine, waitForTicket } from './lane-command.mjs';
 import { execFile } from 'node:child_process';
 
+// The usage line of `lane restore`: part of the usage text, and all that `pots lane restore --help` prints.
+const RESTORE_LINE = 'pots lane restore <name>  continue a lane that a restart or crash stopped, or put a closed lane back and continue it (it keeps the limits the lane was started with; limits typed here replace them; --window opens it in a new window when this shell cannot show OMP itself, such as a hidden or remote one)';
 // What bare `pots` prints, and the top of the usage text for a command that is not known.
 const COMMANDS = 'Pi on the Side! commands:\n' +
   '  pots install     install or repair it and connect your saved OMP sessions (--no-coordinator-wakeups turns wake-ups off, --coordinator-wakeups on again)\n' +
@@ -31,7 +33,7 @@ const COMMANDS = 'Pi on the Side! commands:\n' +
   '  pots doctor      check wake-ups and OMP\'s advisor list (--fix-advisor to fix it)\n' +
   '  pots status      show what is installed and connected\n' +
   '  pots lane new <name> --task <file>  start a new lane on a task in its own folder, with your writer model, advisor and lane rules (see docs/lane-starter.md; --dry-run shows what it would do)\n' +
-  '  pots lane restore <name>  continue a lane that a restart or crash stopped, or put a closed lane back and continue it (it keeps the limits the lane was started with; limits typed here replace them)\n' +
+  `  ${RESTORE_LINE}\n` +
   '  pots lane close <name>    take a lane that is not running off the list to free a place (its saved session is not touched)\n' +
   '  pots lane close --finished  take every finished lane off the list at once (one lane always stays)\n' +
   '  pots lane list   show each lane on the list as running, finished, or stopped by an error (such as a rate limit) with when to try again, what automatic recovery did, and the lanes you can bring back; tell a stopped lane to continue with pots lane retry <name>\n' +
@@ -401,7 +403,7 @@ async function checkTarget(root, now) {
 }
 
 // `restore` continues a stopped lane with OMP's --restore. It first proves nothing owns the session any more: OMP's own lease check, then a supervisor lock that is this lane's own and whose process is gone.
-async function freeForRestore(root, deps) {
+async function freeForRestore(root, deps, readOnly = false) {
   const { settings, launch, lockFile } = await loadSetup(root, deps.now).catch(() => { throw new Error(LANE_NO_SESSION); });
   const state = await deps.lease(launch.executable, settings.sessionId).catch(() => { throw new Error(LANE_NOT_PROVEN); });
   if (state.held.includes(settings.sessionId)) throw new Error(LANE_STILL_RUNNING);
@@ -409,6 +411,7 @@ async function freeForRestore(root, deps) {
   if (!await exists(lockFile)) return;
   const own = await readJson(lockFile).then(lock => lock?.sessionId === settings.sessionId, () => false);
   if (!own || !await isStaleLock(lockFile)) throw new Error(MESSAGES.locked);
+  if (readOnly) return;
   if (!await unlinkRetry(lockFile)) throw new Error(MESSAGES.locked);
 }
 
@@ -784,12 +787,14 @@ async function dispatch(argv, deps) {
     deps.stdout((await closeFinishedConnections(path.join(installRoot(deps), 'connections'))).note);
     return 0;
   }
+  if (command === 'lane' && target === 'restore' && argv[2] === '--help' && argv.length === 3) { deps.stdout(RESTORE_LINE); return 0; }
   if (command === 'lane' && ['close', 'restore'].includes(target) && argv.length >= 3 && (target === 'restore' || argv.length === 3)) {
     requireNode();
     const registry = path.join(installRoot(deps), 'connections'), name = argv[2];
     if (target === 'close') { deps.stdout((await closeConnection(registry, name)).note); return 0; }
-    // OMP needs a real console: started from a hidden or redirected process it reads the lane's prompt from that pipe and waits for ever.
-    if (!deps.interactive()) { deps.stderr(`Lane restore needs a visible terminal window, and this command was started without one (hidden, or with its input or output redirected), so nothing was started. Next: open a PowerShell window yourself and run pots lane restore ${name.slice(0, 40)} there.`); return 1; }
+    const given = argv.slice(3), window = given.includes('--window'), flags = given.filter(flag => flag !== '--window');
+    // OMP needs a real console: started from a hidden or redirected process it reads the lane's prompt from that pipe and waits for ever. --window gives OMP its own console window instead.
+    if (!window && !deps.interactive()) { deps.stderr(`Lane restore needs a visible terminal window, and this command was started without one (hidden, or with its input or output redirected), so nothing was started. Next: open a PowerShell window yourself and run pots lane restore ${name.slice(0, 40)} there.`); return 1; }
     const saved = (await exists(path.join(registry, 'connections.json'))) ? (await readConnections(registry)).connections : [];
     const row = saved.find(item => item.name === name), state = row?.root ?? await savedLaneState(registry, name);
     if (!state) { deps.stderr(`There is no lane called ${name.slice(0, 40)}. Next: run pots lane list to see the lane names.`); return 1; }
@@ -798,7 +803,18 @@ async function dispatch(argv, deps) {
       const added = await registerConnection(registry, name, state);
       deps.stderr(`Lane ${name} was not on the list, so it was put back.` + (added.retiredFinishedLanes ? ` The list was full, so these finished lanes were taken off it: ${added.retiredFinishedLanes.join(', ')}. Their saved sessions were not touched. Bring one back with: pots lane restore <lane-name>` : ''));
     };
-    return start(state, true, deps, { restore: true, limits: laneLimits(argv.slice(3)), relist });
+    const limits = laneLimits(flags);
+    if (window) {
+      // Same proof as the restore itself, so a lane that is still running is refused here, in the caller's words, not in a window that closes at once. Read only: the window repeats it and is the one that removes a stale lock.
+      await freeForRestore(path.resolve(state), deps, true);
+      if (!await (deps.laneOpen ?? openLaneWindow)({ node: process.execPath, cli: path.join(deps.managed, 'bridge.mjs'), restore: name, limits, env: process.env })) {
+        deps.stderr(`The new window could not be opened, so nothing was started. Next: open a PowerShell window yourself and run pots lane restore ${name.slice(0, 40)} there.`);
+        return 1;
+      }
+      deps.stdout(`A new window was opened to continue lane ${name.slice(0, 40)}. Pi on the Side cannot see inside it, so OMP is not confirmed running yet. Next: run pots lane list to check.`);
+      return 0;
+    }
+    return start(state, true, deps, { restore: true, limits, relist });
   }
   if (command === 'uninstall') {
     const [root,...flags]=argv.slice(1);if(!root||root.startsWith('--')||flags.some(f=>!['--all','--confirm-offline','--purge','--confirm-purge'].includes(f))||new Set(flags).size!==flags.length)usage();

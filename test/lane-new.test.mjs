@@ -293,7 +293,7 @@ test('a full run saves the lane record, the rules (yours plus the fixed block), 
 test('the window opener hands paths with spaces and an apostrophe over in environment variables, never inside the command text', () => {
   const seen = [];
   openLaneWindow({ node: "<folder with spaces>\\node's\\node.exe", cli: "<my apps>\\o'brien\\bridge.mjs", state: "<lane state>\\it's here", limits: ['--max-time', '2h'],
-    env: { PATH: 'x', OMP_BRIDGE_CONTROLLER: 'secret-file' }, spawnFn: (...call) => { seen.push(call); return { unref() {} }; } });
+    env: { PATH: 'x', OMP_BRIDGE_CONTROLLER: 'secret-file' }, spawnFn: (...call) => { seen.push(call); return { once() {} }; } });
   const [[exe, args, options]] = seen, script = Buffer.from(args.at(-1), 'base64').toString('utf16le');
   assert.equal(exe, 'powershell.exe');
   assert.equal(options.env.POTS_CLI, "<my apps>\\o'brien\\bridge.mjs"); assert.equal(options.env.POTS_STATE, "<lane state>\\it's here");
@@ -316,6 +316,26 @@ test('the window opener really starts the program it is given, in a window with 
   }
   assert.ok(ran, 'the window command never started the program');
   assert.deepEqual(ran, { args: ['start', state, '--confirm-offline', '--no-update', '--max-time', '2h'], terminal: true });
+});
+
+test('the window opener, given a lane to restore, really starts the restore command in a window with a terminal', { skip: process.platform !== 'win32' }, async t => {
+  const dir = await fs.mkdtemp(path.join(await fs.realpath(os.tmpdir()), "bridge window 's "));
+  t.after(() => fs.rm(dir, { recursive: true, force: true, maxRetries: 3 }));
+  const probe = path.join(dir, 'probe.mjs'), marker = path.join(dir, 'ran.json');
+  await fs.writeFile(probe, "import fs from 'node:fs'; fs.writeFileSync(process.env.POTS_TEST_MARKER, JSON.stringify({ args: process.argv.slice(2), terminal: process.stdin.isTTY === true }));\n");
+  assert.equal(await openLaneWindow({ node: process.execPath, cli: probe, restore: 'alpha', limits: ['--max-time', '2h'], env: { ...process.env, POTS_TEST_MARKER: marker } }), true);
+  let ran;
+  for (let tries = 0; !ran && tries < 300; tries++) {
+    ran = await fs.readFile(marker, 'utf8').then(JSON.parse, () => undefined);
+    if (!ran) await new Promise(resolve => setTimeout(resolve, 100));
+  }
+  assert.ok(ran, 'the window command never started the program');
+  assert.deepEqual(ran, { args: ['lane', 'restore', 'alpha', '--max-time', '2h'], terminal: true });
+});
+
+test('the window opener answers false when the window cannot be started, so a caller never reports a window that is not there', { skip: process.platform !== 'win32' }, async t => {
+  const missing = path.join(await fs.realpath(os.tmpdir()), 'no such folder', 'node.exe');
+  assert.equal(await openLaneWindow({ node: missing, cli: 'x.mjs', restore: 'alpha', limits: [], env: process.env }), false);
 });
 
 test('a lane that is not confirmed ready within the wait gets no task, and the message says only what is known and what to do next', async t => {
