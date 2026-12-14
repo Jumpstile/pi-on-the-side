@@ -59,7 +59,7 @@ The advisor words, exactly:
 | You see | It means |
 | --- | --- |
 | `advisor off` | The lane was started with the advisor off. |
-| `advisor off was chosen, but OMP's advisor still answered (<model>)` | The lane was started with the advisor off, but OMP did not stay off: the session holds a note or a record from the advisor. Pi on the Side only asks OMP to turn it off; it cannot make it. |
+| `advisor off was chosen, but OMP's advisor still answered (<model>)` | The lane was started with the advisor off, but OMP did not stay off: the session holds a note or a record from the advisor written after your task was sent. Pi on the Side only asks OMP to turn it off; it cannot make it. The short call that creates the session is not counted. |
 | `advisor: no notes yet` | The lane was started with `pots lane new` and the advisor has not written anything yet. |
 | `advisor <model>` | This model answered. You chose it, or chose nothing. |
 | `advisor <model> (you chose <other>; OMP used another model)` | A different model answered than the one you chose. Pi on the Side does not say why. The line ends with `Next: run pots doctor --fix-advisor to see why.` |

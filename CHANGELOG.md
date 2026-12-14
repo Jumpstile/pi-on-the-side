@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Fixed: `pots lane new` no longer lets an advisor answer the one-word call that creates the session, and `pots lane state` no longer says a lane started with the advisor off was answered by OMP's advisor because of that call (also for lanes already started).
+
 ## 1.0.20
 
 - Fixed: when the advisor you chose hit its provider's usage limit, `pots lane state` now says `its usage limit was reached` and no longer sends you to `pots doctor --fix-advisor`. It says to wait for the limit to reset or start a new lane with another advisor.

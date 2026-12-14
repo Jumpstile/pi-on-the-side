@@ -121,3 +121,20 @@ test('the usage-limit failure of the chosen advisor is found even when the fallb
   await fs.writeFile(path.join(dir, 's1', '__advisor.x.jsonl'), jsonl([failed, ...work]));
   assert.match(await advisorBrief({ root: state, sessionFile: session }), /^advisor test\/advisor-b \(you chose test\/advisor-a; its usage limit was reached, so OMP used another model\)/);
 });
+
+test('an advisor answer from the call that created the session is not counted; one written after the task is', async t => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'lane-advisor-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const state = path.join(dir, 'sessions', 'state'), start = path.join(dir, 'lane-starter', 'lanes', 'state'), session = path.join(dir, 's1.jsonl'), folder = path.join(dir, 's1');
+  await fs.mkdir(start, { recursive: true }); await fs.mkdir(path.join(state, 'control'), { recursive: true }); await fs.mkdir(folder);
+  await fs.writeFile(session, jsonl([user(-5000, 'Reply with exactly the word ready.'), assistant(-4000, 'ready'), user(0, 'task'), assistant(1000, 'done\nLANE-FINISHED')]));
+  const answer = ms => ({ type: 'message', timestamp: at(ms), message: { role: 'assistant', provider: 'test', model: 'advisor-b' } });
+  await fs.writeFile(path.join(folder, '__advisor.x.jsonl'), jsonl([answer(-3000)]));
+  await fs.writeFile(path.join(start, 'record.json'), JSON.stringify({ ...record, advisor: { mode: 'off', chosen: '' } }));
+  assert.equal(await advisorBrief({ root: state, sessionFile: session }), 'advisor off', 'only the creation call was answered: the advisor is off for the lane');
+  await fs.writeFile(path.join(folder, '__advisor.x.jsonl'), jsonl([answer(-3000), answer(500)]));
+  assert.equal(await advisorBrief({ root: state, sessionFile: session }), "advisor off was chosen, but OMP's advisor still answered (test/advisor-b)", 'an answer after the task is still reported');
+  await fs.writeFile(path.join(folder, '__advisor.x.jsonl'), jsonl([answer(-3000)]));
+  await fs.writeFile(path.join(start, 'record.json'), JSON.stringify(record));
+  assert.match(await advisorBrief({ root: state, sessionFile: session }), /^advisor: no notes yet/, 'with the advisor on, the creation call does not show as the advisor model either');
+});

@@ -37,6 +37,8 @@ async function world(t) {
     if (args[0] === 'models') return { code: 0, stdout: JSON.stringify({ models: ['writer-a', 'writer-b', 'advisor-a', 'advisor-b'].map(id => ({ provider: 'test', kind: 'chat', id, selector: 'test/' + id })).concat([{ provider: 'test', kind: 'embedding', id: 'vec', selector: 'test/vec' }]) }), stderr: '' };
     if (args[0] === 'config' && args[1] === 'path') return { code: 0, stdout: agent + '\n', stderr: '' };
     if (args[0] === 'config') return { code: 0, stdout: JSON.stringify({ key: 'modelRoles', value: roles }), stderr: '' };
+    const config = args.find(arg => arg.startsWith('--config='));
+    if (config) w.creationConfig = await fs.readFile(config.slice(9), 'utf8'); // read while the call runs: the file is removed after it
     const id = args.find(arg => arg.startsWith('--session-id=')).slice(13), cwd = args.find(arg => arg.startsWith('--cwd=')).slice(6);
     if (w.bootstrap) return w.bootstrap({ id, cwd, sessions });
     if (w.failSession) return { code: 1, stdout: '', stderr: 'network down\nAuthorization: Bearer abc123\npassword=hunter2\napi key abc123 rejected' };
@@ -66,6 +68,15 @@ test('--dry-run prints the plan and writes nothing: no folder, no settings file,
     'Starting it makes one short model call on test/writer-a to create the session, then sends your task.'].join('\n'));
   assert.deepEqual(w.calls, ['models --json', 'config get modelRoles --json', 'config path'], 'the last call only looks for OMP\'s advisor list');
   assert.deepEqual([await w.tree(w.base), await w.registryBytes()], before);
+});
+
+test('the call that creates the session runs with the advisor off, also when the lane has an advisor, and leaves no file behind', async t => {
+  const w = await world(t);
+  const made = await w.run(['docs-fix', '--task', w.task, '--folder', w.lanes, '--advisor', 'test/advisor-b']);
+  assert.equal(made.code, 0, made.err);
+  assert.match(w.creationConfig, /^advisor:\n  enabled: false\n/m, 'OMP is told to run that one call without an advisor');
+  assert.ok(w.calls.some(call => call.startsWith('--print --config=')), 'the call is passed the file');
+  assert.deepEqual((await fs.readdir(w.root)).filter(name => /^create-.*\.yml$/.test(name)), [], 'the file is removed');
 });
 
 test('a Note line says when OMP\'s advisor list pins another model than the one chosen, and never when it is the same or --no-advisor is used', async t => {
