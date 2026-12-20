@@ -34,6 +34,18 @@ Each lane gets its own folder (a copy of the project) and its own OMP window. Yo
 
 You still decide. A lane works in its own copy, so you look at the real change before you use it. A receipt says what happened, not whether the work is good. A finished status (`completed`) only means the lane's planned steps ended. It never says whether the work is right, so read the lane's report and look at its changes before you use them.
 
+## Which account pays for a lane
+
+Every lane is its own OMP session, so which login or key pays for it is OMP's setting. Pi on the Side does not switch accounts and has no credit feature. If you have more than one source of usage (for example a subscription login and an API key with credit), you can choose per lane, so several lanes at once do not all drain one source.
+
+OMP reads the key from `ANTHROPIC_API_KEY`. `pots lane new` and `pots lane restore` give the lane's OMP the environment of the terminal you run them in, so set the key there first, then start the lane:
+
+```powershell
+$env:ANTHROPIC_API_KEY = '<your key>'
+```
+
+OMP's own help says `ANTHROPIC_OAUTH_TOKEN` takes precedence over the API key, and it does not say what happens when you also have a saved login. OMP also has profiles (`--profile <name>`, `OMP_PROFILE`), each with its own login, sessions and settings, but `pots lane new` has not been tried with one. Details: [Which account pays for a lane](docs/lane-starter.md#which-account-pays-for-a-lane).
+
 ## What it does not do
 
 - It does not write code. OMP does. You need OMP and an assistant you already use.

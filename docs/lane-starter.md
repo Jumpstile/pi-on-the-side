@@ -391,6 +391,30 @@ If OMP did save a session but it was not used, the message starts with `The lane
 - **Why:** the follow-ups for this task are used up (the lane answered, and the advisor added new notes each time).
 - **What to do:** read the notes in the lane window. If they matter, send your own task with `pots lane send <name> "<task>"`. A new task starts the count again. You can raise `advisorFollowUps` (up to 5) in the settings for later lanes.
 
+## Which account pays for a lane
+
+Every lane is its own OMP session, so which login or key pays for a lane is OMP's setting, not Pi on the Side's. Pi on the Side never switches accounts, never changes a key or a login, and has no credit feature. If you have more than one source of usage (for example a subscription login and an API key with credit), you can choose per lane. Then several lanes can work at once without all of them using one source.
+
+What OMP itself says (`omp --help`):
+
+- `ANTHROPIC_API_KEY` is the variable OMP reads for an Anthropic key.
+- `ANTHROPIC_OAUTH_TOKEN` takes precedence over the API key.
+- `--profile <name>` (or `OMP_PROFILE`) uses an isolated profile for auth, sessions, settings and caches.
+
+The help does not say whether a saved login or an API key wins when both are in the same profile, so this page does not say either.
+
+What Pi on the Side does with your environment:
+
+- `pots lane new` and `pots lane restore` open the lane's window with the environment of the terminal where you ran them. In both cases only Pi on the Side's own controller secret is left out. So set the key in that terminal first, then start the lane:
+
+```powershell
+$env:ANTHROPIC_API_KEY = '<your key>'
+pots lane new <name> --task <file>
+```
+
+- The variable stays set in that terminal until you close it or remove it, so every lane you start from it gets it. To use another source for the next lane, change the variable, or start that lane from another terminal.
+- `pots lane new` looks for the lane's new session only in OMP's usual sessions folder (or the folder in `PI_CODING_AGENT_DIR`). Because a profile keeps its sessions apart, a lane started with `pots lane new` while `OMP_PROFILE` is set may not be found. Pi on the Side has not been tried with profiles, so do not rely on it.
+
 ## What it does not do
 
 - The lanes folder given with `--folder` is remembered only when the settings file has no folder yet and has not changed since it was read; if it changed, nothing is written and the output says `was not saved as your lanes folder`. A save made in the last instant before the file is replaced can still be overwritten.
