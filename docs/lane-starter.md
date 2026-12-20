@@ -124,7 +124,7 @@ Before your first real `pots lane new`, a line is added: `These files are create
 | --- | --- |
 | `<install folder>\lane-starter\settings.json` | The settings below. Created with the defaults on the first real start. You may edit it. |
 | `<install folder>\lane-starter\rules.md` | Your standing lane rules. Created with the default text on the first real start. You may edit it. |
-| `<install folder>\lane-starter\credit.json` | The credit-first setting. Not created by Pi on the Side; add it yourself to turn credit-first on (see [Use your API credit first](#use-your-api-credit-first-windows)). |
+| `<install folder>\lane-starter\credit.json` | The credit-first on/off setting, kept apart from `settings.json`. Written only by `pots credit setup`, `pots credit on` and `pots credit off` (see [credit-first](credit-first.md)). Missing means off. |
 | `<install folder>\credit-log.txt` | One line per lane start on credit-first, and per restore of such a lane. Plain text. Pi on the Side adds lines and never changes or deletes it. |
 | `<install folder>\lane-starter\lanes\<session id>\` | One folder per lane started this way: `record.json` (the choices), `rules.md` (the rules the lane was given), `task.md` (a copy of the task), `omp-overlay.yml` (the advisor settings for this lane). Pi on the Side writes these; do not edit them. |
 
@@ -217,7 +217,7 @@ When the advisor is off, the first bullet and the last sentence are left out.
 
 If your Claude plan includes an API credit, a lane can use that credit first and your normal login when the credit is empty. It is off until you turn it on, and it only works on Windows. On other systems every credit option says it is not available and `pots lane new` works as before.
 
-- **Turn it on.** For one lane, add `--credit-first` (or `--no-credit-first` to start one lane on your normal login). For every lane, create `<install folder>\lane-starter\credit.json` containing `{ "version": 1, "creditFirst": true }`. A flag beats the file. It is a separate file, so your `settings.json` does not change.
+- **Turn it on.** Run `pots credit setup` once (it saves your key, tests it and checks the `api` profile; see [credit-first](credit-first.md)). Then `pots credit on` and `pots credit off` change the setting for every lane, and `pots credit status` shows it. For one lane, add `--credit-first` (or `--no-credit-first` to start one lane on your normal login). A flag beats the setting. The setting is the file `<install folder>\lane-starter\credit.json`, `{ "version": 1, "creditFirst": true }`; a missing file means off. It is separate from `settings.json`, so that file does not change.
 - **The key.** Pi on the Side reads your API key from the Windows credential store (the entry `OMP-Anthropic-API`, user `api`). It is read only by the Windows PowerShell that comes with Windows (version 5.1), because PowerShell 7 cannot open that store. It makes no difference which shell you type `pots` in. The key is never printed, never saved in a file or in the log, and never passed on a command line. It is set only in the lane window's environment, together with the OMP profile `api`. Programs the lane runs can read their own environment, so the lane's rules tell it never to print or save environment variables.
 - **The check.** Before the lane is made, one very small request is sent to Anthropic with your key. The writer and the advisor (if it is on) must be Anthropic models; otherwise the lane starts on your normal login and says which model is the reason.
 
@@ -229,9 +229,10 @@ If your Claude plan includes an API credit, a lane can use that credit first and
 
 A check that does not work never stops the lane, and it never charges a lane to the wrong account: a lane that falls back to your normal login is started without `OMP_PROFILE` and `ANTHROPIC_API_KEY`, even if your shell had them. `--dry-run` makes no request.
 
-- **The `api` profile.** A lane on the credit runs in a separate OMP profile named `api`. It should hold no saved login, because a saved login there could be used instead of your key; Pi on the Side does not check this in this step. Your model roles are copied into the lane, but other OMP settings are not.
+- **The `api` profile.** A lane on the credit runs in a separate OMP profile named `api`. It should hold no saved login, because a saved login there could be used instead of your key; `pots credit setup` and `pots credit on` check this, a lane start does not. Your model roles are copied into the lane, but other OMP settings are not.
 - **The log.** `<install folder>\credit-log.txt` gets one line per lane start, such as `2026-12-20 10:42 docs-fix | credit available`. The last line of a lane tells what it started on. If the line cannot be written, the lane starts on your normal login.
 - **Restore.** `pots lane restore <name>` on a lane whose last line says `credit available` starts it on your normal login, says so, and adds `plan login (restored)`. A restore after the credit ran out would fail the same way, so a restore never uses the credit.
+- **Not part of this release:** a watcher for a credit that runs out while a lane is already running. It is a separate, later step. Until then nothing checks the credit while a lane runs. If a lane that started on the credit stops, `pots lane restore <name>` continues it on your normal login.
 - **Not yet confirmed with a real account:** the exact words Anthropic uses for an empty credit (a check that gets another answer falls back to your normal login and logs a short, cleaned-up part of it), that a lane started this way runs correctly under the `api` profile, and that a restored lane then runs on your normal login.
 
 ## All options
@@ -418,7 +419,7 @@ If OMP did save a session but it was not used, the message starts with `The lane
 
 ## Which account pays for a lane
 
-Every lane is its own OMP session, so which login or key pays for a lane is OMP's setting, not Pi on the Side's. Pi on the Side never switches accounts, never changes a key or a login, and has no credit feature. If you have more than one source of usage (for example a subscription login and an API key with credit), you can choose per lane. Then several lanes can work at once without all of them using one source.
+Every lane is its own OMP session, so which login or key pays for a lane is OMP's setting, not Pi on the Side's. Pi on the Side never switches accounts and never changes a login. The one exception is the optional, Windows-only [credit-first feature](#use-your-api-credit-first-windows), which you turn on yourself: it saves a key only in the Windows credential store, and only when you run `pots credit setup`. If you have more than one source of usage (for example a subscription login and an API key with credit), you can choose per lane. Then several lanes can work at once without all of them using one source.
 
 What OMP itself says (`omp --help`):
 
