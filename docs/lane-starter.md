@@ -56,7 +56,7 @@ In this order:
 
 1. **Checks.** The name, the lanes folder, the task file, your settings, OMP's list of models, and the writer and advisor models are all checked first. Nothing is written until every check passes.
 2. **The lane's folder.** `<lanes folder>\<name>` is made. It starts empty, or as a copy of the folder you gave with `--source` (never `.git`, links or junctions).
-3. **A session.** OMP makes a new session in that folder with one very short call (the prompt is `Reply with exactly the word ready.`). This is the only money spent before your task. Pi on the Side uses that session only when the call ended with exit code 0 and it can prove the session is its own: it has the id Pi on the Side asked for, or it is the one new session in the new folder. Anything else stops the start, and your task is never sent before that. (Pi on the Side asks OMP for that id; whether a live OMP always saves the session under it is not yet confirmed. If it does not, the one new session in the folder is used, and that choice is a guess from the folder and the time, not a proof.)
+3. **A session.** OMP makes a new session in that folder with one very short call (the prompt is `Reply with exactly the word ready.`). This is the only money spent before your task. Pi on the Side uses that session only when the call ended with exit code 0 and it can prove the session is its own: it has the id Pi on the Side asked for, or it is the one new session in the new folder. Anything else stops the start, and your task is never sent before that. (Pi on the Side asks OMP for that id; whether a live OMP always saves the session under it is not yet confirmed. If it does not, the one new session in the folder is used, and that choice is a guess from the folder and the time, not a proof.) With credit-first on, this one-word call still uses your normal login.
 4. **Binding.** The session is added to your lane list, with its own state folder and launcher, the same way `pots install` does it. This happens while Pi on the Side holds its setup lock, so the assistant connection cannot add the session first under an automatic name.
 5. **The lane's own files.** The lane's record, a copy of the rules, a copy of the task, and the advisor settings for this lane are saved in the install folder (see [Where the files are](#where-the-files-are)).
 6. **The window.** One window opens and runs the same `start` command that `pots lane restore` uses later, so a restored lane has the same rules and advisor. Unlike a plain `start`, this window does not look for a newer Pi on the Side first (a start that finds one switches to it and ends without starting OMP). Run `pots upgrade` when you want the newest version.
@@ -124,6 +124,8 @@ Before your first real `pots lane new`, a line is added: `These files are create
 | --- | --- |
 | `<install folder>\lane-starter\settings.json` | The settings below. Created with the defaults on the first real start. You may edit it. |
 | `<install folder>\lane-starter\rules.md` | Your standing lane rules. Created with the default text on the first real start. You may edit it. |
+| `<install folder>\lane-starter\credit.json` | The credit-first setting. Not created by Pi on the Side; add it yourself to turn credit-first on (see [Use your API credit first](#use-your-api-credit-first-windows)). |
+| `<install folder>\credit-log.txt` | One line per lane start on credit-first, and per restore of such a lane. Plain text. Pi on the Side adds lines and never changes or deletes it. |
 | `<install folder>\lane-starter\lanes\<session id>\` | One folder per lane started this way: `record.json` (the choices), `rules.md` (the rules the lane was given), `task.md` (a copy of the task), `omp-overlay.yml` (the advisor settings for this lane). Pi on the Side writes these; do not edit them. |
 
 `<install folder>` is shown by `pots status --details` (the line `Install folder:`). A file that exists is never overwritten by Pi on the Side, except that `lanesFolder` is filled in once when it is empty and you give `--folder`.
@@ -211,9 +213,30 @@ When the advisor is off, the first bullet and the last sentence are left out.
 
     pots lane new docs-fix --task <task file> --max-cost 5 --max-time 2h
 
+## Use your API credit first (Windows)
+
+If your Claude plan includes an API credit, a lane can use that credit first and your normal login when the credit is empty. It is off until you turn it on, and it only works on Windows. On other systems every credit option says it is not available and `pots lane new` works as before.
+
+- **Turn it on.** For one lane, add `--credit-first` (or `--no-credit-first` to start one lane on your normal login). For every lane, create `<install folder>\lane-starter\credit.json` containing `{ "version": 1, "creditFirst": true }`. A flag beats the file. It is a separate file, so your `settings.json` does not change.
+- **The key.** Pi on the Side reads your API key from the Windows credential store (the entry `OMP-Anthropic-API`, user `api`). It is read only by the Windows PowerShell that comes with Windows (version 5.1), because PowerShell 7 cannot open that store. It makes no difference which shell you type `pots` in. The key is never printed, never saved in a file or in the log, and never passed on a command line. It is set only in the lane window's environment, together with the OMP profile `api`. Programs the lane runs can read their own environment, so the lane's rules tell it never to print or save environment variables.
+- **The check.** Before the lane is made, one very small request is sent to Anthropic with your key. The writer and the advisor (if it is on) must be Anthropic models; otherwise the lane starts on your normal login and says which model is the reason.
+
+| Result of the check | What the lane gets | What you see |
+| --- | --- | --- |
+| Credit available | The key and the `api` profile in its window. | `Billing: API credit first (credit available)` |
+| Credit empty | Your normal login. | `Billing: normal login (your API credit is empty)` |
+| Key missing, not accepted, store cannot be opened, no answer, or any other answer | Your normal login. | `Billing: normal login (<the reason>)` |
+
+A check that does not work never stops the lane, and it never charges a lane to the wrong account: a lane that falls back to your normal login is started without `OMP_PROFILE` and `ANTHROPIC_API_KEY`, even if your shell had them. `--dry-run` makes no request.
+
+- **The `api` profile.** A lane on the credit runs in a separate OMP profile named `api`. It should hold no saved login, because a saved login there could be used instead of your key; Pi on the Side does not check this in this step. Your model roles are copied into the lane, but other OMP settings are not.
+- **The log.** `<install folder>\credit-log.txt` gets one line per lane start, such as `2026-12-20 10:42 docs-fix | credit available`. The last line of a lane tells what it started on. If the line cannot be written, the lane starts on your normal login.
+- **Restore.** `pots lane restore <name>` on a lane whose last line says `credit available` starts it on your normal login, says so, and adds `plan login (restored)`. A restore after the credit ran out would fail the same way, so a restore never uses the credit.
+- **Not yet confirmed with a real account:** the exact words Anthropic uses for an empty credit (a check that gets another answer falls back to your normal login and logs a short, cleaned-up part of it), that a lane started this way runs correctly under the `api` profile, and that a restored lane then runs on your normal login.
+
 ## All options
 
-    pots lane new <name> --task <file> [--folder <lanes folder>] [--source <folder>] [--writer <model>] [--advisor <model> | --no-advisor] [--warn-cost <dollars>] [--max-cost <dollars>] [--max-time <time>] [--dry-run] [--details]
+    pots lane new <name> --task <file> [--folder <lanes folder>] [--source <folder>] [--writer <model>] [--advisor <model> | --no-advisor] [--credit-first | --no-credit-first] [--warn-cost <dollars>] [--max-cost <dollars>] [--max-time <time>] [--dry-run] [--details]
     pots lane new --settings
 
 | Option | Default | What it does | Example |
@@ -225,6 +248,8 @@ When the advisor is off, the first bullet and the last sentence are left out.
 | `--writer <model>` | the `writer` setting, else OMP's `default` model | The writer model, as `omp models` lists it. | `--writer test/writer-b` |
 | `--advisor <model>` | the `advisor` setting, else OMP's `advisor` model | The advisor model. | `--advisor test/advisor-b` |
 | `--no-advisor` | off (the advisor is on) | Starts the lane with the advisor off. Cannot be used with `--advisor`. | `--no-advisor` |
+| `--credit-first` | the credit-first setting (off) | Checks your API credit before the lane starts and uses it first. If the credit is empty, the key is missing or the check fails, the lane uses your normal login. Only with Anthropic writer and advisor models. Windows only. | `--credit-first` |
+| `--no-credit-first` | off | Starts this one lane on your normal login. Cannot be used with `--credit-first`. | `--no-credit-first` |
 | `--warn-cost <dollars>` | the `warnCost` setting, else none | A cost at which OMP warns. | `--warn-cost 2.5` |
 | `--max-cost <dollars>` | the `maxCost` setting, else none | A cost at which OMP stops the lane. | `--max-cost 10` |
 | `--max-time <time>` | the `maxTime` setting, else none | A time at which OMP stops the lane. | `--max-time 2h` |
@@ -413,7 +438,7 @@ pots lane new <name> --task <file>
 ```
 
 - The variable stays set in that terminal until you close it or remove it, so every lane you start from it gets it. To use another source for the next lane, change the variable, or start that lane from another terminal.
-- `pots lane new` looks for the lane's new session only in OMP's usual sessions folder (or the folder in `PI_CODING_AGENT_DIR`). Because a profile keeps its sessions apart, a lane started with `pots lane new` while `OMP_PROFILE` is set may not be found. Pi on the Side has not been tried with profiles, so do not rely on it.
+- `pots lane new` asks OMP where its folder is (`omp config path`) and looks for the lane's new session there, so a lane started while `OMP_PROFILE` is set looks in that profile's own folder. Only OMP's answer is believed; if OMP cannot say, the usual folder (or the one in `PI_CODING_AGENT_DIR`) is used. This has been tested with a stand-in OMP, not yet with a real profile.
 
 ## What it does not do
 

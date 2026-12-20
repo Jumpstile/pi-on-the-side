@@ -9,12 +9,14 @@ import { connectNewSession, discoverSessions, inside } from './autosetup.mjs';
 import { exists, locateOmp } from './setup.mjs';
 import { readDiagnostic, startLaneTask } from './lane-status.mjs';
 import { ADVISOR_FINISH_LINE, MAX_FOLLOW_UPS, readStarterRecord, starterFolder } from './lane-advisor.mjs';
-import { pinnedAdvisor } from './advisor-roster.mjs';
+import { findAgentFolder, pinnedAdvisor } from './advisor-roster.mjs';
+import { checkCredit, creditPlan, CREDIT_PROFILE, keyScript, logCredit, planEnv, readCreditFirst } from './credit.mjs';
+import { powerShellExe } from './uninstall.mjs';
 
 // `pots lane new` (docs/lane-starter.md): checks everything, makes the lane's folder, creates and binds an OMP session, saves the lane's
 // starter record, opens the lane's window and sends the first task. Nothing is written until every check has passed, and nothing is ever deleted recursively: a failed copy leaves its private staging folder in place and names it, and only an empty folder this run just made is removed (with a plain rmdir).
 export const LANE_NEW_MESSAGES = Object.freeze({
-  USAGE_NEW: 'Usage: pots lane new <name> --task <file> [--folder <lanes folder>] [--source <folder>] [--writer <model>] [--advisor <model> | --no-advisor] [--warn-cost <dollars>] [--max-cost <dollars>] [--max-time <time>] [--dry-run] [--details]. See docs/lane-starter.md.',
+  USAGE_NEW: 'Usage: pots lane new <name> --task <file> [--folder <lanes folder>] [--source <folder>] [--writer <model>] [--advisor <model> | --no-advisor] [--credit-first | --no-credit-first] [--warn-cost <dollars>] [--max-cost <dollars>] [--max-time <time>] [--dry-run] [--details]. See docs/lane-starter.md.',
   NAME_TAKEN: 'There is already a lane called <name>. Next: pick another name, or take the old one off the list with pots lane close <name>.',
   NO_LANES_FOLDER: "No lanes folder is set, so no lane was started. Next: add --folder <a folder for this project's lanes>. It is remembered for next time.",
   FOLDER_EXISTS: 'The folder <work folder> already exists, so no lane was started and nothing in it was touched. Next: pick another lane name, or move that folder yourself.',
@@ -42,7 +44,7 @@ These rules come from Pi on the Side. Your owner can change them.
 - When you are done, write a short report: what you changed, what you checked, what you did not do, and anything your owner must decide.
 `;
 const FIXED_ADVISOR_BULLET = '- An advisor may review your turns and add notes to this session. You cannot ask the advisor anything; its notes simply arrive. When a note reaches you, answer it in your work: fix what it points out, or say in one or two sentences why no change is needed.\n';
-const fixedRules = advisorOn => `# How to finish (added by Pi on the Side)\n\n${advisorOn ? FIXED_ADVISOR_BULLET : ''}- When the whole task is done and your report is written, end your final reply with this line on its own, exactly as written: ${ADVISOR_FINISH_LINE}\n- Only write that line when you are really finished.${advisorOn ? ' If notes arrive after it, Pi on the Side will ask you to answer them; then end with LANE-FINISHED again.' : ''}\n`;
+const fixedRules = (advisorOn, credit) => `# How to finish (added by Pi on the Side)\n\n${advisorOn ? FIXED_ADVISOR_BULLET : ''}${credit ? '- Never print or save environment variables; they can hold secrets.\n' : ''}- When the whole task is done and your report is written, end your final reply with this line on its own, exactly as written: ${ADVISOR_FINISH_LINE}\n- Only write that line when you are really finished.${advisorOn ? ' If notes arrive after it, Pi on the Side will ask you to answer them; then end with LANE-FINISHED again.' : ''}\n`;
 export const firstMessage = (name, state) => `Pi on the Side task for lane ${name}. Read the task file ${path.join(starterFolder(state), 'task.md')} and carry it out. That file is your task; you may read it even though it is outside your working folder. Your lane rules were given to you when the lane started. When everything is done and your report is written, end your final reply with the line ${ADVISOR_FINISH_LINE} on its own.`;
 export const followUpText = count => `Pi on the Side follow-up: the advisor added ${count} note(s) to this session after your last reply. Read every advisor note that came after your last ${ADVISOR_FINISH_LINE} line. For each one, either fix what it points out or say in one or two sentences why no change is needed. Then update your report so it lists each note and what you did about it. When you are done, end your final reply with the line ${ADVISOR_FINISH_LINE} on its own.`;
 const fill = (text, values) => Object.entries(values).reduce((out, [key, value]) => out.replaceAll(`<${key}>`, value), text);
@@ -135,12 +137,15 @@ export async function readOmpModels(executable, run = defaultRun) {
   try {
     const listed = await run(executable, ['models', '--json']), roles = await run(executable, ['config', 'get', 'modelRoles', '--json']);
     if (listed.code !== 0 || roles.code !== 0) throw new Error('omp');
-    const models = new Map();
-    for (const row of JSON.parse(listed.stdout).models ?? []) if (row?.kind === 'chat' && typeof row.selector === 'string' && SELECTOR.test(row.selector)) models.set(row.selector, String(row.id ?? ''));
+    const models = new Map(); let cheapest = '', price = Infinity; // the cheapest Anthropic chat model, for the credit check
+    for (const row of JSON.parse(listed.stdout).models ?? []) if (row?.kind === 'chat' && typeof row.selector === 'string' && SELECTOR.test(row.selector)) {
+      models.set(row.selector, String(row.id ?? ''));
+      if (row.provider === 'anthropic' && row.cost?.input < price) { price = row.cost.input; cheapest = String(row.id ?? ''); }
+    }
     const answer = JSON.parse(roles.stdout);
     if (!models.size || answer.key !== 'modelRoles' || !answer.value || typeof answer.value !== 'object' || Array.isArray(answer.value) || Object.keys(answer.value).length > 64 ||
         Object.entries(answer.value).some(([key, value]) => !/^[a-zA-Z0-9_-]{1,64}$/.test(key) || (value !== '' && !(typeof value === 'string' && SELECTOR.test(value))))) throw new Error('omp');
-    return { models, roles: answer.value };
+    return { models, roles: answer.value, cheapest };
   } catch { throw stop(LANE_NEW_MESSAGES.MODELS_UNREADABLE); }
 }
 
@@ -162,11 +167,12 @@ export function pickModels({ read, settings, flags }) {
 }
 
 // The per-lane OMP overlay (--config): the advisor switch and, with an advisor, the whole role record with only `advisor` replaced.
-export function overlayText(name, advisor, roles) {
+// A lane on the credit gets the role record also with the advisor off, because the api profile has no roles of its own.
+export function overlayText(name, advisor, roles, credit = false) {
   const head = `# Written by Pi on the Side for lane ${name}. Do not edit; start a new lane to change it.\nadvisor:\n  enabled: ${advisor.mode === 'on'}\n`;
-  if (advisor.mode === 'off') return head;
-  const all = { ...roles, advisor: advisor.chosen };
-  return head + 'modelRoles:\n' + Object.entries(all).map(([key, value]) => `  ${key}: "${value}"\n`).join('');
+  if (advisor.mode === 'off' && !credit) return head;
+  const all = advisor.mode === 'on' ? { ...roles, advisor: advisor.chosen } : roles;
+  return Object.keys(all).length ? head + 'modelRoles:\n' + Object.entries(all).map(([key, value]) => `  ${key}: "${value}"\n`).join('') : head;
 }
 
 // The extra OMP arguments for a lane with a starter record (every start and restore); none for any other lane.
@@ -179,7 +185,7 @@ export async function starterArgs(stateRoot) {
 
 // ---- The command ------------------------------------------------------------------------------------------------------------
 const VALUE_FLAGS = { '--task': 'task', '--folder': 'folder', '--source': 'source', '--writer': 'writer', '--advisor': 'advisor', '--warn-cost': 'warnCost', '--max-cost': 'maxCost', '--max-time': 'maxTime' };
-const BOOL_FLAGS = { '--no-advisor': 'noAdvisor', '--dry-run': 'dryRun', '--details': 'details', '--settings': 'settings' };
+const BOOL_FLAGS = { '--no-advisor': 'noAdvisor', '--credit-first': 'creditFirst', '--no-credit-first': 'noCreditFirst', '--dry-run': 'dryRun', '--details': 'details', '--settings': 'settings' };
 function parseFlags(argv) {
   const flags = {}; let name;
   for (let i = 0; i < argv.length; i++) {
@@ -189,7 +195,7 @@ function parseFlags(argv) {
     else if (!item.startsWith('--') && name === undefined) name = item;
     else return null;
   }
-  if (flags.advisor && flags.noAdvisor) return null;
+  if ((flags.advisor && flags.noAdvisor) || (flags.creditFirst && flags.noCreditFirst)) return null;
   if (flags.settings) return name === undefined && Object.keys(flags).length === 1 ? flags : null;
   if (name === undefined || !flags.task) return null;
   return { ...flags, name };
@@ -198,10 +204,12 @@ function parseFlags(argv) {
 // The window runs `start ... --no-update`: a start that finds a newer release switches to it and ends without launching OMP, which would leave this lane with no OMP (docs/update.md).
 // With `restore` (a lane name) the window runs `lane restore <name>` instead: `pots lane restore --window` uses this.
 // The helper PowerShell only starts the window and ends; it answers true when it ended cleanly, false when it failed to start the window (or took more than 30 seconds). It never rejects.
-const OPEN_WINDOW = "$ErrorActionPreference='Stop'; $h=@('start',$env:POTS_STATE,'--confirm-offline','--no-update'); if ($env:POTS_RESTORE) { $h=@('lane','restore',$env:POTS_RESTORE) }; $a=@($env:POTS_CLI)+$h+@($env:POTS_LIMITS -split ' ' | Where-Object { $_ }); $q=[string][char]34; Start-Process -FilePath $env:POTS_NODE -ArgumentList ($a | ForEach-Object { $q+$_+$q }) -WindowStyle Normal";
-export const openLaneWindow = ({ node, cli, state = '', restore = '', limits, env, spawnFn = spawn }) => new Promise(resolve => {
-  const helper = spawnFn('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(OPEN_WINDOW, 'utf16le').toString('base64')],
-    { windowsHide: true, stdio: 'ignore', timeout: 30000, env: { ...withoutControllerSecret(env), POTS_NODE: node, POTS_CLI: cli, POTS_STATE: state, POTS_RESTORE: restore, POTS_LIMITS: limits.join(' ') } });
+// With `credit` the helper (always Windows PowerShell 5.1) reads the saved key into this window's environment, with the api profile; if it cannot, it opens no window and answers false.
+const OPEN_WINDOW = "$ErrorActionPreference='Stop'; " + `if ($env:POTS_CREDIT -eq '1') { ${keyScript('exit 3', 'exit 3')} $env:ANTHROPIC_API_KEY = $k; $env:OMP_PROFILE = '${CREDIT_PROFILE}' }; ` + "$h=@('start',$env:POTS_STATE,'--confirm-offline','--no-update'); if ($env:POTS_RESTORE) { $h=@('lane','restore',$env:POTS_RESTORE) }; $a=@($env:POTS_CLI)+$h+@($env:POTS_LIMITS -split ' ' | Where-Object { $_ }); $q=[string][char]34; Start-Process -FilePath $env:POTS_NODE -ArgumentList ($a | ForEach-Object { $q+$_+$q }) -WindowStyle Normal";
+export const openLaneWindow = ({ node, cli, state = '', restore = '', limits, env, credit = false, spawnFn = spawn }) => new Promise(resolve => {
+  const system = env.SystemRoot || env.SYSTEMROOT;
+  const helper = spawnFn(system ? powerShellExe(system) : 'powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(OPEN_WINDOW, 'utf16le').toString('base64')],
+    { windowsHide: true, stdio: 'ignore', timeout: 30000, env: { ...withoutControllerSecret(env), POTS_NODE: node, POTS_CLI: cli, POTS_STATE: state, POTS_RESTORE: restore, POTS_LIMITS: limits.join(' '), POTS_CREDIT: credit ? '1' : '' } });
   helper.once('error', () => resolve(false));
   helper.once('exit', code => resolve(code === 0));
 });
@@ -252,11 +260,15 @@ export async function newLane(argv, deps, host) {
       const pinned = chosen.advisor.mode === 'on' ? await pinnedAdvisor({ env, home: deps.home, run, executable: omp }).catch(() => null) : null;
       return pinned && pinned.model !== chosen.advisor.chosen ? [`Note: OMP's advisor list pins the advisor "${pinned.name}" to ${pinned.model}, so OMP may use that model instead. Next: run pots doctor --fix-advisor to see the change.`] : [];
     };
+    const plan = await creditPlan({ root: host.root, flags, chosen, platform: deps.platform ?? process.platform });
     if (flags.dryRun) {
-      deps.stdout(['Dry run: nothing was created and no model was called.', `Lane ${flags.name} would start in ${work} (${source ? `a copy of ${source}` : 'empty'}).`, `  Writer:  ${chosen.writer}`, `  Advisor: ${shownAdvisor}`, ...await pinNote(), `  Limits:  ${limitWords}`,
+      deps.stdout(['Dry run: nothing was created and no model was called.', `Lane ${flags.name} would start in ${work} (${source ? `a copy of ${source}` : 'empty'}).`, `  Writer:  ${chosen.writer}`, `  Advisor: ${shownAdvisor}`, ...await pinNote(),
+        ...(plan ? [plan.skip ? `  Billing: ${plan.skip.line}` : '  Credit first: on (the credit is checked when the lane starts)'] : []), `  Limits:  ${limitWords}`,
         `Starting it makes one short model call on ${chosen.writer} to create the session, then sends your task.`].join('\n'));
       return 0;
     }
+    // The one tiny credit request is made here, before the lock, so a network wait never sits under it.
+    let billing = plan && (plan.skip ?? await checkCredit({ model: read.cheapest, run: deps.creditRun, env }));
     // 2. Actions, under setup.lock, so the assistant adapter cannot bind the new session first under an automatic name.
     const lockFile = path.join(host.root, 'setup.lock'); let lock;
     try { lock = await acquireLock(lockFile); } catch (error) { if (error.code === 'EEXIST') throw stop(LANE_NEW_MESSAGES.SETUP_BUSY_NEW); throw error; }
@@ -273,7 +285,8 @@ export async function newLane(argv, deps, host) {
       let created;
       try { created = await run(omp, ['--print', `--config=${noAdvisor}`, `--cwd=${work}`, `--model=${chosen.writer}`, `--session-id=${sessionId}`, '--no-title'], { cwd: work, input: 'Reply with exactly the word ready.', timeout: 120000 }).catch(error => ({ code: -1, timedOut: error?.message === 'timed out' })); }
       finally { await unlinkRetry(noAdvisor); }
-      const agent = env.PI_CODING_AGENT_DIR || path.join(deps.home, '.omp/agent');
+      // The folder OMP itself reports follows the caller's OMP_PROFILE and PI_CODING_AGENT_DIR; the old guess is used only when OMP cannot say.
+      const agent = (await findAgentFolder({ env, home: deps.home, run, executable: omp }).catch(() => ({}))).folder || env.PI_CODING_AGENT_DIR || path.join(deps.home, '.omp/agent');
       const sessions = (await discoverSessions([path.join(agent, 'sessions')]).catch(() => [])), byId = sessions.filter(item => item.sessionId === sessionId);
       const byFolder = sessions.filter(item => same(item.cwd, work) && item.time >= began), picked = byId.length ? byId : byFolder;
       // The OMP call must have worked, and the session must be provably this run's: the id asked for, or the one session in the folder made a moment ago.
@@ -285,7 +298,7 @@ export async function newLane(argv, deps, host) {
       left.push(`the new OMP session ${picked[0].sessionId} (OMP keeps it; it is not on the lane list)`);
       row = await connectNewSession({ root: host.root, connectionsFolder: registry, credentialFile: path.join(host.root, 'credentials', 'controller.json'), executable: omp, detect: deps.detect, name: flags.name, sessionFile, lock });
       left.push(`the lane's saved state ${row.stateFolder}, its launcher ${path.dirname(row.launcher)} and its starter files ${starterFolder(row.stateFolder)}`);
-      try { await writeStarterFiles({ row, name: flags.name, work, chosen, followUps, rules: found.rules, roles: read.roles, task }); }
+      try { await writeStarterFiles({ row, name: flags.name, work, chosen, followUps, rules: found.rules, roles: read.roles, task, credit: billing?.use === true }); }
       catch (error) {
         // The record is written last, so a lane without it is not started with the rules and is not a lane Pi on the Side can run as started here.
         const off = await closeConnection(registry, flags.name).then(() => true, () => false);
@@ -302,13 +315,15 @@ export async function newLane(argv, deps, host) {
     left.length = 0; acted = false;
     // 3. The window, then the first task.
     const limits = limitFlags;
-    (deps.laneOpen ?? openLaneWindow)({ node: process.execPath, cli: host.cli, state: row.stateFolder, limits, env });
+    // The log line is written just before the window opens. A lane that is not on the credit gets an environment without the api profile and key, even when the shell had them.
+    billing = await logCredit(host.root, flags.name, billing, new Date((deps.now ?? Date.now)()));
+    (deps.laneOpen ?? openLaneWindow)({ node: process.execPath, cli: host.cli, state: row.stateFolder, limits, env: billing && !billing.use ? planEnv(env) : env, credit: billing?.use === true });
     const first = firstMessage(flags.name, row.stateFolder), store = await host.storeFor(row.stateFolder);
     if (!await waitReady(store, deps)) { deps.stderr(fill(LANE_NEW_MESSAGES.NOT_READY, { name: flags.name, 'first message': first })); return 3; }
     const started = await (deps.laneStartTask ?? startLaneTask)({ store, model: chosen.writer, enqueue: () => host.queue(store, first), env: host.writeEnv,
       tries: deps.modelTries, retryDelayMs: deps.modelRetryMs, modelWaitMs: deps.modelWaitMs, modelPollMs: deps.modelPollMs });
     if (!started.started) { deps.stderr(`Lane ${flags.name} was set up and its window opened, but OMP did not confirm the writer model ${chosen.writer}, so the task was not sent. Next: when the window shows OMP waiting, send it with: pots lane send ${flags.name} "${first}"`); return 1; }
-    deps.stdout([`Lane ${flags.name} started and is working on your task.`, `  Folder:  ${work}`, `  Writer:  ${chosen.writer}`, `  Advisor: ${shownAdvisor}`, ...await pinNote(),
+    deps.stdout([`Lane ${flags.name} started and is working on your task.`, `  Folder:  ${work}`, `  Writer:  ${chosen.writer}`, `  Advisor: ${shownAdvisor}`, ...(billing ? [`  Billing: ${billing.line}`] : []), ...await pinNote(),
       ...(flags.details ? [`  State folder: ${row.stateFolder}`, `  Session file: ${sessionFile}`, `  Rules file:   ${path.join(starterFolder(row.stateFolder), 'rules.md')}`, `  OMP arguments: ${(await starterArgs(row.stateFolder)).join(' ')}`] : []),
       ...(savedFolder ? [`  Saved ${lanesFolder} as your lanes folder for next time.`] : flags.folder && !settings.lanesFolder ? [`  ${lanesFolder} was not saved as your lanes folder (the settings file changed or could not be read). Add --folder next time.`] : []), `Watch it with: pots lane state ${flags.name}`].join('\n'));
     return 0;
@@ -360,11 +375,11 @@ async function copyInto(source, target) {
 }
 
 // The lane's own files, each written under a temporary name and renamed.
-async function writeStarterFiles({ row, name, work, chosen, followUps, rules, roles, task }) {
+async function writeStarterFiles({ row, name, work, chosen, followUps, rules, roles, task, credit }) {
   const where = starterFolder(row.stateFolder), advisorOn = chosen.advisor.mode === 'on';
   await fs.mkdir(where, { recursive: true });
   const record = { version: 1, name, createdAt: new Date().toISOString(), workFolder: work, writer: chosen.writer, advisor: chosen.advisor, followUps, finishLine: ADVISOR_FINISH_LINE };
-  const files = { 'rules.md': rules.trimEnd() + '\n\n' + fixedRules(advisorOn), 'omp-overlay.yml': overlayText(name, chosen.advisor, roles), 'record.json': JSON.stringify(record, null, 2) + '\n' }; // the record last: a lane has one only when its files are complete
+  const files = { 'rules.md': rules.trimEnd() + '\n\n' + fixedRules(advisorOn, credit), 'omp-overlay.yml': overlayText(name, chosen.advisor, roles, credit), 'record.json': JSON.stringify(record, null, 2) + '\n' }; // the record last: a lane has one only when its files are complete
   const write = async (file, data) => { const temp = path.join(where, `${file}.${crypto.randomUUID()}.tmp`); await fs.writeFile(temp, data, { flag: 'wx', mode: 0o600 }); await fs.rename(temp, path.join(where, file)); };
   await write('task.md', task);
   for (const [file, data] of Object.entries(files)) await write(file, data);
@@ -382,12 +397,13 @@ async function waitReady(store, deps) {
 
 async function showSettings(found, deps, host, env) {
   const { settings } = found, omp = await (deps.locate ?? (() => locateOmp(env)))().catch(() => null);
+  const credit = (deps.platform ?? process.platform) !== 'win32' ? 'not available on this system' : await readCreditFirst(host.root).then(on => on === null ? 'could not be read' : on ? 'on' : 'off');
   let roles = {};
   if (omp && (!settings.writer || !settings.advisor)) roles = (await readOmpModels(omp, deps.laneRun ?? defaultRun).catch(() => ({ roles: {} }))).roles;
   const now = (role) => roles[role] || 'not set';
   const limits = Object.entries(LIMIT_SETTING).filter(([key]) => settings[key]).map(([key, [flag]]) => `${flag} ${settings[key]}`).join(', ') || 'none';
   deps.stdout([`Lane starter settings (${found.settingsFile}):`, `  Lanes folder:  ${settings.lanesFolder || 'not set'}`, `  Writer:        ${settings.writer || `OMP's default model (${now('default')})`}`,
-    `  Advisor:       ${settings.advisor || `OMP's advisor model (${now('advisor')})`}`, `  Advisor follow-ups per task: ${settings.advisorFollowUps}`, `  Limits:        ${limits}`,
+    `  Advisor:       ${settings.advisor || `OMP's advisor model (${now('advisor')})`}`, `  Advisor follow-ups per task: ${settings.advisorFollowUps}`, `  Limits:        ${limits}`, `  Credit first:  ${credit}`,
     `Lane rules: ${found.rulesFile} (edit it to change what every new lane is told)`, ...(found.missing ? ['These files are created the first time you start a lane. Until then the defaults above apply.'] : [])].join('\n'));
   return 0;
 }

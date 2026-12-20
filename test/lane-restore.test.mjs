@@ -383,3 +383,20 @@ test('a restored lane watches which advisor answers: a change is reported once, 
   clock += 31000;
   assert.equal(await change(), undefined, 'one change is reported once');
 });
+
+test('restoring a lane whose last credit-log line says credit available uses the normal login and logs it once; a lane without a credit line is untouched', async t => {
+  const w = await world(t), file = path.join(w.root, 'credit-log.txt'), saved = { p: process.env.OMP_PROFILE, k: process.env.ANTHROPIC_API_KEY };
+  process.env.OMP_PROFILE = 'api'; process.env.ANTHROPIC_API_KEY = 'shell-value';
+  t.after(() => { for (const [name, value] of [['OMP_PROFILE', saved.p], ['ANTHROPIC_API_KEY', saved.k]]) if (value === undefined) delete process.env[name]; else process.env[name] = value; });
+  const none = await w.run(['lane', 'restore', 'alpha']);
+  assert.equal(none.code, 0, none.err); assert.equal(none.calls[0].env.ANTHROPIC_API_KEY, 'shell-value'); await assert.rejects(fs.stat(file), { code: 'ENOENT' });
+  await fs.writeFile(file, '2026-12-20 10:00 alpha | credit available\n2026-12-20 10:01 beta | credit available\n');
+  const restored = await w.run(['lane', 'restore', 'alpha']);
+  assert.equal(restored.code, 0, restored.err);
+  assert.ok(!('OMP_PROFILE' in restored.calls[0].env) && !('ANTHROPIC_API_KEY' in restored.calls[0].env));
+  assert.match(restored.err, /Lane alpha was started on your API credit; it is restored on your normal login\./);
+  const lines = (await fs.readFile(file, 'utf8')).trimEnd().split('\n');
+  assert.deepEqual(lines.map(line => line.replace(/^\S+ \S+ /, '')), ['alpha | credit available', 'beta | credit available', 'alpha | plan login (restored)']);
+  await w.run(['lane', 'restore', 'alpha']);
+  assert.equal((await fs.readFile(file, 'utf8')).trimEnd().split('\n').length, 3, 'a second restore adds no line');
+});

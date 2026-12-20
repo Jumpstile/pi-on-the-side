@@ -4,8 +4,9 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
 import crypto from 'node:crypto';
-import { registerInstallation, uninstallDefaults } from '../src/uninstall.mjs';
+import { registerInstallation, runPowerShell, uninstallDefaults } from '../src/uninstall.mjs';
 import { main } from '../src/cli.mjs';
+import { checkCredit } from '../src/credit.mjs';
 import { DEFAULT_RULES, openLaneWindow, firstMessage, followUpText } from '../src/lane-new.mjs';
 import { planStepText } from '../src/control.mjs';
 import { loadSetup } from '../src/setup.mjs';
@@ -34,8 +35,8 @@ async function world(t) {
   const laneRun = async (exe, args, options) => {
     calls.push(args.join(' '));
     if (args[0] === 'models') await w.race?.();
-    if (args[0] === 'models') return { code: 0, stdout: JSON.stringify({ models: ['writer-a', 'writer-b', 'advisor-a', 'advisor-b'].map(id => ({ provider: 'test', kind: 'chat', id, selector: 'test/' + id })).concat([{ provider: 'test', kind: 'embedding', id: 'vec', selector: 'test/vec' }]) }), stderr: '' };
-    if (args[0] === 'config' && args[1] === 'path') return { code: 0, stdout: agent + '\n', stderr: '' };
+    if (args[0] === 'models') return { code: 0, stdout: JSON.stringify({ models: ['writer-a', 'writer-b', 'advisor-a', 'advisor-b'].map(id => ({ provider: 'test', kind: 'chat', id, selector: 'test/' + id })).concat([{ provider: 'test', kind: 'embedding', id: 'vec', selector: 'test/vec' }], ['claude-a', 'claude-b'].map(id => ({ provider: 'anthropic', kind: 'chat', id, selector: 'anthropic/' + id, cost: { input: id === 'claude-a' ? 1 : 3 } }))) }), stderr: '' };
+    if (args[0] === 'config' && args[1] === 'path') return { code: 0, stdout: (w.agentFolder ?? agent) + '\n', stderr: '' };
     if (args[0] === 'config') return { code: 0, stdout: JSON.stringify({ key: 'modelRoles', value: roles }), stderr: '' };
     const config = args.find(arg => arg.startsWith('--config='));
     if (config) w.creationConfig = await fs.readFile(config.slice(9), 'utf8'); // read while the call runs: the file is removed after it
@@ -460,4 +461,97 @@ test('a leftover pending reservation counts as sent at both limits, a replay at 
     const saved = task => state(over)(task), run = await followUpRun(t, { saved });
     assert.deepEqual(run.followUps, [], JSON.stringify(over)); assert.deepEqual(run.acts, [undefined, undefined]); assert.equal(JSON.parse(run.counted).sent, over.sent ?? 0);
   }
+});
+
+// ---- Credit-first (src/credit.mjs): a fake credit check, never the network or the credential store ------------------------------
+const creditWorld = async (t, on = true) => {
+  const w = await world(t);
+  Object.assign(w.roles, { default: 'anthropic/claude-a', advisor: 'anthropic/claude-b', slow: 'anthropic/claude-a' });
+  if (on) { await fs.mkdir(path.join(w.root, 'lane-starter'), { recursive: true }); await fs.writeFile(path.join(w.root, 'lane-starter', 'credit.json'), '{ "version": 1, "creditFirst": true }\n'); }
+  w.seen = []; w.answer = 'HTTP 200 {}'; w.log = () => fs.readFile(path.join(w.root, 'credit-log.txt'), 'utf8').catch(() => '');
+  w.start = (name, args = [], over = {}) => w.run([name, '--task', w.task, '--folder', w.lanes, ...args], { creditRun: async (step, script, options) => { w.seen.push({ script, env: options.env }); if (w.answer instanceof Error) throw w.answer; return w.answer; }, ...over });
+  return w;
+};
+const bothSet = w => ({ env: { ...w.deps.env, OMP_PROFILE: 'work', ANTHROPIC_API_KEY: 'shell-value' } });
+const clean = env => assert.ok(!('OMP_PROFILE' in env) && !('ANTHROPIC_API_KEY' in env), 'no api profile and no key');
+
+test('credit available: the lane window gets the credit, the log says so, the check uses the cheapest Anthropic model, and the advisor-off lane still gets its roles', async t => {
+  const w = await creditWorld(t), made = await w.start('docs-fix', ['--advisor', 'anthropic/claude-b'], bothSet(w));
+  assert.equal(made.code, 0, made.err);
+  assert.match(made.out, /\n  Advisor: anthropic\/claude-b\n  Billing: API credit first \(credit available\)\n/);
+  assert.equal(w.seen.length, 1, 'one tiny request');
+  assert.equal(w.seen[0].env.POTS_CREDIT_MODEL, 'claude-a');
+  assert.equal(w.opened[0].credit, true);
+  assert.match(await w.log(), /^\d{4}-\d{2}-\d{2} \d{2}:\d{2} docs-fix \| credit available\n$/);
+  assert.equal((await w.start('quiet', ['--no-advisor'])).code, 0);
+  const quiet = JSON.parse(await w.registryBytes()).connections.find(row => row.name === 'quiet'), folder = path.join(w.root, 'lane-starter', 'lanes', path.basename(quiet.root));
+  assert.match(await fs.readFile(path.join(folder, 'omp-overlay.yml'), 'utf8'), /^advisor:\n  enabled: false\nmodelRoles:\n  default: "anthropic\/claude-a"\n/m);
+  assert.match(await fs.readFile(path.join(folder, 'rules.md'), 'utf8'), /Never print or save environment variables/);
+});
+
+test('a credit that is empty, a key that is missing, rejected or unreadable, or no answer never blocks the lane: it starts on the normal login with one plain line, even when the shell had the profile and a key', async t => {
+  const w = await creditWorld(t);
+  const cases = [['NOVAULT', 'the Windows credential store could not be opened', 'credit store could not be opened; plan login (PowerShell 5.1 problem)'], ['NOKEY', 'no API key is saved', 'no saved API key; plan login'],
+    ['HTTP 401 {"error":"invalid x-api-key"}', 'Anthropic did not accept the saved API key', 'API key not accepted; plan login (HTTP 401)'], ['NOREPLY', 'the credit check could not reach Anthropic', 'credit check could not reach Anthropic; plan login'],
+    ['HTTP 400 {"error":{"message":"Your credit balance is too low to access the API."}}', 'your API credit is empty', 'credit empty; plan login (HTTP 400)'],
+    ['HTTP 500 oops sk-ant-api03-SECRET1234 x-api-key: hunter2', 'the credit check failed: HTTP 500', 'credit check error; plan login (HTTP 500: oops [redacted] [redacted])'],
+    [new Error('powershell did not answer'), 'the credit check could not run because Windows PowerShell 5.1 did not answer', 'credit check error; plan login (PowerShell 5.1 did not answer)']];
+  for (const [i, [answer, line, note]] of cases.entries()) {
+    w.answer = answer; const made = await w.start('lane-' + i, [], bothSet(w));
+    assert.equal(made.code, 0, made.err);
+    assert.match(made.out, new RegExp('\n  Billing: normal login \\(' + line.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+    assert.equal(w.opened.at(-1).credit, false); clean(w.opened.at(-1).env);
+    assert.equal((await w.log()).trimEnd().split('\n').at(-1).replace(/^.* \| /, ''), note);
+    assert.ok(!(made.out + await w.log()).match(/SECRET1234|hunter2/), 'no key-shaped text is shown or logged');
+  }
+});
+
+test('a writer or advisor that is not an Anthropic model, --no-credit-first, an unreadable credit.json and another system each start a normal lane without any request; setting off leaves everything as it was', async t => {
+  const w = await creditWorld(t); w.roles.default = 'test/writer-a';
+  const other = await w.start('lane-a', [], bothSet(w));
+  assert.match(other.out, /\n  Billing: normal login \(the writer model test\/writer-a is not an Anthropic model\)/); clean(w.opened.at(-1).env);
+  assert.match(await w.log(), /lane-a \| plan login \(writer or advisor is not an Anthropic model\)\n$/);
+  assert.match((await w.start('lane-b', ['--writer', 'anthropic/claude-a', '--advisor', 'test/advisor-a'])).out, /Billing: normal login \(the advisor model test\/advisor-a is not an Anthropic model\)/);
+  const off = await w.start('lane-c', ['--no-credit-first'], bothSet(w));
+  assert.doesNotMatch(off.out, /Billing/); assert.equal(w.opened.at(-1).env.ANTHROPIC_API_KEY, 'shell-value', 'the lane is started exactly as before');
+  await fs.writeFile(path.join(w.root, 'lane-starter', 'credit.json'), '{ not json');
+  assert.match((await w.start('lane-d', ['--writer', 'anthropic/claude-a', '--no-advisor'])).out, /Billing: normal login \(the setting in credit.json could not be read\)/);
+  const linux = await w.start('lane-e', ['--credit-first', '--writer', 'anthropic/claude-a', '--no-advisor'], { platform: 'linux' });
+  assert.equal(linux.code, 0); assert.match(linux.out, /Billing: normal login \(credit-first is not available on this system\)/);
+  assert.equal(w.seen.length, 0, 'no request was made');
+  assert.equal((await w.start('lane-f', ['--credit-first', '--no-credit-first'])).code, 2);
+  const plain = await creditWorld(t, false), before = await plain.log(), made = await plain.start('docs-fix', [], bothSet(plain));
+  assert.doesNotMatch(made.out, /Billing/); assert.equal(plain.seen.length, 0); assert.equal(await plain.log(), before); assert.equal(plain.opened[0].env.ANTHROPIC_API_KEY, 'shell-value');
+});
+
+test('--dry-run makes no credit check and writes nothing; --settings shows the setting', async t => {
+  const w = await creditWorld(t), before = await w.tree(w.base);
+  const shown = await w.start('docs-fix', ['--dry-run']);
+  assert.match(shown.out, /\n  Credit first: on \(the credit is checked when the lane starts\)\n  Limits:/);
+  assert.equal(w.seen.length, 0); assert.deepEqual(await w.tree(w.base), before);
+  assert.match((await w.run(['--settings'])).out, /\n  Credit first:  on\n/);
+});
+
+test('a start from a PowerShell 7 parent reads the key only with the Windows folder\'s own PowerShell 5.1; a store that cannot be opened is not reported as no saved key', async () => {
+  const execs = [], answers = ['NOVAULT\r\n', 'NOKEY\r\n'];
+  const exec = (exe, args, options, done) => { execs.push({ exe, args, options }); done(null, answers.shift(), ''); };
+  const env = { SystemRoot: 'C:\\Windows', PSModulePath: 'C:\\Program Files\\PowerShell\\7\\Modules', PATH: 'x' };
+  const run = (step, script, options) => runPowerShell(step, script, { ...options, exec });
+  const store = await checkCredit({ model: 'claude-a', run, env }), none = await checkCredit({ model: 'claude-a', run, env });
+  assert.match(store.note, /^credit store could not be opened/); assert.equal(none.note, 'no saved API key; plan login');
+  const exe = path.join('C:\\Windows', 'System32/WindowsPowerShell/v1.0/powershell.exe');
+  for (const { exe: used, options } of execs) { assert.equal(used, exe); assert.equal(options.env.PSModulePath, path.join(path.dirname(exe), 'Modules')); assert.equal(options.env.POTS_CREDIT_MODEL, 'claude-a'); }
+  const seen = [];
+  openLaneWindow({ node: 'n.exe', cli: 'c.mjs', state: 's', limits: [], env, credit: true, spawnFn: (...call) => { seen.push(call); return { once() {} }; } });
+  const [[opener, args, options]] = seen, script = Buffer.from(args.at(-1), 'base64').toString('utf16le');
+  assert.equal(opener, exe); assert.equal(options.env.POTS_CREDIT, '1');
+  assert.match(script, /Retrieve\('OMP-Anthropic-API','api'\)[\s\S]*ANTHROPIC_API_KEY = \$k; \$env:OMP_PROFILE = 'api'/);
+});
+
+test('a caller whose shell uses another OMP profile still has its new session found: the folder comes from omp config path', async t => {
+  const w = await creditWorld(t, false), other = path.join(w.base, 'profile-agent');
+  await fs.mkdir(path.join(other, 'sessions'), { recursive: true }); w.agentFolder = other;
+  w.bootstrap = async ({ id, cwd }) => { await fs.writeFile(path.join(other, 'sessions', id + '.jsonl'), JSON.stringify({ type: 'session', version: 3, id, cwd }) + '\n'); return { code: 0, stdout: 'ready', stderr: '' }; };
+  const made = await w.start('docs-fix');
+  assert.equal(made.code, 0, made.err);
 });

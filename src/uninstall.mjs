@@ -78,9 +78,11 @@ export function runWindowsHelper(step,exe,args,{env=process.env,timeout=20000,ma
   });}catch(e){bad('start',`Setup could not start the Windows helper to ${step}.`,`${e&&e.code||'error'}: ${clip(e&&e.message)}`);}
  });
 }
+// The Windows folder's own Windows PowerShell 5.1, never a bare name and never PowerShell 7 (which cannot open the Windows credential store).
+export const powerShellExe=system=>path.join(system,'System32/WindowsPowerShell/v1.0/powershell.exe');
 export function runPowerShell(step,script,{env=process.env,system=env.SystemRoot||env.SYSTEMROOT,timeout=20000,maxBuffer=1048576,exec}={}){
  if(!system)return Promise.reject(new HelperFailure(`Setup could not find the Windows folder it needs to ${step}.`,`${step}: SystemRoot is not set`,'start'));
- const exe=path.join(system,'System32/WindowsPowerShell/v1.0/powershell.exe');
+ const exe=powerShellExe(system);
  // Windows PowerShell 5 must load its own OS modules, not inherited PowerShell 7 modules. This child-only environment change
  // does not alter any ACL policy. Progress output would only add noise to stderr.
  return runWindowsHelper(step,exe,['-NoProfile','-NonInteractive','-Command',"$ProgressPreference='SilentlyContinue';"+script],{env:{...env,PSModulePath:path.join(path.dirname(exe),'Modules')},timeout,maxBuffer,exec});

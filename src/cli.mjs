@@ -9,6 +9,7 @@ import { config, initialize, isStaleLock, planStepText, readJson, Store, plain, 
 import { hasSavedUserTurn, LANE_ERRORS, laneBriefs, laneSessionRunning, lanesStatus, NOT_RUNNING_NOTE, NOT_RUNNING_WARNING, planBusy, readDiagnostic, requireModelProven, startLaneTask, switchModel, unstartedPlans, UNSTARTED_TEXT } from './lane-status.mjs';
 import { ADVISOR_LOOK_MS, advisorNext, advisorStateFor, advisorStep, readAdvisorModel, readAdvisorState, readAdvisorView, readStarterRecord, writeAdvisorState } from './lane-advisor.mjs';
 import { followUpText, newLane, openLaneWindow, starterArgs, defaultRun } from './lane-new.mjs';
+import { appendCreditLog, lastCreditNote, planEnv } from './credit.mjs';
 import { advisorRows, applyFix, checkAdvisor, previewText, ROSTER_MESSAGES } from './advisor-roster.mjs';
 import { validateSavedSession } from './transcript.mjs';
 import { detectHost } from './host.mjs';
@@ -32,7 +33,7 @@ const COMMANDS = 'Pi on the Side! commands:\n' +
   '  pots upgrade     get the newest version\n' +
   '  pots doctor      check wake-ups and OMP\'s advisor list (--fix-advisor to fix it)\n' +
   '  pots status      show what is installed and connected\n' +
-  '  pots lane new <name> --task <file>  start a new lane on a task in its own folder, with your writer model, advisor and lane rules (see docs/lane-starter.md; --dry-run shows what it would do)\n' +
+  '  pots lane new <name> --task <file>  start a new lane on a task in its own folder, with your writer model, advisor and lane rules (see docs/lane-starter.md; --dry-run shows what it would do; --credit-first or --no-credit-first picks whether it uses your API credit first, Windows only)\n' +
   `  ${RESTORE_LINE}\n` +
   '  pots lane close <name>    take a lane that is not running off the list to free a place (its saved session is not touched)\n' +
   '  pots lane close --finished  take every finished lane off the list at once (one lane always stays)\n' +
@@ -426,7 +427,7 @@ async function refreshNode(deps) {
   deps.stderr(again.ok ? (again.text || 'Done.') : `Refreshing it failed, so this start goes on with the current copy. Next: run pots install.${again.text ? ' ' + again.text : ''}`);
 }
 
-async function start(target, confirm, deps, { restore = false, limits: given = [], relist, noUpdate = false } = {}) {
+async function start(target, confirm, deps, { restore = false, limits: given = [], relist, noUpdate = false, laneName } = {}) {
   const root = path.resolve(target);
   if (confirm) await refreshNode(deps);
   if (restore) { await freeForRestore(root, deps); await relist?.(); }
@@ -465,6 +466,8 @@ async function start(target, confirm, deps, { restore = false, limits: given = [
   const argsFor = restoring => ['--no-extensions', '--extension', EXTENSION, ...extra.files.flatMap(file => ['--extension', file]), ...starter, restoring ? '--restore' : '--resume', launch.sessionFile, ...limits];
   const args = argsFor(restore);
   const environment = { OMP_BRIDGE_CONFIG: current.configFile, ...(restore ? { OMP_BRIDGE_RESTORED: '1' } : {}) };
+  // A lane that was started on the API credit is restored on the normal login: no api profile and no key (docs/lane-starter.md, "Use your API credit first").
+  const onCredit = Boolean(restore && laneName && await lastCreditNote(installRoot(deps), laneName) === 'credit available');
   if (!confirm) {
     deps.stdout(JSON.stringify({ started: false, foreground: true, sessionId: settings.sessionId, sessionFile: launch.sessionFile,
       cwd: settings.cwd, executable: launch.executable, extension: EXTENSION, args, environment, host,
@@ -484,6 +487,7 @@ async function start(target, confirm, deps, { restore = false, limits: given = [
   if (extra.files.length) deps.stderr(`Extra OMP extensions added to this lane: ${extra.files.join(', ')}.`);
   for (const note of extra.notes) deps.stderr(note);
   if (!restore || given.length) await writeJson(limitsFile(settings), { version: 1, limits }).catch(() => deps.stderr(LIMITS_NOT_SAVED));
+  if (onCredit) { deps.stderr(`Lane ${laneName} was started on your API credit; it is restored on your normal login.`); await appendCreditLog(installRoot(deps), laneName, 'plan login (restored)'); }
   deps.stderr(restore ? "Continuing the stopped lane in this terminal. Use OMP's own controls to interrupt or exit." : "Starting OMP in this terminal. Use OMP's own controls to interrupt or exit; queue from another terminal.");
   // Automatic recovery queues "continue" the same way `pots queue` does, from this wrapper (never from the lane's OMP, which is refused).
   // The one process that is ever closed is the one started just below, with this lane's session file in its arguments.
@@ -599,7 +603,7 @@ async function start(target, confirm, deps, { restore = false, limits: given = [
   try {
     for (;;) {
       code = await deps.launch({ executable: launch.executable, args: attempt ? argsFor(true) : args, cwd: settings.cwd,
-        env: { ...withoutControllerSecret(process.env), ...environment, ...(attempt ? { OMP_BRIDGE_RESTORED: '1' } : {}) }, onSpawn: (pid, stop) => {
+        env: { ...withoutControllerSecret(onCredit ? planEnv(process.env) : process.env), ...environment, ...(attempt ? { OMP_BRIDGE_RESTORED: '1' } : {}) }, onSpawn: (pid, stop) => {
           watch.setChildPid(pid, Boolean(attempt)); stopChild = stop; currentPid = Number.isSafeInteger(pid) ? pid : undefined;
           if (attempt && Number.isSafeInteger(pid)) {
             const currentAttempt = attempt;
@@ -814,7 +818,7 @@ async function dispatch(argv, deps) {
       deps.stdout(`A new window was opened to continue lane ${name.slice(0, 40)}. Pi on the Side cannot see inside it, so OMP is not confirmed running yet. Next: run pots lane list to check.`);
       return 0;
     }
-    return start(state, true, deps, { restore: true, limits, relist });
+    return start(state, true, deps, { restore: true, limits, relist, laneName: name });
   }
   if (command === 'uninstall') {
     const [root,...flags]=argv.slice(1);if(!root||root.startsWith('--')||flags.some(f=>!['--all','--confirm-offline','--purge','--confirm-purge'].includes(f))||new Set(flags).size!==flags.length)usage();

@@ -1,0 +1,81 @@
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import { readJson } from './control.mjs';
+import { runPowerShell } from './uninstall.mjs';
+
+// Credit-first lanes (docs/lane-starter.md, "Use your API credit first"). The key lives in the Windows credential store and is read only by Windows
+// PowerShell 5.1 (PowerShell 7 cannot open the store): inside the check below and inside the helper that opens the lane window. It never enters Node,
+// a file, a command argument or the log; the lane window's environment is the only place it is set.
+export const CREDIT_RESOURCE = 'OMP-Anthropic-API', CREDIT_USER = 'api', CREDIT_PROFILE = 'api';
+// The words of an empty-credit answer. One constant, so a watcher can use the same one.
+export const CREDIT_EMPTY = /credit balance|balance is too low|billing/i;
+
+// PowerShell that loads the store and reads the key into $k. The two arguments say what to do when the store cannot be opened and when no key is saved.
+export const keyScript = (noVault, noKey) => `try{[void][Windows.Security.Credentials.PasswordVault,Windows.Security.Credentials,ContentType=WindowsRuntime];$v=[Windows.Security.Credentials.PasswordVault]::new()}catch{${noVault}};` +
+  `try{$c=$v.Retrieve('${CREDIT_RESOURCE}','${CREDIT_USER}');$c.RetrievePassword();$k=$c.Password}catch{${noKey}};`;
+// One tiny request. It prints NOVAULT, NOKEY, NOREPLY, or HTTP <status> and the answer's text; never the key. The model comes in an environment variable.
+const CHECK = keyScript("'NOVAULT';exit 0", "'NOKEY';exit 0") +
+  "try{$r=Invoke-WebRequest -Uri 'https://api.anthropic.com/v1/messages' -Method Post -UseBasicParsing -TimeoutSec 20 -ContentType 'application/json' -Headers @{'x-api-key'=$k;'anthropic-version'='2023-06-01'} -Body (@{model=$env:POTS_CREDIT_MODEL;max_tokens=5;messages=@(@{role='user';content='ok'})}|ConvertTo-Json -Depth 5 -Compress);'HTTP '+[int]$r.StatusCode}" +
+  "catch{$s=0;$b='';if($_.Exception.Response){$s=[int]$_.Exception.Response.StatusCode;try{$b=(New-Object IO.StreamReader($_.Exception.Response.GetResponseStream())).ReadToEnd()}catch{}};if($s){'HTTP '+$s+' '+$b}else{'NOREPLY'}}";
+
+// Response text is shown and logged only through here: key-shaped text and header values are removed, one line, ASCII, 200 characters.
+export const redact = text => String(text ?? '').replace(/sk-ant-[A-Za-z0-9_-]+/g, '[redacted]').replace(/(x-api-key|authorization)["']?\s*[:=]\s*["']?(?:Bearer\s+)?[^\s"',}]+/gi, '[redacted]')
+  .replace(/[^\x20-\x7e]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 200);
+
+// The environment of a lane that is not on the credit: no api profile and no key, even when the shell had them.
+export const planEnv = env => { const out = { ...env }; for (const name of Object.keys(out)) if (/^(OMP_PROFILE|ANTHROPIC_API_KEY)$/i.test(name)) delete out[name]; return out; };
+
+// credit.json: { "version": 1, "creditFirst": true }. Missing is off; unreadable is null (the lane starts on the normal login and says so).
+export async function readCreditFirst(root) {
+  try { const value = await readJson(path.join(root, 'lane-starter', 'credit.json'), 4096); return typeof value?.creditFirst === 'boolean' ? value.creditFirst : null; }
+  catch (error) { return error?.code === 'ENOENT' ? false : null; }
+}
+
+// The plain log, one line per lane start: "2026-12-20 10:42 lane-name | credit available". The last line of a lane wins.
+const LOG_LINE = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2} (\S+) \| (.*?)\s*$/;
+const logFile = root => path.join(root, 'credit-log.txt');
+const stamp = date => { const p = n => String(n).padStart(2, '0'); return `${date.getFullYear()}-${p(date.getMonth() + 1)}-${p(date.getDate())} ${p(date.getHours())}:${p(date.getMinutes())}`; };
+export const appendCreditLog = (root, lane, note, date = new Date()) => fs.appendFile(logFile(root), `${stamp(date)} ${lane} | ${note}\n`).then(() => true, () => false);
+export async function lastCreditNote(root, lane) {
+  const lines = (await fs.readFile(logFile(root), 'utf8').catch(() => '')).split(/\r?\n/);
+  for (let i = lines.length - 1; i >= 0; i--) { const row = LOG_LINE.exec(lines[i]); if (row?.[1] === lane) return row[2]; }
+  return null;
+}
+
+// Decides before anything is asked of the network. Returns null when credit-first is not wanted, else { skip } with the reason it cannot be used, or { skip: null }.
+export async function creditPlan({ root, flags, chosen, platform }) {
+  const setting = flags.creditFirst || flags.noCreditFirst ? false : await readCreditFirst(root);
+  if (flags.noCreditFirst || (!flags.creditFirst && setting === false)) return null;
+  const normal = (line, note = null) => ({ skip: { use: false, line: `normal login (${line})`, note } });
+  if (platform !== 'win32') return normal('credit-first is not available on this system');
+  if (setting === null) return normal('the setting in credit.json could not be read');
+  const other = [['writer', chosen.writer], ...(chosen.advisor.mode === 'on' ? [['advisor', chosen.advisor.chosen]] : [])].find(([, model]) => !model.startsWith('anthropic/'));
+  if (other) return normal(`the ${other[0]} model ${other[1]} is not an Anthropic model`, 'plan login (writer or advisor is not an Anthropic model)');
+  return { skip: null };
+}
+
+// One tiny request with the saved key, made by Windows PowerShell 5.1. Three outcomes: use the credit, or fall back to the normal login with a plain line.
+export async function checkCredit({ model, run = runPowerShell, env = process.env }) {
+  const fall = (line, note) => ({ use: false, line: `normal login (${line})`, note });
+  if (!model) return fall('the credit check could not run: no Anthropic model is listed', 'credit check error; plan login (no Anthropic model listed)');
+  let out;
+  try { out = String(await run('check your API credit', CHECK, { env: { ...env, POTS_CREDIT_MODEL: model }, timeout: 30000 })).trim(); }
+  catch { return fall('the credit check could not run because Windows PowerShell 5.1 did not answer', 'credit check error; plan login (PowerShell 5.1 did not answer)'); }
+  if (out === 'NOVAULT') return fall('the Windows credential store could not be opened; run pots credit setup to see why', 'credit store could not be opened; plan login (PowerShell 5.1 problem)');
+  if (out === 'NOKEY') return fall('no API key is saved; run pots credit setup', 'no saved API key; plan login');
+  if (out === 'NOREPLY') return fall('the credit check could not reach Anthropic', 'credit check could not reach Anthropic; plan login');
+  const row = /^HTTP (\d{3})\b\s*([\s\S]*)$/.exec(out);
+  if (!row) return fall('the credit check gave an answer that could not be read', 'credit check error; plan login (unreadable answer)');
+  const [status, body] = [Number(row[1]), row[2]];
+  if (status === 200) return { use: true, line: 'API credit first (credit available)', note: 'credit available' };
+  if (CREDIT_EMPTY.test(body)) return fall('your API credit is empty', `credit empty; plan login (HTTP ${status})`);
+  if (status === 401 || status === 403) return fall('Anthropic did not accept the saved API key', `API key not accepted; plan login (HTTP ${status})`);
+  return fall(`the credit check failed: HTTP ${status}`, `credit check error; plan login (HTTP ${status}: ${redact(body)})`);
+}
+
+// Writes the lane's log line. A credit start whose line cannot be written goes to the normal login, so a restore can never find a credit lane that is not in the log.
+export async function logCredit(root, lane, billing, date) {
+  if (!billing?.note) return billing;
+  const wrote = await appendCreditLog(root, lane, billing.note, date);
+  return wrote || !billing.use ? billing : { use: false, note: null, line: 'normal login (the credit log could not be written)' };
+}

@@ -20,6 +20,7 @@ Without it, you copy each task into the right OMP window yourself, watch the win
 - **One command starts a lane.** `pots lane new <name> --task <file>` makes a folder, starts OMP there on the model you chose, gives it your lane rules and sends the task.
 - **A second model reviews the work.** An advisor model reads each turn and adds notes, and the lane is asked to answer them before it says `LANE-FINISHED`. Pi on the Side asks OMP for this. Live runs confirmed it: the advisor runs, writes notes, and the lane answers them.
 - **A restart does not lose a lane.** `pots lane restore <name>` continues a lane that a restart or crash stopped.
+- **Use your API credit first (optional, Windows).** If your Claude plan includes an API credit, `pots lane new --credit-first` uses that credit first and your normal login when the credit is empty. See [Use your API credit first](docs/lane-starter.md#use-your-api-credit-first-windows).
 
 ## Example: two small projects
 
