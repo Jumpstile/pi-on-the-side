@@ -23,6 +23,7 @@ import { clientLines, CHATGPT_INSTRUCTIONS_CHANGED } from './client-state.mjs';
 import { COMMAND_IN_TASK, isFinishedView, say } from './commands.mjs';
 import { cancelTicket, proveTyping, sendCommand, statusLine, waitForTicket } from './lane-command.mjs';
 import { execFile } from 'node:child_process';
+import { creditCommand } from './credit-setup.mjs';
 
 // The usage line of `lane restore`: part of the usage text, and all that `pots lane restore --help` prints.
 const RESTORE_LINE = 'pots lane restore <name>  continue a lane that a restart or crash stopped, or put a closed lane back and continue it (it keeps the limits the lane was started with; limits typed here replace them; --window opens it in a new window when this shell cannot show OMP itself, such as a hidden or remote one)';
@@ -37,6 +38,7 @@ const COMMANDS = 'Pi on the Side! commands:\n' +
   '  pots lane close <name>    take a lane that is not running off the list to free a place (its saved session is not touched)\n' +
   '  pots lane close --finished  take every finished lane off the list at once (one lane always stays)\n' +
   '  pots lane list   show each lane on the list as running, finished, or stopped by an error (such as a rate limit) with when to try again, what automatic recovery did, and the lanes you can bring back; tell a stopped lane to continue with pots lane retry <name>\n' +
+  '  pots credit setup  guided setup so new lanes can use your API credit first and your normal login when it is empty (also: pots credit status, on, off; see docs/credit-first.md)\n' +
   '  pots lane command <name> "<command>"  send an OMP command such as "/compact" to a lane; it is saved at once and runs in order (--wait shows the result); pots lane command-status <name> [<id>], command-cancel <name> <id> and command-typing <name> on|off|prove --other-model <model> go with it\n' +
   '  pots lane send <name> "<task>"  queue one task into a lane by its name\n' +
   '  pots lane state <name> [<more names>]  show only those lanes: state, model, last plan result, last event time and the advisor (the model it used and whether its notes were answered, once there is a record)\n' +
@@ -684,6 +686,8 @@ async function dispatch(argv, deps) {
       ...(offTheList.length ? ['Off the list, can be brought back with pots lane restore <lane-name>:', `  ${offTheList.join(', ')}`] : [])].join('\n'));
     return 0;
   }
+  // The credit-first helper: `pots credit setup | status | on | off`.
+  if (command === 'credit') return creditCommand(argv.slice(1), deps, () => installRoot(deps));
   // Starts a new lane on a task: a folder, a session, the writer model, the advisor, the rules and the first message.
   if (command === 'lane' && target === 'new') {
     requireNode();

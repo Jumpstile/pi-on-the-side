@@ -124,6 +124,7 @@ Before your first real `pots lane new`, a line is added: `These files are create
 | --- | --- |
 | `<install folder>\lane-starter\settings.json` | The settings below. Created with the defaults on the first real start. You may edit it. |
 | `<install folder>\lane-starter\rules.md` | Your standing lane rules. Created with the default text on the first real start. You may edit it. |
+| `<install folder>\lane-starter\credit.json` | The credit-first on/off setting, kept apart from `settings.json`. Written only by `pots credit setup`, `pots credit on` and `pots credit off` (see [credit-first](credit-first.md)). Missing means off. |
 | `<install folder>\lane-starter\lanes\<session id>\` | One folder per lane started this way: `record.json` (the choices), `rules.md` (the rules the lane was given), `task.md` (a copy of the task), `omp-overlay.yml` (the advisor settings for this lane). Pi on the Side writes these; do not edit them. |
 
 `<install folder>` is shown by `pots status --details` (the line `Install folder:`). A file that exists is never overwritten by Pi on the Side, except that `lanesFolder` is filled in once when it is empty and you give `--folder`.
