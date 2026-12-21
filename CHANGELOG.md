@@ -2,6 +2,7 @@
 
 ## 1.0.22
 
+- Fixed: a lane that was left busy after OMP went idle now frees itself. A turn the bridge could not match to a task (for example one that ended on the Claude usage limit) held queued tasks until someone typed `/bridge enable` in the lane's window, which only a restored lane did by itself. Now every lane lets go of that hold once OMP has stayed idle for 60 seconds, exactly as `/bridge enable` does, and never replays a task that did not complete. `/bridge status` and `pots lane state` say when it happened.
 - Fixed: the advisor follow-up and the automatic "continue" were never queued, because the start wrapper only accepted the launched OMP as the lane's session process, and OMP's session is held by the second OMP it starts. It now also accepts that child process, and still refuses a lock held by any other process.
 - Fixed: the lane watcher saw no lane go busy or idle, so the watch log held only its START line, there was no stall detection or automatic recovery, and an advisor note that arrived after the lane finished was never answered. OMP starts a second OMP process that writes the lane events, and the watcher only accepted events from the first one. It now also accepts events from the process the launched OMP started, and still ignores any other process.
 - Fixed: `pots lane new` no longer lets an advisor answer the one-word call that creates the session, and `pots lane state` no longer says a lane started with the advisor off was answered by OMP's advisor because of that call (also for lanes already started).

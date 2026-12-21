@@ -220,7 +220,7 @@ test('pots lane state for a busy lane says whether OMP is working or has ended i
   assert.match(working, /^alpha: busy; model unknown; last plan busy; last event \S+; turn running, session file last written .*, waiting on tool bash$/);
   await busyLane(w, { snapshot: { idle: true } });
   const ended = (await w.run(['lane', 'state', 'alpha'])).out;
-  assert.match(ended, /; turn ended: OMP is idle but the bridge still shows busy \(session file last written .*\); if this lasts, type \/bridge enable in the lane's window$/);
+  assert.match(ended, /; turn ended: OMP is idle but the bridge still shows busy \(session file last written .*\); the bridge frees it by itself after about a minute, and if this lasts longer, type \/bridge enable in the lane's window$/);
   await fs.writeFile(path.join(w.state, 'control', 'lane-events.jsonl'), JSON.stringify({ version: 1, seq: 2, time: Date.now(), pid: process.pid, sessionId: w.sessionId, event: 'idle', reason: 'native_idle' }) + '\n');
   assert.equal((await w.run(['lane', 'state', 'alpha'])).out.includes('turn '), false, 'an idle lane needs no turn words');
 });

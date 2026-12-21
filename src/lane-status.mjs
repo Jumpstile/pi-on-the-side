@@ -387,6 +387,8 @@ async function laneSummary({ store, lockFile, launch }, connection) {
   // When the OMP running now was restored: its own lock says so (`restored`, written when its bridge opened: control.mjs, Supervisor.open), whether or not a task was running then. A plan that was running then also carries `resumed`, stamped just after; the later time wins.
   // Only the OMP running now counts: its lock, or a receipt stamped at or after that lock. A lock without `restored` (an older version, or a lane that was never restored) says nothing.
   const restoredAt = alive ? Math.max(0, lock.restored === true ? lock.startedAt : 0, ...receipts.filter(row => row.resumed === true && row.updatedAt >= lock.startedAt).map(row => row.updatedAt)) : 0;
+  // When this bridge freed held queued tasks by itself (an idle row with reason hold_released since the OMP running now opened its bridge).
+  const releasedAt = alive ? events.filter(row => row.event === 'idle' && row.reason === 'hold_released' && row.time >= lock.startedAt).at(-1)?.time : undefined;
   const found = alive ? await readRecovery(store.config.root) : null, recovery = found && { ...found, text: recoveryWords(found, Date.now()) }, ownerNeeded = Boolean(found?.ownerNeeded);
   // Commands sent to the lane (see commands.mjs). A failed or timed-out one that is newer than the lane's last idle row needs attention.
   // A model change has its own rule above (model.state and the failed-start row), so it is not counted twice.
@@ -417,7 +419,7 @@ async function laneSummary({ store, lockFile, launch }, connection) {
     ? crypto.createHash('sha256').update(JSON.stringify([1, store.config.sessionId, facts])).digest('hex') : null;
   return { connection, lane: store.config.sessionId, status, lastEventTime: lastEvent?.time ?? null,
     lastPlanId, lastPlanState, ...(lastPlanContinued ? { lastPlanContinued } : {}), ...(lastPlanReason ? { lastPlanReason } : {}), queuedCount, ...(queuedCount > 0 && !alive ? { queuedNote: NOT_RUNNING_NOTE } : {}),
-    needsAttention, eventId, model, ...(commands ? { commands } : {}), ...(notice ? { notice } : {}), ...(recovery ? { recovery } : {}), ...(restoredAt ? { restoredAt } : {}), ...(stopped ? { stopped: true, next: connection === 'default' ? 'Stopped: a task was running and no bridge is running it any more. Next: this lane is not a named connection, so run pots install, then pots status to see its name.' : `Stopped: a task was running and no bridge is running it any more. Next: run pots lane restore ${connection} to continue it.` } : {}), ...(unreadable.length ? { unreadable } : {}) };
+    needsAttention, eventId, model, ...(commands ? { commands } : {}), ...(notice ? { notice } : {}), ...(recovery ? { recovery } : {}), ...(restoredAt ? { restoredAt } : {}), ...(releasedAt ? { releasedAt } : {}), ...(stopped ? { stopped: true, next: connection === 'default' ? 'Stopped: a task was running and no bridge is running it any more. Next: this lane is not a named connection, so run pots install, then pots status to see its name.' : `Stopped: a task was running and no bridge is running it any more. Next: run pots lane restore ${connection} to continue it.` } : {}), ...(unreadable.length ? { unreadable } : {}) };
 }
 // The one event id of a lane whose files cannot be read. The watchdog forgets it once the lane reads normally, so a later failure wakes the coordinator again.
 export const unreadableEventId = lane => UUID.test(lane) ? crypto.createHash('sha256').update(JSON.stringify([1, lane, [['lane-unreadable']]])).digest('hex') : null;
@@ -453,7 +455,7 @@ export async function turnWords(store, sessionFile, now, pid) {
   const wrote = written === null ? '' : `session file last written ${clockWords(written, now)}`;
   const fresh = Boolean(snapshot) && now - snapshot.observedAt < SNAPSHOT_FRESH_MS;
   if (fresh && snapshot.idle === true && snapshot.pendingMessages === false && !snapshot.activeState)
-    return { ended: true, working: false, text: `turn ended: OMP is idle but the bridge still shows busy${wrote ? ` (${wrote})` : ''}; if this lasts, type /bridge enable in the lane's window` };
+    return { ended: true, working: false, text: `turn ended: OMP is idle but the bridge still shows busy${wrote ? ` (${wrote})` : ''}; the bridge frees it by itself after about a minute, and if this lasts longer, type /bridge enable in the lane's window` };
   const waiting = tail?.kind === 'ask' ? 'waiting for your answer to a question' : tail?.kind === 'tool' && tail.tool ? `waiting on tool ${tail.tool}` : '';
   return { ended: false, working: fresh && snapshot.idle === false && Number.isSafeInteger(pid) && snapshot.pid === pid, text: ['turn running', wrote, waiting].filter(Boolean).join(', ') };
 }
@@ -530,10 +532,12 @@ export async function laneBriefs(connections, names) {
     // OMP is idle when the lane shows idle, or shows busy while its turn has ended (the bridge is holding it). A lane with a notice of its own (stopped, question, not responding) keeps its words.
     const waiting = lock && !row.notice && (row.status === 'idle' || turn?.ended) ? await waitingWords(sessionFile, lock.startedAt, now).catch(() => undefined) : undefined;
     const restored = row.restoredAt ? `restored at ${clockWords(row.restoredAt, now)}${turn?.working ? ', working again' : ''}` : undefined;
+    const released = row.releasedAt ? `queued tasks were held after a turn the bridge could not match; it freed them itself at ${clockWords(row.releasedAt, now)}` : undefined;
     return { lane: name, state, model: row.model.actual, lastPlan: row.lastPlanState ? (row.lastPlanContinued ? 'not confirmed' : row.lastPlanState) + (row.lastPlanReason ? ` (${row.lastPlanReason})` : '') : 'none',
       lastEvent: row.lastEventTime ? new Date(row.lastEventTime).toISOString() : null,
       ...(waiting ? { waiting } : {}),
       ...(restored ? { restored } : {}),
+      ...(released ? { released } : {}),
       ...(turn ? { turn: turn.text } : {}),
       ...(advisor ? { advisor } : {}) };
   }));

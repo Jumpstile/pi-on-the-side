@@ -1077,7 +1077,7 @@ export class LocalTrace {
 export const LANE_EVENTS = Object.freeze(['idle', 'busy', 'plan_done', 'model_switched', 'model_mismatch', 'start_failed']);
 const LANE_EVENT_SET = new Set(LANE_EVENTS);
 const LANE_PLAN_STATES = new Set(['completed', 'failed', 'aborted', 'expired', 'malformed']);
-const LANE_REASONS = new Set([...TRACE_REASONS, 'restart', 'native_idle', 'native_busy', 'pending_messages', 'plan_active', 'model_unverified', 'prompt_not_delivered', 'bridge_stopped']);
+const LANE_REASONS = new Set([...TRACE_REASONS, 'restart', 'native_idle', 'native_busy', 'pending_messages', 'plan_active', 'hold_released', 'model_unverified', 'prompt_not_delivered', 'bridge_stopped']);
 // A writer releases its guard by removing exactly the file it wrote (inode, creation time and the words it wrote into it). A file made since (a writer that was frozen past GUARD_HELD_MS can find its guard taken over), or one with other words in it, is never touched.
 // When something holds the file at that moment (a scanner, say), the process remembers it and tries again at the next write to that same lane's log, or from a short timer of its own when nothing writes again, so the guard does not block every writer of the log until this process ends.
 const leftGuards = new Map();

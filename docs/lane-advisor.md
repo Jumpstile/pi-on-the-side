@@ -53,6 +53,7 @@ The parts of the line:
 | `model ...` | The lane's own model, or `unknown` | `model unknown` |
 | `last plan ...` | Result of the last task, or `none` | `last plan completed` |
 | `restored at ...` | The lane was restored, whether or not a task was running (`, working again` is added when OMP itself says it is working) | `restored at 7:58 pm` |
+| `queued tasks were held ...` | Only after the bridge freed queued tasks by itself that an OMP turn it could not match had held, and when | `queued tasks were held after a turn the bridge could not match; it freed them itself at 7:09 am` |
 | `last event ...` | Time of the last change, or `none` | `last event none` |
 | `advisor ...` | The advisor, in the words below | `advisor test/advisor-a` |
 

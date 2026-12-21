@@ -16,7 +16,7 @@ const until = async (check, what, ms = 4000) => {
   for (const end = Date.now() + ms; Date.now() < end; await wait(10)) { const value = await check(); if (value) return value; }
   assert.fail('timed out waiting for ' + what);
 };
-async function lane(t, { restored, quietMs = 200, prepare } = {}) {
+async function lane(t, { restored, quietMs = 200, prepare, hooks } = {}) {
   const base = await fs.mkdtemp(path.join(os.tmpdir(), 'pots-restore-hold-'));
   const cwd = path.join(base, 'work'); await fs.mkdir(cwd);
   const root = path.join(base, 'state'); await initialize(root);
@@ -29,12 +29,12 @@ async function lane(t, { restored, quietMs = 200, prepare } = {}) {
   if (restored) process.env.OMP_BRIDGE_RESTORED = '1'; else delete process.env.OMP_BRIDGE_RESTORED;
   const store = new Store(settings);
   await prepare?.(store);
-  const handlers = new Map(), sent = []; let timer, idle = true;
-  const pi = { on: (name, fn) => handlers.set(name, fn), registerCommand: () => {},
+  const handlers = new Map(), commands = new Map(), notes = [], sent = []; let timer, idle = true, pending = false;
+  const pi = { on: (name, fn) => handlers.set(name, fn), registerCommand: (name, spec) => commands.set(name, spec),
     sendUserMessage: async text => { sent.push(text); await fs.appendFile(sessionFile, JSON.stringify({ type: 'message', message: { role: 'user', content: text } }) + '\n'); } };
-  const ctx = { agent: { kind: 'main' }, cwd, ui: { notify: () => {} }, sessionManager: { getSessionId: () => sessionId, getSessionFile: () => sessionFile },
-    isIdle: () => idle, hasPendingMessages: () => false, setInterval: fn => (timer = fn, 1), clearTimer: () => { timer = undefined; } };
-  createBridge(async () => 'omp/18.13.1', { restoredQuietMs: quietMs })(pi);
+  const ctx = { agent: { kind: 'main' }, cwd, ui: { notify: text => notes.push(text) }, sessionManager: { getSessionId: () => sessionId, getSessionFile: () => sessionFile },
+    isIdle: () => idle, hasPendingMessages: () => pending, setInterval: fn => (timer = fn, 1), clearTimer: () => { timer = undefined; } };
+  createBridge(async () => 'omp/18.13.1', { restoredQuietMs: quietMs, ...hooks })(pi);
   await handlers.get('session_start')({}, ctx);
   t.after(async () => {
     try { await handlers.get('session_shutdown')?.(); } finally {
@@ -42,7 +42,7 @@ async function lane(t, { restored, quietMs = 200, prepare } = {}) {
       await fs.rm(base, { recursive: true, force: true });
     }
   });
-  return { store, handlers, sent, root, sessionFile, tick: () => timer?.(), setIdle: value => { idle = value; },
+  return { store, handlers, sent, notes, status: () => commands.get('bridge').handler('status', ctx), setPending: value => { pending = value; }, root, sessionFile, tick: () => timer?.(), setIdle: value => { idle = value; },
     rows: async () => (await readLaneEvents(root, sessionId)).filter(row => row.event === 'idle' || row.event === 'busy').map(row => row.event) };
 }
 const plan = () => ({ version: 1, id: crypto.randomUUID(), sessionId, expiresAt: Date.now() + 60000, steps: [{ prompt: 'Disposable restored-lane fixture task.', continueAfterEnd: false }] });
@@ -85,13 +85,48 @@ test('a restored lane that OMP keeps busy is never let go: the quiet time starts
   assert.equal(h.sent.length, 0);
 });
 
-test('a lane that was not restored keeps the hold an unmatched turn left, however long OMP is idle (only /bridge enable lets it go)', async t => {
-  const h = await lane(t, { restored: false });
-  await continuedTurn(h, 'open');
+// The real stuck case: a turn that ends on the Claude usage limit matches no plan, so the bridge holds queued tasks; once OMP is idle again nothing but the quiet time may free them.
+const usageLimitTurn = async h => {
+  h.setIdle(false); h.handlers.get('agent_start')({}); h.tick();
+  await until(async () => (await h.rows()).at(-1) === 'busy', 'the lane to show busy');
+  const message = { role: 'assistant', timestamp: 1700001000000, provider: 'synthetic', model: 'fixture', stopReason: 'error', errorMessage: 'usage limit reached', content: [] };
+  h.handlers.get('agent_end')({ messages: [{ role: 'user', content: 'old task text' }, message], willContinue: false });
+  h.setIdle(true);
+};
+test('a lane that was not restored and whose turn ended on a usage limit frees its queued tasks by itself once OMP has been idle, says so, and replays nothing', async t => {
+  const old = plan(), saved = { version: 1, id: old.id, sessionId, state: 'submitted', nextStep: 0, updatedAt: Date.now(), outcomes: [], taskSuccess: 'unverified', automaticReplay: false };
+  const h = await lane(t, { restored: false, quietMs: 800, prepare: async store => { await store.enqueue(old); await store.save(saved); } });
+  await usageLimitTurn(h);
+  const queued = plan(); queued.steps[0].prompt = 'Disposable fresh queued task.'; await h.store.enqueue(queued);
+  h.tick(); await wait(50); h.tick();
+  assert.equal(h.sent.length, 0, 'held while OMP has only just gone idle');
+  await h.status(); assert.match(h.notes.at(-1), /on hold after an OMP turn.*start by themselves once OMP has been idle/);
+  assert.doesNotMatch(h.notes.at(-1), /freed them by itself/);
+  await wait(850);
+  await until(async () => { h.tick(); return h.sent.length === 1; }, 'the queued task to start', 12000); // a plan that did not complete settles for 5 s first
+  assert.match(h.sent[0], /Disposable fresh queued task\./, 'only the new task is sent');
+  assert.equal((await h.store.receipt(old.id)).state, 'failed', 'the task that did not complete stays failed');
+  await wait(300); h.tick();
+  assert.equal(h.sent.length, 1, 'nothing is sent again');
+  await h.status(); assert.match(h.notes.at(-1), /the bridge freed them by itself at .* after OMP stayed idle/);
+  const rows = [{ name: 'alpha', loaded: { store: h.store, lockFile: path.join(h.root, `supervisor-${sessionId}.lock`), launch: { sessionFile: h.sessionFile }, settings: { root: h.root } } }];
+  const [brief] = await laneBriefs(rows, ['alpha']);
+  assert.match(brief.released, /^queued tasks were held after a turn the bridge could not match; it freed them itself at /);
+});
+
+test('a hold is not let go while OMP runs a turn or has pending messages, however long the lane waits; the quiet time starts over', async t => {
+  const h = await lane(t, { restored: false, quietMs: 300 });
+  await usageLimitTurn(h);
   const queued = plan(); await h.store.enqueue(queued);
-  await wait(600); h.tick(); await wait(50); h.tick();
-  assert.equal(h.sent.length, 0);
+  h.setPending(true); h.tick(); await wait(400); h.tick();
+  assert.equal(h.sent.length, 0, 'pending messages keep the hold');
+  h.setPending(false); h.setIdle(false); h.tick(); await wait(400); h.tick();
+  assert.equal(h.sent.length, 0, 'a running turn keeps the hold');
+  h.setIdle(true); h.tick(); await wait(150); h.tick();
+  assert.equal(h.sent.length, 0, 'the quiet time counts from when OMP last went idle');
   assert.equal((await h.rows()).at(-1), 'busy');
+  await wait(250);
+  await until(async () => { h.tick(); return h.sent.length === 1; }, 'the queued task to start after the quiet time');
 });
 
 test('a plan that was running when the restored bridge opened is failed (restart) and says it was resumed; without a restore it carries no such note', async t => {
@@ -119,3 +154,19 @@ for (const restored of [true, false]) {
     } else assert.deepEqual([brief.restored, status.restoredAt], [undefined, undefined]);
   });
 }
+test('a hold is not let go while a bridge task is still in flight, even after OMP is idle for longer than the quiet time; it is let go after the task has ended, and nothing is sent', async t => {
+  let open; const gate = new Promise(resolve => { open = resolve; }); let reached = false;
+  const h = await lane(t, { restored: false, quietMs: 300, hooks: { beforeSubmissionFence: async () => { reached = true; await gate; } } });
+  t.after(() => open());
+  const queued = plan(); await h.store.enqueue(queued);
+  await until(async () => { h.tick(); return reached; }, 'the task to be in flight');
+  // OMP starts a turn before the bridge has submitted its own: the bridge cannot match it, so it holds.
+  h.setIdle(false); h.handlers.get('agent_start')({}); h.tick(); h.setIdle(true); h.tick();
+  await h.status(); assert.match(h.notes.at(-1), /on hold after an OMP turn/);
+  await wait(700); h.tick();
+  await h.status(); assert.match(h.notes.at(-1), /on hold after an OMP turn/, 'still held: more than twice the quiet time has passed, but the task is in flight');
+  assert.doesNotMatch(h.notes.at(-1), /freed them by itself/);
+  await until(async () => { h.tick(); return (await h.rows()).at(-1) === 'idle'; }, 'the hold to be let go once nothing is in flight', 8000);
+  await h.status(); assert.match(h.notes.at(-1), /freed them by itself/);
+  assert.equal(h.sent.length, 0, 'nothing was sent or replayed');
+});

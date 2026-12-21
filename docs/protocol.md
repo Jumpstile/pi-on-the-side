@@ -153,7 +153,7 @@ Row (protocol version 1; only these keys, only these vocabularies, no task text,
 | `event` | `idle`, `busy`, `plan_done`, `model_switched`, `model_mismatch` or `start_failed` |
 | `planId` | Present on plan events; on `busy` it is the active bridge plan when one exists; absent on `idle` |
 | `state` | `plan_done`: `completed`, `failed`, `aborted`, `expired` or `malformed` |
-| `reason` | Fixed vocabulary: the receipt reason for plan events (for example `all_planned_submissions_ended_success_unverified`, `message_not_confirmed_in_transcript`, `restart`, `end_not_matched_to_message`, `malformed_end`); `native_idle`, `native_busy`, `pending_messages`, `plan_active`, `bridge_stopped` for lane edges; `model_unverified` or `prompt_not_delivered` for `start_failed`; anything else is written as `other` |
+| `reason` | Fixed vocabulary: the receipt reason for plan events (for example `all_planned_submissions_ended_success_unverified`, `message_not_confirmed_in_transcript`, `restart`, `end_not_matched_to_message`, `malformed_end`); `native_idle`, `native_busy`, `pending_messages`, `plan_active`, `hold_released`, `bridge_stopped` for lane edges; `model_unverified` or `prompt_not_delivered` for `start_failed`; anything else is written as `other` |
 | `dropped` | Count of records dropped before this one, when nonzero |
 | `requested`, `model` | Model events only: the caller's model name and the `provider/id` OMP reports running. Names only, as OMP lists them; never free text |
 
@@ -161,6 +161,7 @@ Events:
 
 - `idle` — the lane is ready for the next plan: native OMP idle, no pending messages, and no active bridge plan. Edge-triggered; sampled every 2 s (and once at enable) independent of the supervisor lane, so it is written within about 2 s of the change.
 - `idle` with `reason` `bridge_stopped` — the bridge was turned off (or stopped itself on an error) while the lane was last reported `busy`; nothing samples the lane any more, so this closing edge keeps the watcher from staying `busy`.
+- `idle` with `reason` `hold_released` — held queued tasks (left by an OMP turn the bridge could not match) were let go by the bridge itself after OMP stayed idle for 60 seconds, as `/bridge enable` would.
 - `busy` — the lane stopped being ready. `reason` is `native_busy`, `pending_messages` or `plan_active` (a bridge plan is in flight while native OMP appears idle).
 - `plan_done` — a plan reached `completed`, `aborted` or `expired`, written when its receipt is saved. `completed` means every planned submission was admitted and ended; it never asserts that the work succeeded.
 - `plan_done` with state `failed` or `malformed` — a plan that did not complete (reason says why, for example `end_not_matched_to_message` or `malformed_end`); `bridge_lanes_status` lists it as finished and needing attention. Rows written by older versions as `plan_unknown` / `unknown` read as `plan_done` / `failed`.
