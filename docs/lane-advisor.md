@@ -81,6 +81,17 @@ Which advisor OMP runs is set in OMP, not here. In OMP, `advisor:` in `config.ym
 
 `pots doctor` checks OMP's own advisor list and says when an entry there pins a model, and `pots doctor --fix-advisor` can remove that one line for you (see below).
 
+## What else the advisor record holds
+
+The file OMP writes for the advisor (`__advisor.<name>.jsonl`, next to the lane's session) keeps more than the model. For each answer it also records how many tokens the answer used (input, output and cache read) and OMP's own price estimate in dollars. The notes the advisor sends to the lane are recorded as calls to a tool named `advise`, each with a severity: `blocker`, `concern` or `nit`.
+
+`pots lane state` reads none of this. It still reads only the role, the provider, the model and the time. If you read these files yourself, for example to compare advisor models over many lanes, two things matter:
+
+- The price is OMP's list price, not an invoice. On a flat plan it shows how much was used, not what you paid.
+- The `<name>` in the file name is a label from OMP's advisor roster, not the model. A file called `__advisor.haiku-advisor.jsonl` can hold answers from another model. The model is written in each answer, so read it from there.
+
+(This comes from saved advisor records on one PC with OMP 19.8.6. Another OMP version can use other field names.)
+
 ## Letting your advisor choice apply: pots doctor --fix-advisor
 
 OMP can keep a list of named advisors in a file called `WATCHDOG.yml` in its agent folder. An advisor in that list that is turned on and has its own `model:` line always uses that model. OMP's advisor setting is then not used, and neither is the advisor you choose with `pots lane new --advisor`. (Read from how OMP 19.4.9 works; not yet confirmed by a test run.)
