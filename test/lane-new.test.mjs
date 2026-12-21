@@ -117,6 +117,22 @@ test('a taken name, an existing folder, a task that cannot be read and a ROMS fo
   assert.deepEqual([await w.tree(w.base), await w.registryBytes()], before, 'folders, files and the lane list are exactly as they were');
 });
 
+test('a lane name over 32 characters, with capitals, or not starting with a letter is refused with the rule, and nothing is written or asked of OMP', async t => {
+  const w = await world(t);
+  const before = [await w.tree(w.base), await w.registryBytes()], callsBefore = w.calls.length;
+  for (const bad of ['a'.repeat(33), 'Docs-Fix', '1docs-fix', 'docs_fix']) {
+    const result = await w.run([bad, '--task', w.task, '--folder', w.lanes]);
+    assert.equal(result.code, 1, bad);
+    assert.match(result.err, /at most 32 characters/, bad);
+    assert.match(result.err, /Nothing was changed\./, bad);
+  }
+  assert.deepEqual([await w.tree(w.base), await w.registryBytes()], before);
+  assert.equal(w.calls.length, callsBefore, 'OMP was not called');
+  // 32 characters passes the name check (it stops later, at the missing lanes folder, not at the name).
+  const ok = await w.run(['a'.repeat(32), '--task', w.task]);
+  assert.doesNotMatch(ok.err, /at most 32 characters/);
+});
+
 test('when OMP saves no session, no text from OMP is shown, nothing is bound, and the message says what stays and how to start again', async t => {
   const w = await world(t), before = await w.registryBytes(), work = path.join(w.lanes, 'docs-fix'), args = ['docs-fix', '--task', w.task, '--folder', w.lanes];
   w.failSession = true;
