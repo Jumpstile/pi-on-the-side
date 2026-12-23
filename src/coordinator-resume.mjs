@@ -102,6 +102,9 @@ async function launchResumeClient({ command, args, prompt, cwd, env }, spawnChil
   });
 }
 const connections = async (config, now) => (await loadConnections(await readConnections(config.connectionsFolder), () => now)).rows;
+// A clock set back a little (time sync) leaves a stored launch time slightly ahead of now: that counts as now. A time further ahead is refused.
+// Same value as CLOCK_DRIFT_MS in coordinator-heartbeat.mjs (not exported there).
+const CLOCK_DRIFT_MS = 300000;
 function validateState(value, now) {
   const legacy = value?.version === 1;
   if (!value || ![1,2].includes(value.version) ||
@@ -109,8 +112,8 @@ function validateState(value, now) {
       !Array.isArray(value.global) || !value.lanes || typeof value.lanes !== 'object' || Array.isArray(value.lanes) ||
       Object.keys(value.lanes).length > 64) fail();
   const times = (list, max) => {
-    if (!Array.isArray(list) || list.length > max || list.some(time => !Number.isSafeInteger(time) || time < 0 || time > now)) fail();
-    return list.filter(time => now - time < RESUME_LIMITS.windowMs).sort((a,b) => a-b);
+    if (!Array.isArray(list) || list.length > max || list.some(time => !Number.isSafeInteger(time) || time < 0 || time > now + CLOCK_DRIFT_MS)) fail();
+    return list.map(time => Math.min(time, now)).filter(time => now - time < RESUME_LIMITS.windowMs).sort((a,b) => a-b);
   };
   const lanes = Object.create(null), events = Object.create(null);
   for (const [key, list] of Object.entries(value.lanes)) {
@@ -368,6 +371,8 @@ export async function createResumeWatchdog(configFile, dependencies = {}) {
     if (JSON.stringify(await readJson(configFile)) !== JSON.stringify(original)) return suppress('config-changed');
     if (!dryRun && await deps.elevated()) return suppress('elevated');
     for (const row of rows) if (await deps.heartbeat(row.loaded.settings.root, deps.now())) return suppress('heartbeat');
+    // A dry run only reports what it would do: it reserves no budget and marks no event handled, so a later real tick still wakes the lane.
+    if (dryRun) return log('dry-run', 'launch', now, client, eligible.length);
     state.global.push(now);
     for (const key of new Set(eligible.map(row => row.key))) (state.lanes[key] ||= []).push(now);
     // Reserve only eligible lane events; the prompt's event allowlist prevents
@@ -383,9 +388,8 @@ export async function createResumeWatchdog(configFile, dependencies = {}) {
     // Recheck after both writes; a suppressed attempt conservatively keeps quota.
     if (JSON.stringify(await readJson(configFile)) !== JSON.stringify(original)) return suppress('config-changed');
     if (JSON.stringify(await readJson(stateFile)) !== JSON.stringify(state)) fail();
-    if (!dryRun && await deps.elevated()) return suppress('elevated');
+    if (await deps.elevated()) return suppress('elevated');
     for (const row of rows) if (await deps.heartbeat(row.loaded.settings.root, deps.now())) return suppress('heartbeat');
-    if (dryRun) return log('dry-run', 'launch', now, client, eligible.length);
     try {
       await deps.launch({ command: resolved.executable, args: [...resolved.prefix, ...args], prompt,
         cwd: config.cwd, env: sanitizedResumeEnvironment(deps.env) });

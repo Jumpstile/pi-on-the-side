@@ -82,7 +82,13 @@ async function lane(t, { behaviour = 'switch', facade = true, listError = false 
   });
   adapter.createBridge(async () => 'omp/18.7.0', { modelProof: { attempts: 4, delayMs: 5 } })(pi);
   await handlers.get('session_start')({}, ctx);
-  await waitFor(async () => (await readJsonFile(path.join(root, 'control', 'dispatch-diagnostic.json'))).lastTickFinishedAt !== null, 'initial wake finished');
+  // As OMP's 2 s interval would (this fake timer never fires): one lost best-effort status write must not strand the wait.
+  // Only a wake that wrote a snapshot is ticked again, so a startup that never wakes still fails.
+  let nextTick = Date.now() + 2000;
+  await waitFor(async () => {
+    if ((await readJsonFile(path.join(root, 'control', 'dispatch-diagnostic.json'))).lastTickFinishedAt !== null) return true;
+    if (Date.now() >= nextTick) { nextTick += 2000; timer?.(); }
+  }, 'initial wake finished');
   const store = new Store(settings);
   const loaded = { store, lockFile: path.join(root, `supervisor-${sessionId}.lock`) };
   const ask = async text => {

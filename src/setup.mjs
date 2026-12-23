@@ -11,6 +11,8 @@ export const MESSAGES = Object.freeze({
   host: 'unrecognized OMP executable or version response',
   node: 'unsupported Node.js; requires 22+',
   incomplete: 'not a complete bridge setup folder',
+  busy: 'Another program is using a Pi on the Side setup file, so it could not be read. Nothing was changed. Next: wait a moment, then try again.',
+  denied: 'Windows did not allow Pi on the Side to read a setup file. Nothing was changed. Next: check that your account can open the file and that no other program is holding it, then try again.',
   mismatch: 'existing bridge setup does not match this session or OMP',
   otherCopy: 'this session is already connected through another saved copy of its file, so this copy was left out',
   otherOmp: 'this session was connected with a different OMP program than the one installed now',
@@ -129,6 +131,8 @@ export async function loadSetup(root, now = Date.now) {
     launch = launchRecord(await readJson(path.join(root, 'launch.json')));
   } catch (error) {
     if (error?.message === 'Muse is no longer supported; choose Claude, ChatGPT, or both.') fail(error.message);
+    if (error?.code === 'EBUSY') fail(MESSAGES.busy);
+    if (error?.code === 'EPERM' || error?.code === 'EACCES') fail(MESSAGES.denied);
     fail(MESSAGES.incomplete);
   }
   if (!same(settings.root, root) || (locks.length && locks[0] !== lockName(settings.sessionId))) fail(MESSAGES.incomplete);

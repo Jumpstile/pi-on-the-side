@@ -2,20 +2,23 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import os from 'node:os';
-import {claudeLocations,claudeCommand,windowsTasks,MAX_BYTES} from './clients.mjs';
+import {claudeLocations,windowsTasks,parseJson,MAX_BYTES} from './clients.mjs';
 import {isKeptLock,isStaleLock,same,writeJson} from './control.mjs';
 import {execFile} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
+import {isDeepStrictEqual} from 'node:util';
+import readline from 'node:readline/promises';
 
 // Standalone by design: Installed apps and the CLI call this same routine.
 // Its private ownership record never authorizes deleting referenced projects,
-// OMP/Node, host configuration, or an unrecorded filesystem neighbour.
+// OMP/Node, host configuration beyond Pi on the Side's own entry in it, or an
+// unrecorded filesystem neighbour.
 const DAMAGED='The uninstall list in the install folder is damaged (the PC may have lost power while it was saved). Next: run pots install to repair it, then run pots uninstall again.';
 const BROKEN_RUNTIME='A program folder inside the install folder (under runtime) is damaged: its files are missing, so Pi on the Side cannot tell what is safe to remove. Next: move that folder out of the install folder yourself (it is the one with the missing files), then run the same command again.';
 export const REVIEW='private permissions require local review';
 // The plain words for REVIEW, shown by `pots install` and `pots uninstall` (`command` is the one the person ran).
 export const reviewText=command=>`${command} stopped because a file or folder in the install folder is not private to you, or it is a link, and it does not follow links. Next: if you made a link inside the install folder, delete the link itself (not the folder it points to), then run ${command} again. If you did not, send the Details to support.\nDetails: ${REVIEW}`;
-export const UNINSTALL_ERRORS=["uninstall refused: linked or foreign path","uninstall refused: invalid installation root","uninstall refused: oversized ownership record","uninstall refused: inventory limit","private permission setup failed",REVIEW,"private recovery verification failed; moved files retained for local recovery","uninstall refused: host entry remains","uninstall refused: native host removal failed","uninstall refused: installation ownership missing","uninstall refused: host registration ownership unavailable","uninstall refused: foreign registry entry","uninstall refused: unverified install file","uninstall registration failed; setup retained, rerun setup to repair","uninstall refused: invalid release ownership",BROKEN_RUNTIME,"uninstall requires Windows","uninstall refused: process ownership unavailable","uninstall refused: unverified recovery archive",DAMAGED,"uninstall usage: <installation-root> [--all] [--confirm-offline] [--purge --confirm-purge]"];
+export const UNINSTALL_ERRORS=["uninstall refused: linked or foreign path","uninstall refused: invalid installation root","uninstall refused: oversized ownership record","uninstall refused: inventory limit","private permission setup failed",REVIEW,"private recovery verification failed; moved files retained for local recovery","uninstall refused: installation ownership missing","uninstall refused: host registration ownership unavailable","uninstall refused: foreign registry entry","uninstall refused: unverified install file","uninstall registration failed; setup retained, rerun setup to repair","uninstall refused: invalid release ownership",BROKEN_RUNTIME,"uninstall requires Windows","uninstall refused: process ownership unavailable","uninstall refused: unverified recovery archive",DAMAGED,"uninstall usage: <installation-root> [--all] [--confirm-offline] [--keep-settings | --remove-settings]"];
 const MARKER={version:1,type:'omp-session-bridge-local'};
 const ICON='pots.ico', RECORD='uninstall-record.json', RECORD_MAX=1048576, HELPER='uninstall.mjs';
 export const HELPER_FILES=Object.freeze([HELPER,'clients.mjs','control.mjs','commands.mjs',ICON]);
@@ -29,8 +32,8 @@ const lockFolder=`watchdog\\.lock(\\.(new|dead)-${uuid})?`,lockPattern=new RegEx
 // Written with temp + rename (writeJson): a cut-off write leaves `<name>.<uuid>.tmp`.
 const tmp=`\\.${uuid}\\.tmp`;
 // Appended to, renamed or written in place: never a temp name.
-const plainData=`pots\\.log(\\.1)?|connections/connections\\.json\\.bak[1-5]|coordinator-resume/handoff\\.md|coordinator-resume/control/(${lockFolder}/owner\\.json|disabled|wakeups-off|wakeups-on|launches\\.jsonl(\\.1|\\.tmp)?)|backups/\\d{8}T\\d{6}Z(-[0-9a-f]{6})?/[A-Za-z0-9][A-Za-z0-9._-]*|sessions/${uuid}/control/(bridge-trace\\.jsonl(\\.[12])?|lane-events\\.jsonl(\\.1)?|lane-watch\\.log(\\.1)?)`;
-const jsonData=`coordinator-resume/control/state\\.json|credentials/controller\\.json|lane-starter/(settings\\.json|rules\\.md|lanes/${uuid}/(record\\.json|rules\\.md|task\\.md|omp-overlay\\.yml))|connections/connections\\.json|sessions/${uuid}/(config\\.json|launch\\.json|controller-${uuid}\\.json|(plans|receipts)/${uuid}\\.json|control/(${uuid}(\\.review)?\\.json|coordinator-active\\.json|dispatch-diagnostic\\.json|command-${uuid}(\\.receipt)?\\.json|(lane-watch(-state|-cursor|-recovery)?|lane-limits|lane-advisor)\\.json))`;
+const plainData=`pots\\.log(\\.1)?|credit-log\\.txt|connections/connections\\.json\\.bak[1-5]|coordinator-resume/handoff\\.md|coordinator-resume/control/(${lockFolder}/owner\\.json|disabled|wakeups-off|wakeups-on|launches\\.jsonl(\\.1|\\.tmp)?)|backups/\\d{8}T\\d{6}Z(-[0-9a-f]{6})?/[A-Za-z0-9][A-Za-z0-9._-]*|sessions/${uuid}/control/(bridge-trace\\.jsonl(\\.[12])?|lane-events\\.jsonl(\\.1)?|lane-watch\\.log(\\.1)?)`;
+const jsonData=`coordinator-resume/control/state\\.json|credentials/controller\\.json|lane-starter/(settings\\.json|rules\\.md|credit\\.json|lanes/${uuid}/(record\\.json|rules\\.md|task\\.md|omp-overlay\\.yml))|connections/connections\\.json|sessions/${uuid}/(config\\.json|launch\\.json|controller-${uuid}\\.json|(plans|receipts)/${uuid}\\.json|control/(${uuid}(\\.review)?\\.json|coordinator-active\\.json|dispatch-diagnostic\\.json|command-${uuid}(\\.receipt)?\\.json|(lane-watch(-state|-cursor|-recovery)?|lane-limits|lane-advisor)\\.json))`;
 // Staging folders of an interrupted update hold copies of release files only.
 const stagedFile=`(release\\.json|NOTICE\\.md|SECURITY\\.md|package\\.json|(bin|src)/[A-Za-z0-9][A-Za-z0-9._-]*\\.mjs|extension/[A-Za-z0-9][A-Za-z0-9._-]*\\.(mjs|ts))`;
 const dataPattern=new RegExp(`^(${plainData}|(${jsonData})(${tmp})?|(coordinator-resume/(config\\.json|resume-prompt\\.txt|claude-cloud-task\\.txt|chatgpt-cloud-task\\.txt|Disable-Resume\\.cmd|Run-Resume\\.vbs|ownership\\.json)|local-setup\\.json|uninstall-record\\.json|runtime/(managed-[0-9a-f-]+|current)/current\\.json|launchers/[a-z][a-z0-9-]{0,63}/launch-settings\\.json)${tmp}|launchers/[a-z][a-z0-9-]{0,63}/(Start-OMP\\.ps1|launch-settings\\.json)\\.[0-9a-f]{8}\\.tmp|runtime/(managed-[0-9a-f-]+|current)/staging/${uuid}/${stagedFile})$`);
@@ -91,7 +94,8 @@ const psRun=(script,env={},timeout=20000,step='show a Windows window',options={}
 const answer=(step,out)=>{try{return JSON.parse(out);}catch{throw new HelperFailure(`Windows gave an answer Setup could not read when it tried to ${step}.`,`${step}: not valid JSON: ${clip(out)}`,'script');}};
 const registryBase='HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\';
 export function windowsRegistry({exec}={}){const run=(script,env,timeout,step)=>psRun(script,env,timeout,step,{exec});return {
- async read(id){const step='look up this install in Installed apps';return answer(step,await run("$ErrorActionPreference='Stop';$p=$env:PI_UNINSTALL_KEY;if(Test-Path -LiteralPath $p){$v=Get-ItemProperty -LiteralPath $p;@{root=$v.PiOwnedRoot;command=$v.UninstallString;name=$v.DisplayName}|ConvertTo-Json -Compress}else{'null'}",{PI_UNINSTALL_KEY:registryBase+id},20000,step));},
+ // Every value Setup writes is returned, so an uninstall that has to stop can write the same entry back.
+ async read(id){const step='look up this install in Installed apps';return answer(step,await run("$ErrorActionPreference='Stop';$p=$env:PI_UNINSTALL_KEY;if(Test-Path -LiteralPath $p){$v=Get-ItemProperty -LiteralPath $p;@{root=$v.PiOwnedRoot;command=$v.UninstallString;name=$v.DisplayName;version=$v.DisplayVersion;publisher=$v.Publisher;location=$v.InstallLocation;icon=$v.DisplayIcon}|ConvertTo-Json -Compress}else{'null'}",{PI_UNINSTALL_KEY:registryBase+id},20000,step));},
  async list(){const step='list the installs in Installed apps';return answer(step,await run("$ErrorActionPreference='Stop';@{roots=@(Get-ChildItem -LiteralPath $env:PI_UNINSTALL_BASE -ErrorAction SilentlyContinue|Where-Object{$_.PSChildName -like 'PiOnTheSide-*'}|ForEach-Object{(Get-ItemProperty -LiteralPath $_.PSPath).PiOwnedRoot})}|ConvertTo-Json -Compress",{PI_UNINSTALL_BASE:registryBase.slice(0,-1)},20000,step)).roots;},
  async write(id,entry){await run("$ErrorActionPreference='Stop';$p=$env:PI_UNINSTALL_KEY;$e=$env:PI_UNINSTALL_ENTRY|ConvertFrom-Json;[void](New-Item -Path $p -Force);foreach($n in @('DisplayName','DisplayVersion','Publisher','InstallLocation','UninstallString','PiOwnedRoot','DisplayIcon')){if($null -ne $e.$n){[void](New-ItemProperty -LiteralPath $p -Name $n -Value $e.$n -PropertyType String -Force)}else{Remove-ItemProperty -LiteralPath $p -Name $n -ErrorAction SilentlyContinue}};foreach($n in @('NoModify','NoRepair')){[void](New-ItemProperty -LiteralPath $p -Name $n -Value 1 -PropertyType DWord -Force)}",{PI_UNINSTALL_KEY:registryBase+id,PI_UNINSTALL_ENTRY:JSON.stringify(entry)},20000,'add this install to Installed apps');},
  async remove(id){await run("$ErrorActionPreference='Stop';if(Test-Path -LiteralPath $env:PI_UNINSTALL_KEY){Remove-Item -LiteralPath $env:PI_UNINSTALL_KEY}",{PI_UNINSTALL_KEY:registryBase+id},20000,'remove an install from Installed apps');}
@@ -168,61 +172,194 @@ async function recover(root,permissions) {
  return target;
 }
 
-// Claude's documented user-scope configuration is read only. Deletion uses
-// its native command; no host JSON is patched and no MCP server is contacted.
+// Claude Code, Claude Desktop and Codex (the ChatGPT desktop app reads Codex's file) each keep a Pi on the Side entry in a settings file of their own, and each has its own removal step below.
+// A step edits only that file, needs neither the assistant's program nor its app, and cuts out only our entry: every other byte stays, so the file keeps its encoding and line endings.
+// Only an assistant that the install record names is ever looked at.
 function referencesRoot(value,root){if(typeof value==='string')return new RegExp(root.toLowerCase().replace(/[.*+?^${}()|[\]\\]/g,'\\$&')+'(?=[\\\\/"\']|$)').test(value.toLowerCase());return value&&typeof value==='object'&&Object.values(value).some(v=>referencesRoot(v,root));}
 const ownsEntry=(entry,record,root)=>Boolean(entry)&&entry.type==='stdio'&&entry.command===record.nodeExecutable&&Array.isArray(entry.args)&&entry.args.some(p=>typeof p==='string'&&p.startsWith(root+path.sep))&&entry.env?.OMP_BRIDGE_STATE===path.join(root,'connections');
-export function claudeIntegration({home=os.homedir(),env=process.env,run=clientRun}={}){const file=claudeLocations({home,env}).json;return {
- // Claude Code rewrites this file itself and it grows with its history: allow the size the installer's own reader allows.
- async read(){if(await absent(file))return null;const s=await plain(file);if(s.size>MAX_BYTES)throw Error('uninstall refused: host registration ownership unavailable');const value=JSON.parse(await fs.readFile(file,'utf8'));return value.mcpServers?.['omp-session-bridge']??null;},
- async remove(exe){if(await absent(exe))return {gone:true};await plain(exe);await run(exe,['mcp','remove','omp-session-bridge','--scope','user']);if(await this.read())throw Error('uninstall refused: host entry remains');return {gone:false};}
+export function claudeIntegration({home=os.homedir(),env=process.env}={}){const file=claudeLocations({home,env}).json;return {
+ // Where Claude Code keeps its user entry (CLAUDE_CONFIG_DIR moves it), found the way clients.mjs finds it. Setup records this path, and the removal edits that file directly.
+ file,
+ // Read only, with the installer's own parser: Setup checks with it that the entry is ours. Claude Code rewrites this file itself and it grows with its history: allow the size the installer's own reader allows.
+ async read(){if(await absent(file))return null;const s=await plain(file);if(s.size>MAX_BYTES)throw Error('uninstall refused: host registration ownership unavailable');return parseJson(await fs.readFile(file)).value.mcpServers?.['omp-session-bridge']??null;},
 };}
-async function clientRun(exe,args){const c=await claudeCommand(exe,args);return new Promise((resolve,reject)=>execFile(c.command,c.args,{windowsHide:true,shell:false,timeout:20000,maxBuffer:65536},e=>e?reject(Error('uninstall refused: native host removal failed')):resolve()));}
-export async function trackClaudeCode(root,exe,integration=claudeIntegration()){
- await rootPath(root);await plain(exe);const record=await json(path.join(root,RECORD));if(record.root!==root||record.id!==installationId(root)||record.type!=='pi-on-the-side-uninstall')throw Error('uninstall refused: installation ownership missing');
- // A settings file that cannot be read now means this one registration cannot be verified: it is not recorded, and setup goes on.
- let entry;try{entry=await integration.read();}catch{return {tracked:false,host:'Claude Code',scope:'user'};}
- if(!ownsEntry(entry,record,root))throw Error('uninstall refused: host registration ownership unavailable');
- record.claudeCode={exe};await writeJson(path.join(root,RECORD),record,false,undefined,RECORD_MAX);return {tracked:true,host:'Claude Code',scope:'user'};
+// This install's own record; any other one is refused.
+async function ownRecord(root){await rootPath(root);const record=await json(path.join(root,RECORD));if(record.root!==root||record.id!==installationId(root)||record.type!=='pi-on-the-side-uninstall')throw Error('uninstall refused: installation ownership missing');return record;}
+const saveRecord=(root,record)=>writeJson(path.join(root,RECORD),record,false,undefined,RECORD_MAX);
+// What a run saw was missing and then wrote itself (`createdFile`, `createdServers`): once proven it is never dropped, and nothing else is claimed.
+const created=(...from)=>Object.fromEntries(['createdFile','createdServers'].filter(key=>from.some(one=>one?.[key]===true)).map(key=>[key,true]));
+export async function trackClaudeCode(root,exe,integration=claudeIntegration(),made={}){
+ const record=await ownRecord(root);await plain(exe);
+ // Setup added the entry, so its file is recorded even when it cannot be read back now. `made.left`: the connection was given up, but something of Setup's may still be in the file.
+ let entry;try{entry=await integration.read();}catch{/* recorded anyway */}
+ if(entry!==undefined&&!made.left&&!ownsEntry(entry,record,root))throw Error('uninstall refused: host registration ownership unavailable');
+ // One spot per settings file an install wrote, so an earlier one (CLAUDE_CONFIG_DIR changed since) stays recorded. `command` is the node program in that entry. A 1.0.22 record names no file.
+ const {file}=integration,old=record.claudeCode,spots=old?.file?[old,...old.earlier??[]]:[],here=spot=>spot.file.toLowerCase()===file.toLowerCase();
+ const earlier=spots.filter(spot=>!here(spot)).map(spot=>({file:spot.file,command:spot.command,...created(spot)}));
+ record.claudeCode={exe,file,command:entry?.command??record.nodeExecutable,...created(spots.find(here),made),...(earlier.length?{earlier}:{})};
+ await saveRecord(root,record);return {tracked:true,host:'Claude Code',scope:'user'};
+}
+// For a run that did not connect Claude Code: a 1.0.22 record names no settings file (and no Claude Code at all when it could not read that file back). The file Claude Code reads now is written in, only when our entry (with whichever node program) is really there. A record that names a file needs nothing, so no settings file is read for it.
+export async function completeClaudeCode(root,integration){
+ if(await absent(path.join(root,RECORD)))return;
+ const record=await ownRecord(root);if(record.claudeCode?.file)return;
+ const entry=await integration.read().catch(()=>null);
+ if(!ownsEntry(entry,{nodeExecutable:entry?.command},root))return;
+ record.claudeCode={...record.claudeCode,file:integration.file,command:entry.command};await saveRecord(root,record);
 }
 
 // Registrations the installer made in the assistant apps outside its own folder (Claude Desktop config entry, a
 // Codex config block, the Claude skill file). Only what is recorded here is ever removed, and only while it is still
-// exactly ours; anything the user changed since is left in place and reported.
+// exactly ours; an entry someone changed since stops the uninstall, which keeps it and names it.
 const ASSISTANT_KINDS=['claude-desktop','codex','claude-skill','pots-command'];
-export async function trackAssistants(root,rows){
- await rootPath(root);const record=await json(path.join(root,RECORD));if(record.root!==root||record.id!==installationId(root)||record.type!=='pi-on-the-side-uninstall')throw Error('uninstall refused: installation ownership missing');
+export async function trackAssistants(root,rows,folders=[]){
+ const record=await ownRecord(root);
+ // Folders that did not exist before Setup made them: uninstall removes each one again while it is empty.
+ const dirs=[...new Set([...record.createdDirs??[],...folders])].filter(dir=>typeof dir==='string'&&path.isAbsolute(dir));if(dirs.length)record.createdDirs=dirs;
  if(!Array.isArray(rows)||rows.length>16||rows.some(r=>!r||!ASSISTANT_KINDS.includes(r.kind)||typeof r.file!=='string'||!path.isAbsolute(r.file)||(['claude-skill','pots-command'].includes(r.kind)&&!/^[0-9a-f]{64}$/.test(r.sha256))||(r.kind==='codex'&&r.sha256!==undefined&&!/^[0-9a-f]{64}$/.test(r.sha256))))throw Error('uninstall refused: host registration ownership unavailable');
- const slot=r=>r.kind==='claude-desktop'?r.kind+'\0'+r.file.toLowerCase():r.kind;const kept=new Map((Array.isArray(record.assistants)?record.assistants:[]).filter(r=>r&&ASSISTANT_KINDS.includes(r.kind)&&typeof r.file==='string').map(r=>[slot(r),r]));for(const r of rows)kept.set(slot(r),r.sha256?{kind:r.kind,file:r.file,sha256:r.sha256}:{kind:r.kind,file:r.file});record.assistants=[...kept.values()];
- await writeJson(path.join(root,RECORD),record,false,undefined,RECORD_MAX);return {tracked:rows.length};
+ // One row per assistant and file, this run's first (client-state.mjs reads the first Codex row): a file an earlier run wrote stays recorded, and what a run created there is never dropped.
+ const kept=new Map(),before=(Array.isArray(record.assistants)?record.assistants:[]).filter(r=>r&&ASSISTANT_KINDS.includes(r.kind)&&typeof r.file==='string');
+ for(const r of [...rows,...before]){const key=r.kind+'\0'+r.file.toLowerCase(),now=kept.get(key);kept.set(key,{kind:r.kind,file:r.file,...(r.sha256?{sha256:r.sha256}:{}),...now,...created(now,r)});}
+ record.assistants=[...kept.values()];
+ await saveRecord(root,record);return {tracked:rows.length};
 }
-const OWN_BEGIN='# BEGIN Pi on the Side (omp-session-bridge)',OWN_END='# END Pi on the Side (omp-session-bridge)';
+// The marker lines Setup writes around its block in Codex's config.toml (the text after the name may differ between versions).
+const BLOCK_BEGIN=/^[ \t]*# BEGIN Pi on the Side \(omp-session-bridge\)[^\r\n]*/gm,BLOCK_END=/^[ \t]*# END Pi on the Side \(omp-session-bridge\)[^\r\n]*/gm;
+// Our server name used as a table or key name anywhere else in config.toml: an entry the markers do not vouch for.
+const STRAY=/^[ \t]*(?:\[{0,2}[ \t]*mcp_servers[ \t]*\.[ \t]*(["']?)omp-session-bridge\1[ \t]*[\].=]|mcp_servers[ \t]*=.*[{,][ \t]*(["']?)omp-session-bridge\2[ \t]*[.=]|(["']?)omp-session-bridge\3[ \t]*[.=])/m;
+const BAD='uninstall refused: unverified install file',CHANGED='uninstall refused: host registration ownership unavailable';
+// A recorded settings file that cannot be read, understood or written is `unusable`; one whose entry is no longer exactly what Setup wrote is `changed`. Both carry the file and the assistant's name, which the sentence the person sees names.
+const settingsError=(file,label,changed=false)=>Object.assign(Error(changed?CHANGED:BAD),{file,label,changed});
+const unusable=(file,label)=>`Pi on the Side could not read or change ${file}${label?` (${label})`:''}, which it needs to remove.`,UNUSABLE_NEXT='Next: make sure that file can be opened and edited, or remove the "omp-session-bridge" entry from it yourself (keep the rest of the file), then run pots uninstall again.';
+const changedText=(file,label)=>`The "omp-session-bridge" entry in ${file} (${label}) was changed after Pi on the Side set it up, so it was kept as it is.`,CHANGED_NEXT='Next: delete that entry yourself (keep the rest of the file), then run pots uninstall again.';
 const checkAssistants=rows=>{if(!Array.isArray(rows)||rows.length>16||rows.some(row=>!row||!ASSISTANT_KINDS.includes(row.kind)||typeof row.file!=='string'||!path.isAbsolute(row.file)))throw Error('uninstall refused: unverified install file');};
-// The pots command goes last of all, so a removal that stops part-way never takes it away.
-async function removeAssistants(root,rows,removed={}){
- const preserved=[],settings=[];const keep=row=>(['claude-desktop','codex'].includes(row.kind)?settings:preserved).push(row.file);checkAssistants(rows);
- for(const row of [...rows.filter(r=>r.kind!=='pots-command'),...rows.filter(r=>r.kind==='pots-command')]){
+// Puts a file back as it was. An edited file (`written` is what this uninstall wrote) gets its old bytes back only while it still holds exactly what was written; a deleted file is written again only while nothing has taken its place. Anything else is somebody else's change and is never overwritten.
+async function restoreFile(file,original,written){
+ if(await absent(file)){if(written)throw Error(BAD);await fs.mkdir(path.dirname(file),{recursive:true});await fs.writeFile(file,original,{flag:'wx'});return;}
+ const now=await fs.readFile(file);if(now.equals(original))return;
+ if(!written||!now.equals(written))throw Error(BAD);
+ await replaceFile(file,original,written);
+}
+// One file replaced in one step (`bytes` null: deleted): the new bytes are written next to it and flushed, then renamed over it. Either change is retried for a moment, since a virus scanner or an assistant may have the file open. `expected` is what the file must still hold at that point. No temp file is left behind.
+const retried=async change=>{for(let n=0;;n++)try{return await change();}catch(e){if(n>=40||!['EPERM','EACCES','EBUSY'].includes(e.code))throw e;await new Promise(resolve=>setTimeout(resolve,50));}};
+async function replaceFile(file,bytes,expected){
+ const unchanged=async()=>{if(!(await fs.readFile(file)).equals(expected))throw Error(BAD);};
+ if(bytes===null){await unchanged();return retried(()=>fs.unlink(file));}
+ const temp=file+'.'+crypto.randomBytes(4).toString('hex')+'.tmp',handle=await fs.open(temp,'wx',0o600);
+ try{
+  try{await handle.writeFile(bytes);await handle.sync();}finally{await handle.close();}
+  await unchanged();
+  return await retried(()=>fs.rename(temp,file));
+ }catch(e){await fs.rm(temp,{force:true}).catch(()=>{});throw e;}
+}
+
+// ---- Cutting our entry out of a settings file. The cut is made on the file's own bytes: what comes before and after it is copied unchanged, so the encoding, line endings, spacing and key order stay as they were.
+// Measures the members of the JSON object that opens at s[open]. `s` holds one character per byte, and the file is already known to be valid JSON.
+function members(s,open){
+ let i=open+1;const out=[],end=()=>{if(i>=s.length)throw Error('json');},ws=()=>{while(i<s.length&&' \t\r\n'.includes(s[i]))i++;};
+ const str=()=>{i++;while(s[i]!=='"'){end();if(s[i]==='\\')i++;i++;}i++;};
+ const skip=()=>{end();if(s[i]==='"')return str();if(s[i]==='{'||s[i]==='['){for(let depth=0;;){end();const c=s[i];if(c==='"'){str();continue;}if(c==='{'||c==='[')depth++;else if(c==='}'||c===']')depth--;i++;if(!depth)return;}}while(i<s.length&&!',}] \t\r\n'.includes(s[i]))i++;};
+ for(ws();s[i]!=='}';ws()){end();const from=i;str();const key=JSON.parse(s.slice(from,i));ws();i++;ws();const valueFrom=i;skip();out.push({key,from,valueFrom,to:i});ws();if(s[i]===',')i++;}
+ return {open,close:i,members:out};
+}
+// The bytes without one member of the JSON object that opens at byte `open`: the member with one neighbouring comma and the spacing up to its neighbour, or, when it is the only member, everything between the braces (an empty {} is left).
+function cutMember(bytes,open,key){
+ const list=members(bytes.toString('latin1'),open),all=list.members,hits=all.filter(m=>m.key===key);if(hits.length!==1)throw Error('member');
+ const at=all.indexOf(hits[0]),last=at===all.length-1,only=all.length===1;
+ return Buffer.concat([bytes.subarray(0,only?list.open+1:last?all[at-1].to:hits[0].from),bytes.subarray(only?list.close:last?hits[0].to:all[at+1].from)]);
+}
+// The file without what Setup put there (null: nothing to change). Our entry goes. `made` is what the record proves Setup created: an empty mcpServers it created goes too, and a file it created is deleted (next: null) once nothing at all is left in it.
+// Proof that only that went: what is left is valid JSON and equals the old document without it.
+function cutJson(bytes,made){
+ const value=parseJson(bytes).value,servers=value.mcpServers;
+ if(servers!==undefined&&(!servers||typeof servers!=='object'||Array.isArray(servers)))throw Error('mcpServers invalid');
+ const ours=servers!==undefined&&Object.hasOwn(servers,'omp-session-bridge'),entry=ours?servers['omp-session-bridge']:undefined;
+ let next=bytes;
+ if(ours){
+  const s=bytes.toString('latin1'),holder=members(s,s.indexOf('{')).members.filter(m=>m.key==='mcpServers');
+  if(holder.length!==1||s[holder[0].valueFrom]!=='{')throw Error('mcpServers');
+  next=cutMember(bytes,holder[0].valueFrom,'omp-session-bridge');delete servers['omp-session-bridge'];
+ }
+ if(made.createdServers===true&&servers&&!Object.keys(servers).length){next=cutMember(next,next.indexOf('{'),'mcpServers');delete value.mcpServers;}
+ const empty=made.createdFile===true&&!Object.keys(value).length;
+ if(next===bytes&&!empty)return null;
+ if(!isDeepStrictEqual(parseJson(next).value,value))throw Error('cut');
+ return {entry,next:empty?null:next};
+}
+// The block Setup wrote into config.toml: from its BEGIN line to its END line, with the line break after it and the one empty line Setup puts in front of it. `entry` is the block as Setup wrote it (line breaks as \n). Markers that are missing or doubled, or our name left outside the block, mean someone changed it.
+// A file the record proves Setup created is deleted (next: null) once only blank space is left in it.
+function cutBlock(bytes,made){
+ if(!Buffer.from(bytes.toString('utf8'),'utf8').equals(bytes))throw Error('not utf-8');
+ const text=bytes.toString('latin1'),begin=[...text.matchAll(BLOCK_BEGIN)],end=[...text.matchAll(BLOCK_END)],changed=why=>Object.assign(Error(why),{changed:true});
+ const emptied=left=>made.createdFile===true&&!left.toString('utf8').trim();
+ if(!begin.length&&!end.length){if(STRAY.test(text))throw changed('unmarked');return emptied(bytes)?{next:null}:null;}
+ if(begin.length!==1||end.length!==1||end[0].index<begin[0].index)throw changed('markers');
+ const from=begin[0].index,after=end[0].index+end[0][0].length;let to=after;if(text[to]==='\r')to++;if(text[to]==='\n')to++;
+ const blank=/(?:^|\n)(\r?\n)$/.exec(text.slice(0,from)),start=blank?from-blank[1].length:from;
+ const next=Buffer.concat([bytes.subarray(0,start),bytes.subarray(to)]);
+ if(STRAY.test(next.toString('latin1')))throw changed('stray');
+ return {entry:Buffer.from(text.slice(from,after).replace(/\r\n/g,'\n'),'latin1'),next:emptied(next)?null:next};
+}
+
+// ---- One removal step per assistant. Each reads its own file afresh and returns what it would write (null: nothing of ours is there). None of them writes.
+// The bytes of one settings file; null when there is no such file. A link, a file over the installer's size limit or any read error makes it unusable.
+async function readSettings(file,label){
+ try{if(await absent(file))return null;const s=await plain(file);if(s.size>MAX_BYTES)throw Error('too large');return await fs.readFile(file);}
+ catch{throw settingsError(file,label);}
+}
+// `cut` finds our entry and the file without it (no `entry`: only an empty leftover Setup created); `ours` says whether the entry is still exactly what Setup wrote. An entry that is not is never cut.
+async function settingsEdit(file,label,cut,ours){
+ const bytes=await readSettings(file,label);if(bytes===null)return null;
+ let found;try{found=cut(bytes);}catch(e){throw settingsError(file,label,e.changed===true);}
+ if(!found)return null;
+ if(found.entry!==undefined&&!ours(found.entry))throw settingsError(file,label,true);
+ return {file,label,original:bytes,next:found.next};
+}
+// Claude Code (command line and desktop): the user entry under mcpServers in .claude.json. This is the entry `claude mcp add --scope user` writes (clients.mjs addVector); removing it needs no Claude Code program.
+// One `spot` per settings file an install wrote, with what Setup created there. A 1.0.22 record names no file: it is the one Claude Code reads now.
+const claudeSpots=record=>record.claudeCode?[record.claudeCode,...record.claudeCode.earlier??[]]:[];
+const planClaudeCode=(root,record,deps,spot)=>settingsEdit(spot.file??deps.integration?.file,'Claude Code',bytes=>cutJson(bytes,spot),entry=>ownsEntry(entry,{nodeExecutable:spot.command??record.nodeExecutable},root));
+// Claude Desktop: the same entry in the claude_desktop_config.json the install recorded.
+const planClaudeDesktop=(root,row)=>settingsEdit(row.file,'Claude Desktop',bytes=>cutJson(bytes,row),entry=>referencesRoot(entry,root));
+// Codex (command line) and the ChatGPT desktop app share config.toml: the block between Setup's two marker lines, exactly as Setup wrote it.
+const planCodex=(root,row)=>settingsEdit(row.file,'Codex and the ChatGPT desktop app',bytes=>cutBlock(bytes,row),block=>(!row.sha256||hash(block)===row.sha256)&&referencesRoot(block.toString('utf8').replace(/\\\\/g,'\\'),root));
+// Everything that would be written, judged without writing. Only the assistants the install record names are looked at: a PC set up for ChatGPT only never has Claude's files read, and a PC set up for Claude only never has Codex's read. A recovery archive's settings were handled when it was removed.
+async function planSettings(root,record,rows,deps){
+ checkAssistants(rows);
+ if(deps.recoveryOrigin)return [];
+ const edits=[];
+ for(const row of rows)if(row.kind==='claude-desktop')edits.push(await planClaudeDesktop(root,row));
+ for(const row of rows)if(row.kind==='codex')edits.push(await planCodex(root,row));
+ for(const spot of claudeSpots(record))edits.push(await planClaudeCode(root,record,deps,spot));
+ return edits.filter(Boolean);
+}
+// Before the first change every recorded settings file is read, judged and opened for writing, so one that cannot be changed is found while nothing has happened.
+async function dryRun(root,record,rows,deps){for(const edit of await planSettings(root,record,rows,deps))try{await(await fs.open(edit.file,'r+')).close();}catch{throw settingsError(edit.file,edit.label);}}
+// The change itself. The bytes the file has now are kept first, so a later failure can write them back; the new bytes replace the file in one step, only while it still holds what was read, and a read-back proves they are what it holds.
+async function cutEntry(plan,undo){
+ const edit=await plan();if(!edit)return;
+ undo.push([edit.file,()=>restoreFile(edit.file,edit.original,edit.next)]);
+ try{await replaceFile(edit.file,edit.next,edit.original);if(edit.next?!(await fs.readFile(edit.file)).equals(edit.next):!await absent(edit.file))throw Error(BAD);}catch{throw settingsError(edit.file,edit.label);}
+}
+// The two kinds of file Setup wrote whole, the Claude skill and the pots command: each is deleted only while its bytes are still exactly what Setup wrote, otherwise it is kept and named.
+// `undo` collects what puts each change back. `undo===null` is a dry run: every file is read and judged, nothing is written, so a file that cannot be changed is found before the first change.
+async function removeAssistants(root,rows,removed={},undo=[]){
+ const preserved=[];checkAssistants(rows);
+ const put=(file,bytes)=>undo?.push([file,()=>restoreFile(file,bytes)]);
+ for(const row of [...rows.filter(r=>r.kind==='claude-skill'),...rows.filter(r=>r.kind==='pots-command')]){
   if(await absent(row.file))continue;
   try{
    await plain(row.file);const bytes=await fs.readFile(row.file);
-   if(row.kind==='pots-command'){if(hash(bytes)===row.sha256){await fs.unlink(row.file);removed.command=true;}else keep(row);}
-   else if(row.kind==='claude-skill'){if(hash(bytes)===row.sha256){await fs.unlink(row.file);await fs.rmdir(path.dirname(row.file)).catch(()=>{});}else keep(row);}
-   else if(row.kind==='claude-desktop'){
-    const value=JSON.parse(bytes.toString('utf8')),entry=value?.mcpServers?.['omp-session-bridge'];
-    if(!entry)continue;if(!referencesRoot(entry,root)){keep(row);continue;}
-    delete value.mcpServers['omp-session-bridge'];const temp=row.file+'.'+crypto.randomBytes(4).toString('hex')+'.tmp';await fs.writeFile(temp,JSON.stringify(value,null,2)+'\n',{flag:'wx',mode:0o600});await fs.rename(temp,row.file);
-   }else{
-    const text=bytes.toString('utf8'),eol=text.includes('\r\n')?'\r\n':'\n',lines=text.split(/\r?\n/);
-    const begin=lines.map((l,i)=>l.startsWith(OWN_BEGIN)?i:-1).filter(i=>i>=0),end=lines.map((l,i)=>l.startsWith(OWN_END)?i:-1).filter(i=>i>=0);
-    if(!begin.length&&!end.length)continue;
-    if(begin.length!==1||end.length!==1||end[0]<begin[0]||!referencesRoot(lines.slice(begin[0],end[0]+1).join('\n').replace(/\\\\/g,'\\'),root)||(row.sha256&&hash(lines.slice(begin[0],end[0]+1).join('\n'))!==row.sha256)){keep(row);continue;}
-    const from=begin[0]>0&&lines[begin[0]-1]===''?begin[0]-1:begin[0];lines.splice(from,end[0]-from+1);
-    const temp=row.file+'.'+crypto.randomBytes(4).toString('hex')+'.tmp';await fs.writeFile(temp,lines.join(eol),{flag:'wx',mode:0o600});await fs.rename(temp,row.file);
-   }
-  }catch{keep(row);}
+   if(hash(bytes)!==row.sha256){preserved.push(row.file);continue;}
+   put(row.file,bytes);
+   if(row.kind==='pots-command'){if(undo)await fs.unlink(row.file);removed.command=true;}
+   else if(undo){await fs.unlink(row.file);await fs.rmdir(path.dirname(row.file)).catch(()=>{});}
+  }catch{throw Object.assign(Error(BAD),{file:row.file});}
  }
- return {files:preserved,settings};
+ return {files:preserved};
 }
+// Claude's own folders are looked at only for an install that recorded a Claude assistant, so a PC set up for ChatGPT only never has them read.
+const recordsClaude=async roots=>{for(const root of roots){const record=await readRecord(root,true).catch(()=>null);if(record?.claudeCode||(Array.isArray(record?.assistants)&&record.assistants.some(row=>row?.kind==='claude-desktop'||row?.kind==='claude-skill')))return true;}return false;};
 
 
 // These are known historical product locations, not a disk-wide name search.
@@ -231,11 +368,12 @@ async function removeAssistants(root,rows,removed={}){
 // Local folder is reported only when it carries Setup's own marker: an older
 // folder without it is not Setup's (Setup leaves it untouched and uses a new
 // folder), so it must not block removing the install Setup made.
+// Claude Desktop's extension folder is read only for an install that recorded a Claude assistant (recordsClaude).
 export async function auditExternal(roots,{home=os.homedir(),env=process.env}={}){
  const candidates=[path.join(home,'.omp','omp-session-bridge-local'),path.join(home,'.omp','omp-session-bridge-releases')];if(env.LOCALAPPDATA)candidates.push(path.join(env.LOCALAPPDATA,'OMP Session Bridge Local'));const items=[];
  const ours=async p=>{try{return JSON.stringify(await json(path.join(p,'local-setup.json')))===JSON.stringify(MARKER);}catch{return false;}};
  for(const p of candidates)if(!roots.some(r=>r.toLowerCase()===p.toLowerCase())&&!await absent(p)&&(!env.LOCALAPPDATA||p!==path.join(env.LOCALAPPDATA,'OMP Session Bridge Local')||await ours(p)))items.push({path:p,reason:'unrecorded-copy-requires-local-review'});
- if(env.APPDATA){const folder=path.join(env.APPDATA,'Claude','Claude Extensions');if(!await absent(folder)){await plain(folder,true);for(const dir of await fs.readdir(folder,{withFileTypes:true})){if(!dir.isDirectory())continue;const p=path.join(folder,dir.name,'manifest.json');if(await absent(p))continue;try{const manifest=await json(p);if(manifest.name==='omp-session-bridge')items.push({path:path.dirname(p),reason:'remove-through-Claude-Desktop-extension-settings'});}catch{if(dir.name.includes('omp-session-bridge'))items.push({path:path.dirname(p),reason:'unverified-client-copy'});}}}}
+ if(env.APPDATA&&await recordsClaude(roots)){const folder=path.join(env.APPDATA,'Claude','Claude Extensions');if(!await absent(folder)){await plain(folder,true);for(const dir of await fs.readdir(folder,{withFileTypes:true})){if(!dir.isDirectory())continue;const p=path.join(folder,dir.name,'manifest.json');if(await absent(p))continue;try{const manifest=await json(p);if(manifest.name==='omp-session-bridge')items.push({path:path.dirname(p),reason:'remove-through-Claude-Desktop-extension-settings'});}catch{if(dir.name.includes('omp-session-bridge'))items.push({path:path.dirname(p),reason:'unverified-client-copy'});}}}}
  return items;
 }
 
@@ -262,7 +400,8 @@ export async function registerInstallation(root,{nodeExecutable=process.execPath
  for(const name of HELPER_FILES)if(!unproven.has(name)){const bytes=await helperBytes(name);if(bytes)await fs.writeFile(path.join(root,name),bytes,{mode:0o600});}
  const scan=await inventory(root),manifest=await runtimeManifest(root,scan),software={};for(const f of scan.files){if(f.path===RECORD||f.path==='setup.lock'||f.path==='local-setup.json'||dataPattern.test(f.path)||unproven.has(f.path))continue;if(HELPER_FILES.includes(f.path)||managedInstructions.get(f.path)===f.sha256||(f.path.startsWith('runtime/')&&softwareLocation(f.path)&&(runtimeMeta(f.path)||manifest.get(f.path)===f.sha256))||/^launchers\/[a-z][a-z0-9-]{0,63}\/(Start-OMP\.ps1|launch-settings\.json)$/.test(f.path))software[f.path]=f.sha256;/* Any other file is not claimed: uninstall will list it and leave it. */}
  const command=`"${uninstallNode}" "${path.join(root,HELPER)}" "${root}" --all --ui`;
- const oldRecord=existing;const record={version:1,type:'pi-on-the-side-uninstall',root,id,nodeExecutable,command,software,resumeExternal,...(oldRecord?.claudeCode?{claudeCode:oldRecord.claudeCode}:{}),...(oldRecord?.assistants?{assistants:oldRecord.assistants}:{})};
+ // The earlier record first: its keys keep their places, so a repeat install writes the same bytes.
+ const record={...existing,version:1,type:'pi-on-the-side-uninstall',root,id,nodeExecutable,command,software,resumeExternal};
  await writeJson(path.join(root,RECORD),record,false,undefined,RECORD_MAX);
  const pkg=await json(path.join(path.dirname(fileURLToPath(import.meta.url)),'../package.json'));
  try{await registry.write(id,{DisplayName:'Pi on the Side!',DisplayVersion:pkg.version,Publisher:'Jumpstile',InstallLocation:root,UninstallString:command,PiOwnedRoot:root,...(software[ICON]?{DisplayIcon:path.join(root,ICON)}:{})});}catch(e){throw Error('uninstall registration failed; setup retained, rerun setup to repair');}
@@ -303,10 +442,10 @@ async function disableResume(root){
  while(!await absent(lock)&&Date.now()<deadline)await new Promise(resolve=>setTimeout(resolve,250));
  return made;
 }
-async function removeResumeExternal(root,rows){
+async function removeResumeExternal(root,rows,undo=[]){
  const preserved=[];
  if(!Array.isArray(rows)||rows.length>1)throw Error('uninstall refused: unverified install file');
- for(const row of rows){if(!row||typeof row.path!=='string'||!path.isAbsolute(row.path)||!startupName(root,row.path)||!/^[a-f0-9]{64}$/.test(row.sha256))throw Error('uninstall refused: unverified install file');if(await absent(row.path))continue;await plain(row.path);if(hash(await fs.readFile(row.path))===row.sha256)await fs.unlink(row.path);else preserved.push(row.path);}return preserved;
+ for(const row of rows){if(!row||typeof row.path!=='string'||!path.isAbsolute(row.path)||!startupName(root,row.path)||!/^[a-f0-9]{64}$/.test(row.sha256))throw Error('uninstall refused: unverified install file');if(await absent(row.path))continue;await plain(row.path);const bytes=await fs.readFile(row.path);if(hash(bytes)===row.sha256){undo.push([row.path,()=>restoreFile(row.path,bytes)]);await fs.unlink(row.path);}else preserved.push(row.path);}return preserved;
 }
 async function verifiedCoordinatorInstructions(root, rows) {
  if (!Array.isArray(rows) || rows.length > 2) throw Error('uninstall refused: unverified install file');
@@ -346,8 +485,8 @@ async function previewUninstall(root,deps=uninstallDefaults){
  if(deps.platform!=='win32')throw Error('uninstall requires Windows');if(typeof root!=='string'||!path.isAbsolute(root)||root!==path.resolve(root)||root===path.parse(root).root)throw Error('uninstall refused: invalid installation root');if(await absent(root)){const id=installationId(root),entry=await deps.registry.read(id);/* The folder is gone but Windows still lists it: that one entry is removed only when it names this very folder and the uninstall command Setup wrote for it; any other entry is never touched. The folder is compared without letter case, as everywhere else. */if(entry&&!(typeof entry.root==='string'&&same(entry.root,root)&&typeof entry.command==='string'&&entry.command.toLowerCase().endsWith(` "${path.join(root,HELPER)}" "${root}" --all --ui`.toLowerCase())))return {status:'blocked',reason:'foreign-registry-entry',root};return {status:'already-absent',root,id,files:[],dirs:[],orphan:Boolean(entry)};}await rootPath(root);
  const ownerRoot=deps.recoveryOrigin??root;const marker=await json(path.join(root,'local-setup.json')),record=await readRecord(root);if(JSON.stringify(marker)!==JSON.stringify(MARKER)||record.version!==1||record.type!=='pi-on-the-side-uninstall'||typeof record.root!=='string'||!same(record.root,ownerRoot)||record.id!==installationId(ownerRoot)||!record.software||Object.entries(record.software).some(([p,h])=>!safeRelative(p)||!softwareLocation(p)||!/^([0-9a-f]{64})$/.test(h)))throw Error('uninstall refused: installation ownership missing');
  const entry=await deps.registry.read(record.id);if(entry&&entry.root&&(!same(entry.root,root)||entry.command!==record.command))return {status:'blocked',reason:'foreign-registry-entry',root};
- // Claude Code's settings file is read only when the record says it was connected; a file that cannot be read means this one entry cannot be verified, and it is left in place.
- let host=null,hostUnverified=false;if(record.claudeCode){if(typeof record.claudeCode.exe!=='string'||!path.isAbsolute(record.claudeCode.exe))throw Error('uninstall refused: host registration ownership unavailable');try{host=await deps.integration.read();}catch{hostUnverified=true;}if(host&&!ownsEntry(host,record,root))return {status:'blocked',reason:'host-registration-changed',root};}
+ // Each recorded assistant's settings file is read and judged now, and nothing is written. An entry that is no longer exactly what Setup wrote stops the removal here and is named. A file that cannot be read is said by the removal itself, so a preview still lists the install.
+ try{await planSettings(root,record,Array.isArray(record.assistants)?record.assistants:[],deps);}catch(e){if(e.changed)return {status:'blocked',reason:'host-registration-changed',root,note:`${changedText(e.file,e.label)} Nothing was removed. ${CHANGED_NEXT}`};}
  const scan=await inventory(root),software=await qualifiedSoftware(root,record,scan),unknown=[],busy=[];if(await nodeCopies(root)===null)unknown.push(NODE_DIR+'/');
  // A file that is not recorded as Setup's own (including a wake-up file the person changed or made) is never moved or purged: it stops the removal and is named under --details.
  for(const f of scan.files){if(f.path.endsWith('.lock')){if(!await isStaleLock(path.join(root,f.path)))busy.push(f.path);continue;}if(f.path===RECORD||f.path==='local-setup.json'||dataPattern.test(f.path))continue;if(software.get(f.path)!==f.sha256&&!await loneSettings(scan,root,f.path))unknown.push(f.path);}
@@ -355,46 +494,139 @@ async function previewUninstall(root,deps=uninstallDefaults){
  // assumption that their parents belong to the product.
  for(const dir of scan.dirs){if(!scan.files.some(f=>f.path.startsWith(dir+'/'))&&!emptyDirs.test(dir)&&!lockPattern.test(dir))unknown.push(dir+'/');}
  const pids=await deps.processes(deps.recoveryOrigin?[root,deps.recoveryOrigin]:[root]);if(!Array.isArray(pids)||pids.some(p=>!Number.isSafeInteger(p)||p<=0))throw Error('uninstall refused: process ownership unavailable');let keptLock;for(const f of busy)if(!keptLock&&await isKeptLock(path.join(root,f)))keptLock=path.join(root,f);if(pids.length||busy.length)return {status:'blocked',reason:'running-or-locked',root,pids,items:busy,note:pids.length||!busy.length?'Something from Pi on the Side still looks busy. Close OMP and your assistants and try again.':busy.includes('setup.lock')?'Setup or the assistant connection is working on this install right now. Next: wait a minute, then run pots uninstall again.':keptLock?`An earlier update could not put the version pointer back and left its lock, so nothing was removed. Next: in ${path.dirname(keptLock)}, check that current.json names a folder that exists inside versions (fix the name if it does not), then delete only the file ${path.basename(keptLock)} there and run pots uninstall again. The steps are in docs/update.md under Rollback and recovery.`:`A lock file is still in place: ${busy.map(f=>path.join(root,f)).join(', ')}. Either a program that is still running holds it, or a crash left it behind. If no OMP window or Pi on the Side program is running, delete only that file, then run pots uninstall again.`};if(unknown.length)return {status:'blocked',reason:'unverified-files',root,items:unknown};
- return {status:'ready',root,id:record.id,files:scan.files,dirs:scan.dirs,registryPresent:Boolean(entry),hostUnverified,recovery:'Verified private recovery archive by default; permanent purge requires explicit confirmation',record};
+ return {status:'ready',root,id:record.id,files:scan.files,dirs:scan.dirs,registryPresent:Boolean(entry),recovery:'Removal keeps nothing unless the person chooses to keep the settings',record};
 }
-// A purge deletes the whole install folder, and the handoff file in it holds the owner's own notes: it is copied next to the install folder first, never over a file that is already there.
-async function keepHandoff(root,origin){
- const source=path.join(root,'coordinator-resume','handoff.md');if(await absent(source))return undefined;
- for(let n=1;;n++){const target=path.join(path.dirname(origin),`Pi on the Side handoff${n>1?` (${n})`:''}.md`);try{await fs.copyFile(source,target,fs.constants.COPYFILE_EXCL);return target;}catch(e){if(e.code!=='EEXIST')throw e;}}
+// ---- Settings kept for a later reinstall: one folder next to the install folder, holding only what the person chose or wrote. No credential, log or program file goes in it, and an existing folder is never written over.
+const SAVED='Pi on the Side saved settings',SAVED_TYPE='pi-on-the-side-saved-settings',SAVED_MANIFEST='saved-settings.json';
+const SAVED_FILES=['coordinator-resume/handoff.md','coordinator-resume/config.json','coordinator-resume/claude-cloud-task.txt','coordinator-resume/chatgpt-cloud-task.txt','lane-starter/settings.json','lane-starter/rules.md','lane-starter/credit.json','lane-watch.json'];
+const savedPath=(parent,n)=>path.join(parent,SAVED+(n>1?` (${n})`:''));
+async function freeSaved(parent){for(let n=1;;n++)if(await absent(savedPath(parent,n)))return savedPath(parent,n);}
+const listed=async(folder)=>{try{return await fs.readdir(folder,{withFileTypes:true});}catch(e){if(e.code==='ENOENT')return [];throw e;}};
+// The saved-settings folders in `parent` that carry Setup's own list, newest first.
+export async function savedSettings(parent){
+ const found=[];
+ for(const e of await listed(parent)){if(!e.isDirectory()||!new RegExp(`^${SAVED}( \\(\\d+\\))?$`).test(e.name))continue;const folder=path.join(parent,e.name);
+  try{const v=await json(path.join(folder,SAVED_MANIFEST));if(v.version===1&&v.type===SAVED_TYPE&&Array.isArray(v.files))found.push({...v,files:v.files.filter(name=>SAVED_FILES.includes(name)),folder});}catch{/* not one of Setup's */}}
+ return found.sort((a,b)=>b.savedAt-a.savedAt);
+}
+// Deletes only the files the list names; a folder that holds anything else stays, and this throws.
+export async function removeSaved(saved){
+ for(const name of [...saved.files,SAVED_MANIFEST])await fs.rm(path.join(saved.folder,name),{force:true});
+ for(const dir of ['coordinator-resume','lane-starter'])await fs.rmdir(path.join(saved.folder,dir)).catch(()=>{});
+ await fs.rmdir(saved.folder);
+}
+// Handoff copies that the permanent removal of 1.0.22 and earlier left next to the install folder.
+const handoffCopies=async parent=>(await listed(parent)).filter(e=>e.isFile()&&/^Pi on the Side handoff( \(\d+\))?\.md$/.test(e.name)).map(e=>path.join(parent,e.name));
+async function saveSettings(root,permissions){
+ let folder;for(;;){folder=await freeSaved(path.dirname(root));try{await fs.mkdir(folder);break;}catch(e){if(e.code!=='EEXIST')throw e;}}
+ const files=[],read=async file=>{try{await plain(file);return await fs.readFile(file);}catch(e){if(e.code==='ENOENT')return null;throw e;}};
+ const put=async(name,bytes)=>{if(bytes===null)return;files.push(name);await fs.mkdir(path.dirname(path.join(folder,name)),{recursive:true});await fs.writeFile(path.join(folder,name),bytes,{flag:'wx',mode:0o600});};
+ const parsed=async file=>{try{return JSON.parse(await fs.readFile(path.join(root,file),'utf8'));}catch{return null;}};
+ try{
+  await permissions.protect(folder,true);
+  for(const name of SAVED_FILES)if(name!=='lane-watch.json')await put(name,await read(path.join(root,name)));
+  let clients,coordinatorWakeups,watch,watched=0;
+  for(const e of await listed(path.join(root,'sessions'))){if(!e.isDirectory())continue;const dir=`sessions/${e.name}`,settings=await parsed(`${dir}/config.json`);
+   clients??=settings?.clients;coordinatorWakeups??=settings?.coordinatorWakeups;
+   const file=path.join(root,dir,'control','lane-watch.json');if(!await absent(file)){const{mtimeMs}=await fs.stat(file);if(mtimeMs>watched){watched=mtimeMs;watch=file;}}}
+  if(watch)await put('lane-watch.json',await read(watch));
+  if(!await absent(path.join(root,'coordinator-resume','control','wakeups-off')))coordinatorWakeups=false;else if(!await absent(path.join(root,'coordinator-resume','control','wakeups-on')))coordinatorWakeups=true;
+  const names=Object.fromEntries(((await parsed('connections/connections.json'))?.connections??[]).map(row=>[row?.binding?.sessionId,row?.name]).filter(([id,name])=>id&&name));
+  await fs.writeFile(path.join(folder,SAVED_MANIFEST),JSON.stringify({version:1,type:SAVED_TYPE,root,savedAt:Date.now(),clients,coordinatorWakeups,names,files},null,2)+'\n',{flag:'wx',mode:0o600});
+ }catch(e){await fs.rm(folder,{recursive:true,force:true}).catch(()=>{});throw e;}
+ return {folder,files};
+}
+// Where the handoff notes are: in the install folder (they follow the choice) and/or a file the person named elsewhere, which uninstall never touches.
+async function handoffOf(root,origin=root){
+ const inside=!await absent(path.join(root,'coordinator-resume','handoff.md'));
+ let file;try{file=JSON.parse(await fs.readFile(path.join(root,'coordinator-resume','config.json'),'utf8')).handoffFile;}catch{/* wake-ups are not set up */}
+ const rel=typeof file==='string'&&path.isAbsolute(file)?path.relative(origin,file):'';
+ return {inside,outside:rel==='..'||rel.startsWith('..'+path.sep)||path.isAbsolute(rel)?file:undefined};
+}
+const handoffStays=files=>`Your handoff file ${files.join(', ')} is outside the install folder, so it stays there`;
+// The one question every uninstall asks, and what is said when nobody can be asked.
+async function settingsQuestion(root){
+ const parent=path.dirname(root),earlier=[...(await savedSettings(parent)).map(saved=>saved.folder),...await handoffCopies(parent)],{inside,outside}=await handoffOf(root);
+ return `Do you want to keep your Pi on the Side settings for a later reinstall? Keep saves only the settings (assistant and wake-up choices, connection names, lane starter settings and rules, the credit-first switch, lane watcher settings${inside?' and your handoff notes':''}) in ${await freeSaved(parent)}, with no password, key or token.${earlier.length?' What an earlier uninstall saved stays where it is.':''} Remove deletes all of those${inside?', including your handoff notes':''}${earlier.length?`, and what an earlier uninstall saved (${earlier.join(', ')})`:''}. Both delete the program, its logs and any recovery copy of it.${outside?` ${handoffStays([outside])} with either answer.`:''}`;
+}
+const choiceNeeded=async root=>{const{inside,outside}=await handoffOf(root);return `Nothing was changed: ask the person, then run the same command again with --keep-settings to keep the settings${inside?' and handoff notes':''} for a later reinstall in ${await freeSaved(path.dirname(root))}, or with --remove-settings to delete them too, along with anything an earlier uninstall saved${outside?` (${handoffStays([outside]).replace('Your','your')} either way)`:''}.`;};
+export const askLine=async question=>{const rl=readline.createInterface({input:process.stdin,output:process.stdout});try{return (await rl.question(question+' ')).trim().toLowerCase();}finally{rl.close();}};
+// A command-line removal without a choice asks in a terminal; when nobody can be asked it changes nothing. Returns {choice}, or what to say and the exit code.
+export async function chooseSettings(root,{interactive,ask}){
+ if(!interactive())return {say:await choiceNeeded(root),code:1};
+ const answer=await ask(`${await settingsQuestion(root)} Type keep or remove, or press Enter to change nothing:`);
+ return ['keep','remove'].includes(answer)?{choice:answer}:{say:'Nothing was changed. Next: run the same command again when you are ready.',code:0};
+}
+// What the person is told after a removal: what was kept, and what only they can delete.
+export function uninstallNotes(result,choice){
+ const parts=result.installations??[],saved=parts.map(part=>part.savedTo).filter(Boolean),left=result.left??[];
+ const notes=parts.some(part=>part.handoff?.inside)?' and handoff notes':'',outside=[...new Set(parts.map(part=>part.handoff?.outside).filter(Boolean))];
+ return [saved.length?`Your settings${notes} were saved in ${saved.join(', ')}, and pots install will ask whether to use them.`:choice==='remove'?`Your settings${notes} were removed.`:'There were no settings to save.',
+  ...(outside.length?[`${handoffStays(outside)}.`]:[]),
+  ...(left.length?[`These could not be deleted, so delete them yourself: ${left.join(', ')}.`]:[]),
+  'An API key that you saved with pots credit setup stays in Windows Credential Manager (under OMP-Anthropic-API), because other programs may use it.',
+  ...(parts.some(part=>part.pasted)?['If you pasted the Pi on the Side text into ChatGPT custom instructions, please delete it there.']:[])].join(' ');
 }
 async function uninstallInstallation(root,options={},deps=uninstallDefaults){
  const preview=await previewUninstall(root,deps);if(preview.status==='already-absent'){if(preview.orphan&&options.confirmOffline){try{await deps.registry.remove(preview.id);if(await deps.registry.read(preview.id))return {status:'incomplete',root,reason:'registry-remains'};}catch{return {status:'incomplete',root,reason:'registry-removal-failed'};}}return {status:'already-absent',root};}if(preview.status!=='ready'||!options.confirmOffline)return {...preview,record:undefined};
  const final=await previewUninstall(root,deps);if(final.status!=='ready'||JSON.stringify(final.files)!==JSON.stringify(preview.files)||JSON.stringify(final.dirs)!==JSON.stringify(preview.dirs))return {status:'blocked',reason:'installation-changed',root};
- // The handoff copy comes first: if it fails, nothing has been removed yet, not even the scheduled task.
- let handoffKept;if(options.purge)try{handoffKept=await keepHandoff(root,deps.recoveryOrigin??root);}catch{return {status:'blocked',reason:'handoff-not-copied',root,note:`The handoff file could not be copied next to the install folder, so nothing was removed from ${root}. Next: make sure you can save files in the folder that holds the install folder, then run pots uninstall again.`};}
- // Order of removal. 1) Everything that can say no is asked while nothing has changed. 2) The install folder is moved in one rename, which Windows refuses while any file in it is in use (a refusal changes nothing).
- // 3) The Installed-apps entry and the Claude Code entry; if either fails the folder is moved back. 4) Only then the scheduled task, the startup launchers, the assistants' settings and, very last, the pots command.
- // A blocked or stopped uninstall therefore leaves the pots command, the wake-up task and every setting as they were. A refusal keeps its own reason (and the recovery folder when files were already moved).
-let recovery,preservedExternal=[],preservedSettings=[],programGone=false,linkRemoved=false;const removed={},left=[];
-// Only a real "in use" error reads as something using the files; a Windows helper that did not finish, a failed host removal or any other error says what happened (the cause is kept for --details).
+ // The uninstall is all or nothing: either every part is removed, or it stops with everything as it was and says so in one sentence.
+ // Order. 1) Everything that can say no is asked while nothing has changed: permissions, every settings file that will be edited (a dry run: it can be read, its entry is still ours and the file can be written), the scheduled task and the Installed-apps entry. No assistant's program is asked for anything.
+ // 2) The saved settings (only when the person keeps them), then the install folder in one rename, which Windows refuses while any file in it is in use (a refusal changes nothing).
+ // 3) Each later step that can fail can also be put back, and records how before it runs: the Installed-apps entry, the startup files, the assistants' settings (Claude Desktop, then Codex and the ChatGPT desktop app, then the Claude skill file), the scheduled task, the Claude Code entry (its settings file, edited directly), the pots command (very last, so a stopped uninstall leaves it working).
+ // If one fails, the earlier ones are put back in reverse order and the folder last; the result says whether that worked. 4) Only what cannot be put back comes after all of them: the pause link and, for a permanent purge, the recovery folder.
+let recovery,preservedExternal=[],linkRemoved=false,saved;const removed={};
+const pasted=!await absent(path.join(root,'coordinator-instructions','chatgpt-custom-instructions.txt')),handoff=await handoffOf(root,deps.recoveryOrigin??root);
+// Only a real "in use" error reads as something using the files; a Windows helper that did not finish, a settings file that could not be changed or any other error says what happened (the cause is kept for --details).
 const IN_USE=new Set(['EBUSY','EPERM','EACCES','ENOTEMPTY']);
+const detail=e=>e instanceof HelperFailure?{detail:e.detail}:UNINSTALL_ERRORS.includes(e.message)?{detail:e.message}:typeof e.code==='string'?{detail:e.code}:{};
 const stopped=e=>({status:'incomplete',root,reason:e.recovery?'recovery-kept':e.message===REVIEW?'permissions-review':IN_USE.has(e.code)?'locked-or-removal-failed':'removal-failed',registryRetained:true,recovery:e.recovery,
- ...(e instanceof HelperFailure?{note:`${e.message} Next: run pots uninstall again; if it comes back, send the Details to support.`,detail:e.detail}:UNINSTALL_ERRORS.includes(e.message)?{detail:e.message}:typeof e.code==='string'?{detail:e.code}:{})});
-// The permission checks come first and nothing is removed until they pass: a link named disabled (removed itself, never followed) goes only after them.
+ ...(e instanceof HelperFailure?{note:`${e.message} Next: run pots uninstall again; if it comes back, send the Details to support.`}:{}),...detail(e)});
 try{await deps.permissions.verify(root);await deps.permissions.verifyTree(root);}catch(e){return stopped(e);}
  const rows=final.record.assistants||[],launchers=final.record.resumeExternal||[],taskName=resumeTaskName(root),removesTask=!deps.recoveryOrigin&&deps.tasks;
  try{checkAssistants(rows);await verifiedResumeExternal(root,launchers);}catch(e){return stopped(e);}
- // Task Scheduler is asked now, while nothing has changed; the task itself is deleted last.
- if(removesTask)try{await deps.tasks.query(taskName);}catch{return {status:'blocked',reason:'task-remains',root,note:`Windows would not say whether the scheduled task ${taskName} exists, so nothing was removed and the pots command still works. Next: restart the PC, then run pots uninstall again.`};}
+ // Task Scheduler, the Installed-apps entry and every settings file are asked now, while nothing has changed; what they say is kept to put each one back.
+ let taskXml=null,savedRegistry=null;
+ if(removesTask)try{taskXml=await deps.tasks.query(taskName);}catch{return {status:'blocked',reason:'task-remains',root,note:`Windows would not say whether the scheduled task ${taskName} exists, so nothing was removed and the pots command still works. Next: restart the PC, then run pots uninstall again.`};}
+ try{savedRegistry=await deps.registry.read(preview.id);await removeAssistants(root,rows,{},null);await dryRun(root,final.record,rows,deps);}catch(e){return e.changed?{status:'blocked',reason:'host-registration-changed',root,note:`${changedText(e.file,e.label)} Nothing was removed. ${CHANGED_NEXT}`}:e.file?{status:'blocked',reason:'settings-unusable',root,note:`${unusable(e.file,e.label)} Nothing was removed. ${UNUSABLE_NEXT}`}:stopped(e);}
+ // The first change. The settings are saved only now, after every check passed, so a refusal above leaves nothing behind; the copy is deleted again if the uninstall stops.
+ if(options.settings==='keep'&&!deps.recoveryOrigin)try{saved=await saveSettings(root,deps.permissions);}catch{return {status:'blocked',reason:'settings-not-saved',root,note:`Your settings could not be saved next to the install folder, so nothing was removed from ${root}. Next: make sure you can save files in the folder that holds the install folder, then run pots uninstall again.`};}
+ const undo=[];if(saved)undo.push(['the copy of your settings',()=>removeSaved(saved)]);
+ // A link named disabled is only removed, never followed.
+ const dropLink=async base=>{const mark=path.join(base,'coordinator-resume','control','disabled');if((await fs.lstat(mark).catch(()=>null))?.isSymbolicLink()){await fs.rm(mark,{force:true});linkRemoved=true;}};
+ // Runs the recorded undo steps, last first. The folder was moved first, so it is put back last.
+ const rollback=async([problem,next,reason],e)=>{
+  const failed=[];let kept;for(const [what,run] of undo.reverse())try{await run();}catch(x){failed.push(what);kept=x.recovery??kept;}
+  return failed.length?{status:'incomplete',root,reason:kept?'recovery-kept':'rollback-failed',recovery:kept,note:`${problem} Pi on the Side then could not put back: ${failed.join('; ')}. Next: run pots install to repair, then run pots uninstall again.`,...detail(e)}
+   :{status:'incomplete',root,reason,note:`${problem} Nothing was removed and everything is as it was. ${next}`,...detail(e)};
+ };
  // root was resolved, ancestor/reparse-checked, ownership-qualified and fully re-inventoried above. Move it by same-volume rename, preserving its DACL, and verify the private destination before removing the app registration.
- try{const mark=path.join(root,'coordinator-resume','control','disabled');if((await fs.lstat(mark).catch(()=>null))?.isSymbolicLink()){await fs.rm(mark,{force:true});linkRemoved=true;}
-  if(deps.recoveryOrigin)await fs.rm(root,{recursive:true,force:false});else recovery=await deps.recover(root,deps.permissions);}catch(e){return stopped(e);}
- const undo=async refusal=>{if(recovery)try{await putBack(recovery,root,deps.permissions);}catch(e){return stopped(e);}return refusal;};
- try{if(final.record.claudeCode&&!final.hostUnverified&&await deps.integration.read())programGone=(await deps.integration.remove(final.record.claudeCode.exe))?.gone===true;}catch(e){return undo(stopped(e));}
- try{await deps.registry.remove(preview.id);if(await deps.registry.read(preview.id))return undo({status:'incomplete',root,reason:'registry-remains'});}catch{return undo({status:'incomplete',root,reason:'registry-removal-failed'});}
- // Point of no return: the install folder is gone and unlisted. What follows finishes the job, and whatever cannot be finished is said, never hidden.
- try{if(options.purge&&recovery){await fs.rm(recovery,{recursive:true,force:false});await fs.rmdir(path.dirname(recovery));}else if(recovery)await removeNodeCopies(recovery);}catch{if(options.purge)left.push(`Some files in ${recovery} could not be deleted because something is using them. Next: quit your assistant apps and OMP completely, then delete that folder yourself.`);/* a node copy kept in the recovery folder is harmless */}
- if(removesTask)try{await deps.tasks.remove(taskName,resumeTaskMark(root));}catch{left.push(`Windows would not delete the scheduled task ${taskName}. Next: open Task Scheduler and delete that task.`);}
- try{preservedExternal=await removeResumeExternal(root,launchers);}catch{left.push(`A startup file for the wake-ups could not be deleted. Next: delete it yourself: ${launchers.map(r=>r.path).join(', ')}.`);}
- {const apps=await removeAssistants(root,rows,removed);preservedExternal=[...preservedExternal,...apps.files];preservedSettings=apps.settings;}
- if(left.length)return {status:'incomplete',root,reason:'removed-with-leftovers',leftovers:true,note:left.join(' '),recovery,preservedExternal,preservedSettings,commandRemoved:removed.command===true};
+ try{if(deps.recoveryOrigin){await dropLink(root);await fs.rm(root,{recursive:true,force:false});}else recovery=await deps.recover(root,deps.permissions); }catch(e){if(saved)await removeSaved(saved).catch(()=>{});return stopped(e);}
+ if(recovery)undo.push(['the install folder',()=>putBack(recovery,root,deps.permissions)]);
+ let step=['Pi on the Side could not finish removing itself.','Next: run pots uninstall again; if it comes back, send the Details to support.','removal-failed'];
+ try{
+  step=['Windows would not remove the Pi on the Side entry under Installed apps.','Next: run pots uninstall again.','registry-removal-failed'];
+  if(savedRegistry)undo.push(['the Installed apps entry',()=>deps.registry.write(preview.id,{DisplayName:savedRegistry.name,DisplayVersion:savedRegistry.version,Publisher:savedRegistry.publisher,InstallLocation:savedRegistry.location,UninstallString:savedRegistry.command,PiOwnedRoot:savedRegistry.root,DisplayIcon:savedRegistry.icon})]);
+  await deps.registry.remove(preview.id);step=['Windows still lists Pi on the Side under Installed apps.','Next: run pots uninstall again; if it comes back, remove the entry in Settings > Apps.','registry-remains'];if(await deps.registry.read(preview.id))throw Error('registry entry remains');
+  step=['A startup file for the wake-ups could not be deleted.','Next: close any program that uses it, then run pots uninstall again.','removal-failed'];
+  preservedExternal=await removeResumeExternal(root,launchers,undo);
+  step=['A settings file that holds a Pi on the Side entry could not be changed.',UNUSABLE_NEXT,'removal-failed'];
+  if(!deps.recoveryOrigin){for(const row of rows)if(row.kind==='claude-desktop')await cutEntry(()=>planClaudeDesktop(root,row),undo);for(const row of rows)if(row.kind==='codex')await cutEntry(()=>planCodex(root,row),undo);}
+  const skill=await removeAssistants(root,rows.filter(r=>r.kind==='claude-skill'),removed,undo);preservedExternal=[...preservedExternal,...skill.files];
+  if(removesTask){step=[`Windows would not delete the scheduled task ${taskName}.`,'Next: restart the PC, then run pots uninstall again.','removal-failed'];const mark=resumeTaskMark(root);
+   if(taskXml?.includes(mark))undo.push([`the scheduled task ${taskName}`,async()=>{if(await deps.tasks.query(taskName)===null){await deps.tasks.register(taskName,taskXml);await deps.tasks.start(taskName);}}]);
+   await deps.tasks.remove(taskName,mark);}
+  if(final.record.claudeCode&&!deps.recoveryOrigin){step=['Claude Code\'s settings file could not be changed.',UNUSABLE_NEXT,'removal-failed'];for(const spot of claudeSpots(final.record))await cutEntry(()=>planClaudeCode(root,final.record,deps,spot),undo);}
+  step=['The pots command could not be deleted.',UNUSABLE_NEXT,'removal-failed'];
+  const command=await removeAssistants(root,rows.filter(r=>r.kind==='pots-command'),removed,undo);preservedExternal=[...preservedExternal,...command.files];
+ }catch(e){return rollback(e.changed?[changedText(e.file,e.label),CHANGED_NEXT,'removal-failed']:e.file?[unusable(e.file,e.label),UNUSABLE_NEXT,'removal-failed']:step,e);}
+ // The folders Setup made for an assistant go once they are empty, deepest first; a link put there since is left.
+ if(!deps.recoveryOrigin)for(const dir of [...final.record.createdDirs??[]].sort((a,b)=>b.length-a.length))if(path.isAbsolute(dir)&&(await fs.lstat(dir).catch(()=>null))?.isDirectory())await fs.rmdir(dir).catch(()=>{});
+ // Past this point nothing can be put back. The pause link goes with the folder it was in; a permanent purge deletes the recovery folder last, and says plainly if Windows will not.
+ if(recovery)try{await dropLink(recovery);}catch{/* a link inside the recovery folder the person keeps is part of that folder */}
  const commandRemoved=removed.command===true; // only what this uninstall really deleted: a command the person had already deleted is not claimed
- return {status:'uninstalled',root,activeFilesRemaining:0,registryPresent:false,preservedExternal,preservedSettings,commandRemoved,claudeCodeKept:final.hostUnverified||programGone,claudeCodeGone:programGone,recovery:options.purge?'none: permanent purge confirmed':recovery,handoffKept,linkRemoved,scope:'Recorded installation only; modified external resume launchers are preserved. Unrecorded downloads, manual copies and host-installed adapters are not claimed removed.'};
+ try{if(options.purge&&recovery){await fs.rm(recovery,{recursive:true,force:false});await fs.rmdir(path.dirname(recovery));}else if(recovery)await removeNodeCopies(recovery);}catch{if(options.purge)return {status:'incomplete',root,reason:'purge-not-finished',leftovers:true,note:`Some files in ${recovery} could not be deleted because something is using them. Next: quit your assistant apps and OMP completely, then delete that folder yourself.${saved?` Your settings are saved in ${saved.folder}.`:''}`,recovery,preservedExternal,commandRemoved,linkRemoved};/* a node copy kept in the recovery folder is harmless */}
+ return {status:'uninstalled',root,activeFilesRemaining:0,registryPresent:false,preservedExternal,commandRemoved,recovery:options.purge?'none: permanent purge confirmed':recovery,savedTo:saved?.folder,pasted,handoff,linkRemoved,scope:'Recorded installation only; modified external resume launchers are preserved. Unrecorded downloads, manual copies and host-installed adapters are not claimed removed.'};
 }
 // Recovery folders are considered only for a confirmed permanent purge. Each
 // archive must retain the selected installation's marker, original root and
@@ -409,18 +641,20 @@ export const listedRoots=async deps=>(await deps.registry.list()).filter(p=>type
 // Pausing the watchdog only serves the removal. When the uninstall ends with the install still in place, the pause Setup wrote is taken away
 // again; a pause the owner wrote (Disable-Resume) is never Setup's to remove.
 export async function uninstall(root,options={},deps=uninstallDefaults){
+ // The person's choice about settings is a permanent removal either way: keeping them means saving a copy first.
+ if(options.settings)options={...options,purge:true,confirmPurge:true};
  const paused=[];
  try{return await uninstallAll(root,options,deps,paused);}
  finally{await unpause(paused);}
 }
 const unpause=async markers=>{for(const marker of markers){try{if((await fs.stat(marker)).size===0)await fs.unlink(marker);}catch{/* removed with the install */}}};
-// --ui, after the person's yes: pauses the watchdogs, previews the removal and asks the person (`ask`). A preview that comes back blocked, or a window that fails or times out, takes the pause away again, so a removal that never started does not leave wake-ups off.
-// An answer of cancel keeps the pause, as the first window says.
+// --ui: pauses the watchdogs, previews the removal and asks the person the one question (`ask`). A preview that comes back blocked, an answer of cancel, or a window that fails or times out takes the pause away again, so a removal that never started does not leave wake-ups off.
 export async function uiPreview(root,options,resumable,deps=uninstallDefaults,ask=uiConfirm){
  const paused=[];
  try{for(const target of resumable)if(await disableResume(target))paused.push(path.join(target,'coordinator-resume','control','disabled'));
   const preview=await uninstall(root,options,deps);if(preview.status!=='preview'){await unpause(paused);return {preview,paused};}
-  return {preview,paused,mode:await ask(preview.installations.map(p=>p.root+' ('+p.files.length+' owned files)').join('\n'))};}
+  const mode=await ask(`Remove Pi on the Side from ${preview.installations.map(p=>p.root).join(', ')}? Close your OMP windows and assistant apps first. ${await settingsQuestion(root)}`);if(mode==='cancel')await unpause(paused);
+  return {preview,paused,mode};}
  catch(e){await unpause(paused);throw e;}
 }
 async function uninstallAll(root,options,deps,paused){
@@ -434,37 +668,45 @@ async function uninstallAll(root,options,deps,paused){
  }
  if(options.all)for(const base of new Set(unique.map(r=>path.join(path.dirname(r),'Pi on the Side Recovery')))){if(await absent(base))continue;await plain(base,true);const unknown=(await fs.readdir(base)).filter(name=>!unique.some(r=>name.startsWith(installationId(r)+'-')));if(unknown.length)return {status:'blocked',reason:'unverified-recovery-containers',items:unknown.map(name=>path.join(base,name))};}
  const targets=unique.map(root=>({root,deps,orphan:orphanRoots.some(p=>same(p,root))})),empty=[];
- if(options.purge)for(const p of unique)for(const item of await recoveryTargets(p,deps)){if(item.empty){empty.push(item.empty);continue;}targets.push({...item,deps:{...deps,recoveryOrigin:p,registry:{read:async()=>null,remove:async()=>{}},integration:{read:async()=>null,remove:async()=>{}}}});}
+ if(options.purge)for(const p of unique)for(const item of await recoveryTargets(p,deps)){if(item.empty){empty.push(item.empty);continue;}targets.push({...item,deps:{...deps,recoveryOrigin:p,registry:{read:async()=>null,remove:async()=>{}}}});}
  if(options.confirmOffline&&(!options.purge||options.confirmPurge))for(const item of targets)if(!item.deps.recoveryOrigin&&!await absent(item.root)&&await disableResume(item.root))paused.push(path.join(item.root,'coordinator-resume','control','disabled'));
  const previews=[];for(const item of targets)previews.push(await previewUninstall(item.root,item.deps));if(previews.some(p=>!['ready','already-absent'].includes(p.status)))return {status:'blocked',installations:previews.map(({record,...p})=>p)};
- if(!options.confirmOffline)return {status:'preview',installations:previews.map(({record,...p})=>p),emptyRecoveryContainers:empty};if(options.purge&&!options.confirmPurge)return {status:'confirmation-required',note:'Permanent deletion includes active files and verified recovery archives. Your handoff file (coordinator-resume\\handoff.md) is kept: it is copied next to the install folder first, and anyone who can open that folder can read it.'};
+ if(!options.confirmOffline)return {status:'preview',installations:previews.map(({record,...p})=>p),emptyRecoveryContainers:empty};if(options.purge&&!options.confirmPurge)return {status:'confirmation-required',note:'Permanent deletion includes active files and verified recovery archives, so it needs a separate confirmation.'};
  // A leftover entry was chosen because its folder was gone. If the folder is back by now (a drive or network folder that reconnected), it is a working install again and plain uninstall leaves it alone.
  const results=[];for(const item of targets){if(item.orphan&&!await absent(item.root)){results.push({status:'already-absent',root:item.root,cameBack:true});continue;}const r=await uninstallInstallation(item.root,options,item.deps);results.push(r);if(!['uninstalled','already-absent'].includes(r.status))break;if(item.container){try{await deps.permissions.verify(item.container);await fs.rmdir(item.container);}catch{return {status:'incomplete',reason:'recovery-container-remains',installations:results};}}}
  if(results.length===targets.length)for(const p of empty){try{await deps.permissions.verify(p);await fs.rmdir(p);}catch{return {status:'incomplete',reason:'recovery-container-remains',installations:results};}}
  if(options.purge&&results.length===targets.length)for(const p of new Set(unique.map(r=>path.join(path.dirname(r),'Pi on the Side Recovery')))){if(!await absent(p)&&!(await fs.readdir(p)).length){try{await deps.permissions.verify(p);await fs.rmdir(p);}catch{return {status:'incomplete',reason:'recovery-parent-remains',installations:results};}}}
  const final={status:results.length===targets.length&&results.every(r=>['uninstalled','already-absent'].includes(r.status))?'uninstalled':'incomplete',installations:results};
+ // Keeping nothing covers what earlier uninstalls saved, too. This comes after the removal, so a stopped uninstall loses none of it.
+ if(options.settings==='remove'&&final.status==='uninstalled'){final.left=[];for(const parent of new Set(unique.map(r=>path.dirname(r)))){for(const saved of await savedSettings(parent))await removeSaved(saved).catch(()=>final.left.push(saved.folder));for(const file of await handoffCopies(parent))await fs.rm(file,{force:true}).catch(()=>final.left.push(file));}}
  return final;
 }
 
-async function uiConfirm(targets){const out=await psRun("$ErrorActionPreference='Stop';Add-Type -AssemblyName System.Windows.Forms;$m='Selected installation roots:'+[Environment]::NewLine+$env:PI_UNINSTALL_TARGETS+[Environment]::NewLine+[Environment]::NewLine+'Remove these recorded Pi on the Side installations? Close their OMP/bridge clients first. Shared OMP, Node, Sesori and project files are not removed.'+[Environment]::NewLine+[Environment]::NewLine+'YES: recoverable removal to a verified private recovery archive.'+[Environment]::NewLine+'NO: permanent purge, including history, receipts and credentials. Your handoff file is copied next to the install folder first, and anyone who can open that folder can read it.'+[Environment]::NewLine+'CANCEL: change nothing.';$a=[Windows.Forms.MessageBox]::Show($m,'Pi on the Side uninstall',[Windows.Forms.MessageBoxButtons]::YesNoCancel,[Windows.Forms.MessageBoxIcon]::Warning,[Windows.Forms.MessageBoxDefaultButton]::Button3);if($a -eq 'Yes'){'recover'}elseif($a -eq 'No'){$b=[Windows.Forms.MessageBox]::Show('Permanently delete all recorded Pi files, credentials, receipts, logs and recovery data? Your handoff file is copied next to the install folder first, and anyone who can open that folder can read it. Files outside the install folder that you changed after Setup wrote them stay where they are. This cannot be undone.','Confirm permanent purge',[Windows.Forms.MessageBoxButtons]::YesNo,[Windows.Forms.MessageBoxIcon]::Warning,[Windows.Forms.MessageBoxDefaultButton]::Button2);if($b -eq 'Yes'){'purge'}else{'cancel'}}else{'cancel'}",{PI_UNINSTALL_TARGETS:targets},300000);return out;}
+async function uiConfirm(question){return psRun("$ErrorActionPreference='Stop';Add-Type -AssemblyName System.Windows.Forms;$n=[Environment]::NewLine;$m=$env:PI_UNINSTALL_QUESTION+$n+$n+'YES: keep the settings.'+$n+'NO: remove everything.'+$n+'CANCEL: change nothing.';$a=[Windows.Forms.MessageBox]::Show($m,'Pi on the Side uninstall',[Windows.Forms.MessageBoxButtons]::YesNoCancel,[Windows.Forms.MessageBoxIcon]::Warning,[Windows.Forms.MessageBoxDefaultButton]::Button3);if($a -eq 'Yes'){'keep'}elseif($a -eq 'No'){'remove'}else{'cancel'}",{PI_UNINSTALL_QUESTION:question},300000);}
+const uiShow=text=>psRun("Add-Type -AssemblyName System.Windows.Forms;[void][Windows.Forms.MessageBox]::Show($env:PI_UNINSTALL_RESULT,'Pi on the Side uninstall')",{PI_UNINSTALL_RESULT:text},300000);
+// The window says it in sentences; the full record goes to the console only.
+function uiSentence(result,choice){
+ const parts=result.installations??[],why=parts.find(part=>!['uninstalled','ready','already-absent'].includes(part.status))??result,kept=parts.flatMap(part=>part.preservedExternal??[]);
+ if(result.status==='uninstalled')return `Pi on the Side was removed. ${uninstallNotes(result,choice)}${kept.length?` These files were kept because they were changed after Setup wrote them: ${kept.join(', ')}.`:''}`;
+ return why.note??`Pi on the Side was not removed completely. Next: open PowerShell and run pots uninstall --details to see why.`;
+}
 if(process.argv[1]&&path.resolve(process.argv[1])===fileURLToPath(import.meta.url)){
  try {
   const [root,...flags]=process.argv.slice(2);
   if(root&&flags[0]==='--track-claude-code'&&flags.length===2){console.log(JSON.stringify(await trackClaudeCode(root,flags[1])));process.exit(0);}
-  if(!root||flags.some(f=>!['--all','--ui','--confirm-offline','--purge','--confirm-purge'].includes(f))||new Set(flags).size!==flags.length)throw Error('uninstall usage: <installation-root> [--all] [--confirm-offline] [--purge --confirm-purge]');
-  const options={all:flags.includes('--all'),confirmOffline:flags.includes('--confirm-offline'),purge:flags.includes('--purge'),confirmPurge:flags.includes('--confirm-purge')};
+  if(!root||flags.some(f=>!['--all','--ui','--confirm-offline','--keep-settings','--remove-settings'].includes(f))||new Set(flags).size!==flags.length||flags.includes('--keep-settings')&&flags.includes('--remove-settings'))throw Error(UNINSTALL_ERRORS.at(-1));
+  const options={all:flags.includes('--all'),confirmOffline:flags.includes('--confirm-offline'),settings:flags.includes('--keep-settings')?'keep':flags.includes('--remove-settings')?'remove':undefined};
+  if(!flags.includes('--ui')&&options.confirmOffline&&!options.settings){const asked=await chooseSettings(path.resolve(root),{interactive:()=>process.stdin.isTTY===true&&process.stdout.isTTY===true,ask:askLine});if(!asked.choice){console.log(asked.say);process.exit(asked.code);}options.settings=asked.choice;}
   let preview,paused=[];
   if(flags.includes('--ui')){
    const roots=options.all?await listedRoots(uninstallDefaults):[root];if(!roots.includes(root))roots.push(root);
    const resumable=[];for(const target of [...new Set(roots)])if(!await absent(target)){await rootPath(target);const record=await readRecord(target);if(record.software&&Object.keys(record.software).some(resumeLocation))resumable.push(target);}
-   if(resumable.length&&await psRun("Add-Type -AssemblyName System.Windows.Forms;if([Windows.Forms.MessageBox]::Show('Pause the recorded coordinator resume watchdogs before inspecting uninstall? This disables future automatic CLI launches and waits up to 17 seconds. No installed files are removed yet. If removal is cancelled, resume remains disabled for safety.','Pause coordinator resume',[Windows.Forms.MessageBoxButtons]::YesNo,[Windows.Forms.MessageBoxIcon]::Warning,[Windows.Forms.MessageBoxDefaultButton]::Button2) -eq 'Yes'){'yes'}else{'no'}",{},300000)!=='yes')process.exit(0);
-   const shown=await uiPreview(root,{all:options.all,purge:options.purge},resumable);preview=shown.preview;paused=shown.paused;
-   if(preview.status!=='preview'){console.log(JSON.stringify(preview,null,2));await psRun("Add-Type -AssemblyName System.Windows.Forms;[void][Windows.Forms.MessageBox]::Show($env:PI_UNINSTALL_RESULT,'Pi on the Side uninstall blocked')",{PI_UNINSTALL_RESULT:[...(preview.installations??[]).map(p=>p.note).filter(Boolean),JSON.stringify(preview,null,2)].join('\n\n')},300000);process.exit(1);}
-   const mode=shown.mode;
-   if(mode==='cancel')process.exit(0);options.confirmOffline=true;options.purge=options.confirmPurge=mode==='purge';
+   const shown=await uiPreview(root,{all:options.all},resumable);preview=shown.preview;paused=shown.paused;
+   if(preview.status!=='preview'){console.log(JSON.stringify(preview,null,2));await uiShow(uiSentence(preview));process.exit(1);}
+   if(shown.mode==='cancel')process.exit(0);options.confirmOffline=true;options.settings=shown.mode;
   }
   let result;try{result=await uninstall(root,options);}finally{await unpause(paused);}console.log(JSON.stringify(result,null,2));
-  if(flags.includes('--ui'))await psRun("Add-Type -AssemblyName System.Windows.Forms;[void][Windows.Forms.MessageBox]::Show($env:PI_UNINSTALL_RESULT,'Pi on the Side uninstall result')",{PI_UNINSTALL_RESULT:JSON.stringify(result,null,2)},300000);
+  if(flags.includes('--ui'))await uiShow(uiSentence(result,options.settings));
   process.exitCode=['uninstalled','preview'].includes(result.status)?0:1;
  }catch(e){console.error(e instanceof HelperFailure?e.report():e.message===REVIEW?reviewText('pots uninstall'):UNINSTALL_ERRORS.includes(e.message)?e.message:'uninstall refused; inspect the installation locally');process.exitCode=1;}
 }

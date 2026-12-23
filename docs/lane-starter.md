@@ -96,7 +96,7 @@ A lane that is recovering by itself (see [Recovery by itself](lane-watch.md#reco
 
 ### Reading the state line
 
-`pots lane state docs-fix` prints one line, and its advisor part comes last, for example `...; advisor test/advisor-b (you chose test/advisor-a; OMP used another model), 1 note(s) not answered yet - follow-ups used 2 of 2` (the model names here are made up). Every phrase in it, and what to do when the model is not the one you chose, is explained in [Lane state and the advisor model](lane-advisor.md#reading-the-advisor-part). The assistant tool `bridge_lane_state` returns the same words in its `advisor` field. While a lane shows `busy`, a `turn ...` part comes before the advisor part (for example `turn running, session file last written 8:00 pm, waiting on tool bash`); the assistant tool returns it in its `turn` field. An idle lane adds `OMP is waiting on ...` right after the state when OMP is waiting on a background command or helper that is still running, and a restored lane adds `restored at <time>` after the last plan; the tool returns them in its `waiting` and `restored` fields (see [Continuing a stopped lane](operations.md#continuing-a-stopped-lane-and-spending-limits)).
+`pots lane state docs-fix` prints one line, and its advisor part comes last, for example `...; advisor test/advisor-b (you chose test/advisor-a; OMP used another model), 1 note(s) not answered yet - follow-ups used 2 of 2` (the model names here are made up). Every phrase in it, and what to do when the model is not the one you chose, is explained in [Lane state and the advisor model](lane-advisor.md#reading-the-advisor-part). The assistant tool `bridge_lane_state` returns the same words in its `advisor` field. While a lane shows `busy`, a `turn ...` part comes before the advisor part (for example `turn running, session file last written 8:00 pm, waiting on tool bash`); the assistant tool returns it in its `turn` field. An idle lane adds `OMP is waiting on ...` right after the state when OMP is waiting on a background command or helper that is still running, and a restored lane adds `restored at <time>` after the last plan. A lane whose queued tasks the bridge held after a turn it could not match, and then freed by itself, adds `queued tasks were held after a turn the bridge could not match; it freed them itself at <time>`. The tool returns these in its `waiting`, `restored` and `released` fields (see [Continuing a stopped lane](operations.md#continuing-a-stopped-lane-and-spending-limits)).
 
 ## Settings
 
@@ -114,7 +114,10 @@ You see (with your own paths; the model names are the ones OMP has now):
       Advisor:       OMP's advisor model (<model>)
       Advisor follow-ups per task: 2
       Limits:        none
+      Credit first:  off
     Lane rules: <install folder>\lane-starter\rules.md (edit it to change what every new lane is told)
+
+`Credit first:` shows the credit-first setting (see [Use your API credit first](#use-your-api-credit-first-windows)): `on`, `off`, `not available on this system` (when this is not Windows) or `could not be read`.
 
 Before your first real `pots lane new`, a line is added: `These files are created the first time you start a lane. Until then the defaults above apply.` `--dry-run` and `--settings` never create or change a file, and neither does a start that fails before the lane is on your list: the files are written only after the first lane is on your list with its starter files complete (a later problem, such as the window not being ready, does not undo them).
 
@@ -205,7 +208,7 @@ Pi on the Side always adds this short block below your rules. It is not a settin
 - Only write that line when you are really finished. If notes arrive after it, Pi on the Side will ask you to answer them; then end with LANE-FINISHED again.
 ```
 
-When the advisor is off, the first bullet and the last sentence are left out.
+When the advisor is off, the first bullet and the last sentence are left out. A lane that starts on your API credit (see [Use your API credit first](#use-your-api-credit-first-windows)) gets one more bullet before the finish line: `- Never print or save environment variables; they can hold secrets.`
 
 ### Limits
 
@@ -431,7 +434,7 @@ The help does not say whether a saved login or an API key wins when both are in 
 
 What Pi on the Side does with your environment:
 
-- `pots lane new` and `pots lane restore` open the lane's window with the environment of the terminal where you ran them. In both cases only Pi on the Side's own controller secret is left out. So set the key in that terminal first, then start the lane:
+- `pots lane new` and `pots lane restore` open the lane's window with the environment of the terminal where you ran them. In both cases only Pi on the Side's own controller secret is left out. The one exception is credit-first (see [Use your API credit first](#use-your-api-credit-first-windows)): a lane that falls back to your normal login, and a restore of a lane that was started on the credit, are also started without `ANTHROPIC_API_KEY` and `OMP_PROFILE`, even if your terminal had them. So set the key in that terminal first, then start the lane:
 
 ```powershell
 $env:ANTHROPIC_API_KEY = '<your key>'
@@ -447,7 +450,7 @@ pots lane new <name> --task <file>
 
 - A start that fails while it copies `--source` deletes nothing: it leaves its private staging folder and names it (only an empty folder this run had just made is removed, with a plain remove). Once the lane's folder is in place, Pi on the Side never deletes anything in it: not after a failed start, not with `pots lane close`, not when you uninstall.
 - It never edits your OMP settings; the per-lane advisor choice lives in the lane's own private files in the install folder. The separate command `pots doctor --fix-advisor --yes` is the only command that edits a file in OMP's folder, and only when you run it. (`pots lane new` makes OMP write its own session there, as any OMP run does.)
-- It never reads your credentials. It reads only OMP's list of models and its model roles, and from OMP's advisor record only the role, the provider, the model and the time. `pots doctor` also reads OMP's advisor list file `WATCHDOG.yml`, and nothing else in OMP's folder.
+- It never reads OMP's credentials. It reads only OMP's list of models and its model roles, and from OMP's advisor record only the role, the provider, the model and the time, plus whether an answer failed and its error text (to recognize a usage limit). The one other secret it handles is the API key you save for credit-first, which only Windows PowerShell reads from the Windows credential store (see [Use your API credit first](#use-your-api-credit-first-windows)). `pots doctor` also reads OMP's advisor list file `WATCHDOG.yml`, and nothing else in OMP's folder.
 - It does not pick models for you by price or quota; you choose, or OMP's own defaults are used.
 - It does not add an assistant tool: starting a lane opens a window and spends money, so it stays a command that you, or your assistant's terminal, type.
 

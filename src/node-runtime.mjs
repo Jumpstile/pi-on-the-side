@@ -116,7 +116,8 @@ export async function ownNode({ root, source = process.execPath, permissions, ve
     if (await version(target) !== wanted) throw new Error('version check failed');
   } catch (error) {
     if (made) {
-      if (error.code !== 'EEXIST' && bytes && await fs.readFile(target).then(data => data.equals(bytes), () => false)) await fs.unlink(target).catch(() => {});
+      // This run made the folder, so a file left in it (even half written) is its own. EEXIST means someone else's file.
+      if (error.code !== 'EEXIST' && bytes) await fs.unlink(target).catch(() => {});
       await fs.rmdir(folder).catch(() => {});
     } else if (error.code === 'EEXIST') {
       notes.push(`Node ${wanted} was not downloaded because its folder already exists. Pi on the Side left that folder alone and kept using its current Node. Next: move the folder "${folder}" somewhere safe, then run pots install again${existing ? ' in an hour' : ''}.`);

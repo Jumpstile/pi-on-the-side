@@ -14,6 +14,8 @@ async function exists(p) {
   catch (error) { if (error.code === 'ENOENT') return false; throw error; }
 }
 const sessionId = '00000000-0000-4000-8000-000000000071';
+// Claude Code's settings file: our entry between the person's own lines (null: the same file without it).
+const claudeText = entry => JSON.stringify({ theme: 'dark', mcpServers: { ...(entry ? { 'omp-session-bridge': entry } : {}), other: { command: 'keep' } } }, null, 2) + '\n';
 
 async function fixture(t, { permissions, processIds = [], registryEntry = null, claude = false, hostUnreadable = false } = {}) {
   const temp = await fs.realpath(os.tmpdir());
@@ -37,24 +39,21 @@ async function fixture(t, { permissions, processIds = [], registryEntry = null, 
   const command = 'node fixture-uninstaller';
   const record = { version: 1, type: 'pi-on-the-side-uninstall', root, id: installationId(root), nodeExecutable: 'node.exe',
     command, software: { 'uninstall.mjs': hash(software) } };
-  let integration = null;
-  if (claude) {
-    const entry = { type: 'stdio', command: 'node.exe', args: [path.join(root, 'mcp.mjs')], env: { OMP_BRIDGE_STATE: path.join(root, 'connections') } };
-    record.claudeCode = { exe: path.join(base, 'claude.exe') };
-    integration = typeof claude === 'function' ? claude(entry) : entry;
-  }
+  // The settings file is there, with our entry, whether or not the record names Claude Code: the removal edits only a recorded one.
+  const claudeFile = path.join(base, 'home', '.claude.json');
+  const entry = { type: 'stdio', command: 'node.exe', args: [path.join(root, 'mcp.mjs')], env: { OMP_BRIDGE_STATE: path.join(root, 'connections') } };
+  const written = hostUnreadable ? '{"mcpServers":' : claudeText(typeof claude === 'function' ? claude(entry) : entry);
+  await fs.mkdir(path.dirname(claudeFile)); await fs.writeFile(claudeFile, written);
+  if (claude) record.claudeCode = { exe: path.join(base, 'claude.exe'), file: claudeFile, command: 'node.exe' };
   await fs.writeFile(path.join(root, 'uninstall-record.json'), JSON.stringify(record));
   const registrations = new Map();
   if (registryEntry) registrations.set(record.id, registryEntry);
   const registry = { read: async id => registrations.get(id) ?? null, remove: async id => registrations.delete(id),
     write: async (id, value) => registrations.set(id, value), list: async () => [...registrations.values()].map(row => row.root) };
-  let removedHost = 0;
-  let hostReads = 0;
-  const host = { read: async () => { hostReads++; if (hostUnreadable) throw Error('unreadable'); return integration; }, remove: async () => { removedHost++; integration = null; } };
   const defaultPermissions = { verify: async () => {}, verifyTree: async () => {}, protect: async () => {} };
   const deps = { platform: 'win32', registry, processes: async () => processIds, permissions: permissions || defaultPermissions,
-    recover: uninstallDefaults.recover, integration: host, audit: async () => [] };
-  return { base, root, record, credential, sessionConfig, deps, registrations, host, get removedHost() { return removedHost; }, get hostReads() { return hostReads; } };
+    recover: uninstallDefaults.recover, integration: { file: claudeFile }, audit: async () => [] };
+  return { base, root, record, credential, sessionConfig, deps, registrations, claudeFile, written, settings: () => fs.readFile(claudeFile, 'utf8') };
 }
 
 test('installation ownership registration records only the synthetic private root and rejects a foreign registration', async t => {
@@ -111,7 +110,7 @@ test('default removal uses verified same-volume recovery and preserves controlle
   assert.deepEqual(await fs.readFile(path.join(recovered, 'credentials', 'controller.json')), f.credential);
   assert.deepEqual(await fs.readFile(path.join(recovered, 'sessions', sessionId, 'config.json')), f.sessionConfig);
   assert.equal(f.registrations.has(f.record.id), false);
-  assert.equal(f.removedHost, 0);
+  assert.equal(await f.settings(), f.written, 'a settings file the record does not name is never edited');
 });
 
 test('the lane list backups (connections.json.bak1 to .bak5) do not block uninstall and are kept in the recovery copy; a .bak6 is a stranger\'s file and still blocks', async t => {
@@ -136,10 +135,10 @@ test('the install folder typed in different letter case is accepted; a really di
   await assert.rejects(uninstall(other.root, {}, other.deps), /installation ownership missing/);
 });
 
-test('a wake-up file the person made that Setup never recorded stops removal (default and purge); it is not moved, not deleted and is named', async t => {
+test('a wake-up file the person made that Setup never recorded stops removal (default and remove); it is not moved, not deleted and is named', async t => {
   const f = await fixture(t), mine = path.join(f.root, 'coordinator-resume', 'config.json');
   await fs.mkdir(path.dirname(mine)); await fs.writeFile(mine, 'my own settings');
-  for (const options of [{ confirmOffline: true }, { confirmOffline: true, purge: true, confirmPurge: true }]) {
+  for (const options of [{ confirmOffline: true }, { confirmOffline: true, settings: 'remove' }]) {
     const result = await uninstall(f.root, options, f.deps);
     assert.deepEqual([result.status, result.installations[0].reason, result.installations[0].items], ['blocked', 'unverified-files', ['coordinator-resume/config.json']]);
     assert.equal(await fs.readFile(mine, 'utf8'), 'my own settings');
@@ -186,48 +185,46 @@ test('a private-permission refusal stops uninstall before the wake-up task is re
   assert.deepEqual([stuck.installations[0].reason, stuck.installations[0].recovery, stuck.installations[0].registryRetained], ['recovery-kept', kept, true]);
 });
 
-test('permanent purge requires separate confirmation and only affects the synthetic root', async t => {
+test('removing the settings takes the whole install in one step, leaves no private copy and only affects the synthetic root', async t => {
   const f = await fixture(t);
-  const blocked = await uninstall(f.root, { confirmOffline: true, purge: true }, f.deps);
-  assert.equal(blocked.status, 'confirmation-required');
-  assert.equal(await fs.readFile(path.join(f.root, 'credentials', 'controller.json'), 'utf8'), 'controller-credential-fixture-bytes');
-  const purged = await uninstall(f.root, { confirmOffline: true, purge: true, confirmPurge: true }, f.deps);
-  assert.equal(purged.status, 'uninstalled');
-  assert.equal(purged.installations[0].recovery, 'none: permanent purge confirmed');
+  assert.equal((await uninstall(f.root, { confirmOffline: true, settings: 'remove' }, f.deps)).status, 'uninstalled');
   assert.equal(await exists(f.root), false);
-  assert.equal(f.removedHost, 0);
+  assert.equal(await exists(path.join(f.base, 'Pi on the Side Recovery')), false);
+  assert.equal(await f.settings(), f.written, 'a settings file the record does not name is never edited');
 });
 
-test('Claude Code is only asked about when the install says it connected it; a changed entry blocks, a reformatted one does not', async t => {
+test('Claude Code\'s settings file is edited only when the install says it connected it, and only our entry is cut out; a changed entry or an unreadable file stops the removal; a reformatted entry is still ours', async t => {
   const owned = await fixture(t, { claude: true });
   const result = await uninstall(owned.root, { confirmOffline: true }, owned.deps);
   assert.equal(result.status, 'uninstalled');
-  assert.equal(owned.removedHost, 1);
+  assert.equal(await owned.settings(), claudeText(null), 'our entry is gone and every other byte stays');
 
   // Claude Code rewrote the entry with another key order and an extra field: it is still ours.
   const rewritten = await fixture(t, { claude: entry => ({ env: entry.env, extra: 1, args: entry.args, command: entry.command, type: entry.type }) });
   assert.equal((await uninstall(rewritten.root, { confirmOffline: true }, rewritten.deps)).status, 'uninstalled');
-  assert.equal(rewritten.removedHost, 1);
+  assert.equal(await rewritten.settings(), claudeText(null));
 
   // The entry now points somewhere else: not ours, nothing removed.
   const foreign = await fixture(t, { claude: entry => ({ ...entry, command: 'foreign' }) });
   const refused = await uninstall(foreign.root, { confirmOffline: true }, foreign.deps);
   assert.equal(refused.status, 'blocked');
   assert.equal(refused.installations[0].reason, 'host-registration-changed');
-  assert.equal(foreign.removedHost, 0);
+  assert.ok(refused.installations[0].note.includes(foreign.claudeFile), refused.installations[0].note);
+  assert.equal(await foreign.settings(), foreign.written);
   assert.equal(await fs.readFile(path.join(foreign.root, 'credentials', 'controller.json'), 'utf8'), 'controller-credential-fixture-bytes');
 
-  // A settings file that cannot be read (too big, a link, half written) must not block removing the install; its one entry is left and reported.
+  // A settings file that cannot be read (half written) stops the removal, is named and is not changed.
   const unreadable = await fixture(t, { claude: true, hostUnreadable: true });
-  const kept = await uninstall(unreadable.root, { confirmOffline: true }, unreadable.deps);
-  assert.equal(kept.status, 'uninstalled');
-  assert.equal(kept.installations[0].claudeCodeKept, true);
-  assert.equal(unreadable.removedHost, 0);
+  const stopped = await uninstall(unreadable.root, { confirmOffline: true }, unreadable.deps);
+  assert.deepEqual([stopped.status, stopped.installations[0].status, stopped.installations[0].reason], ['incomplete', 'blocked', 'settings-unusable']);
+  assert.ok(stopped.installations[0].note.includes(unreadable.claudeFile), stopped.installations[0].note);
+  assert.equal(await unreadable.settings(), unreadable.written);
+  assert.equal(await exists(path.join(unreadable.root, 'credentials', 'controller.json')), true);
 
-  // Nothing recorded about Claude Code: its settings file is never opened.
+  // Nothing recorded about Claude Code: its settings file, unreadable as it is, neither stops the removal nor changes.
   const none = await fixture(t, { hostUnreadable: true });
   assert.equal((await uninstall(none.root, { confirmOffline: true }, none.deps)).status, 'uninstalled');
-  assert.equal(none.hostReads, 0);
+  assert.equal(await none.settings(), none.written);
 });
 
 async function resumeFixture(t, { modified = false, extension = 'cmd' } = {}) {
@@ -253,7 +250,7 @@ test('confirmed uninstall disables resume before checking processes and removes 
     assert.equal(await exists(path.join(f.directory, 'control/disabled')), true);
     return [];
   };
-  const result = await uninstall(f.root, { confirmOffline: true, purge: true, confirmPurge: true }, f.deps);
+  const result = await uninstall(f.root, { confirmOffline: true, settings: 'remove' }, f.deps);
   assert.equal(result.status, 'uninstalled'); assert.equal(inspected, true);
   assert.equal(await exists(f.startup), false); assert.equal(await exists(f.root), false);
 });
@@ -263,19 +260,19 @@ test('uninstall deletes the install\'s scheduled task only when it still carries
   const tasks = new Map([[name, '<Description>' + mark + '</Description>']]);
   f.deps.tasks = { query: async task => tasks.get(task) ?? null, remove: async (task, text) => { const xml = tasks.get(task); if (xml === undefined) return 'absent'; if (!xml.includes(text)) return 'foreign'; tasks.delete(task); return 'removed'; } };
   assert.equal((await uninstall(f.root, {}, f.deps)).status, 'preview'); assert.equal(tasks.size, 1, 'a preview changes nothing');
-  assert.equal((await uninstall(f.root, { confirmOffline: true, purge: true, confirmPurge: true }, f.deps)).status, 'uninstalled');
+  assert.equal((await uninstall(f.root, { confirmOffline: true, settings: 'remove' }, f.deps)).status, 'uninstalled');
   assert.equal(tasks.size, 0);
   const other = await resumeFixture(t), otherName = installationId(other.root) + '-Resume';
   const foreign = new Map([[otherName, '<Description>somebody else made this</Description>']]);
   other.deps.tasks = { query: async task => foreign.get(task) ?? null, remove: async (task, text) => { const xml = foreign.get(task); if (xml === undefined) return 'absent'; return xml.includes(text) ? (foreign.delete(task), 'removed') : 'foreign'; } };
-  assert.equal((await uninstall(other.root, { confirmOffline: true, purge: true, confirmPurge: true }, other.deps)).status, 'uninstalled');
+  assert.equal((await uninstall(other.root, { confirmOffline: true, settings: 'remove' }, other.deps)).status, 'uninstalled');
   assert.equal(foreign.size, 1, 'a task without the marker is never deleted');
 });
 
 test('uninstall that cannot confirm the scheduled task is gone removes nothing and says so', async t => {
   const f = await resumeFixture(t);
   f.deps.tasks = { query: async () => { throw new Error('scheduled task state unknown'); }, remove: async () => { throw new Error('scheduled task state unknown'); } };
-  const result = await uninstall(f.root, { confirmOffline: true, purge: true, confirmPurge: true }, f.deps);
+  const result = await uninstall(f.root, { confirmOffline: true, settings: 'remove' }, f.deps);
   assert.equal(result.status, 'incomplete');
   assert.equal(result.installations[0].reason, 'task-remains');
   assert.equal(await exists(f.root), true, 'the install is still there, so the task never points at a missing folder');
@@ -284,13 +281,13 @@ test('uninstall that cannot confirm the scheduled task is gone removes nothing a
 test('a lock a crashed watchdog left behind does not block uninstall', async t => {
   const f = await resumeFixture(t), lock = path.join(f.directory, 'control', 'watchdog.lock');
   await fs.mkdir(lock); await fs.writeFile(path.join(lock, 'owner.json'), '{"pid":1}');
-  assert.equal((await uninstall(f.root, { confirmOffline: true, purge: true, confirmPurge: true }, f.deps)).status, 'uninstalled');
+  assert.equal((await uninstall(f.root, { confirmOffline: true, settings: 'remove' }, f.deps)).status, 'uninstalled');
   assert.equal(await exists(f.root), false);
 });
 
 test('uninstall removes the proven legacy .vbs Startup entry of an install that was never upgraded', async t => {
   const f = await resumeFixture(t, { extension: 'vbs' });
-  const result = await uninstall(f.root, { confirmOffline: true, purge: true, confirmPurge: true }, f.deps);
+  const result = await uninstall(f.root, { confirmOffline: true, settings: 'remove' }, f.deps);
   assert.equal(result.status, 'uninstalled');
   assert.equal(await exists(f.startup), false); assert.equal(await exists(f.root), false);
 });
@@ -300,7 +297,7 @@ test('uninstall preview does not disable resume or mutate Startup and modified e
   assert.equal((await uninstall(f.root, {}, f.deps)).status, 'preview');
   assert.equal(await exists(path.join(f.directory, 'control/disabled')), false);
   assert.equal(await fs.readFile(f.startup, 'utf8'), 'owner modified launcher');
-  const result = await uninstall(f.root, { confirmOffline: true, purge: true, confirmPurge: true }, f.deps);
+  const result = await uninstall(f.root, { confirmOffline: true, settings: 'remove' }, f.deps);
   assert.equal(result.status, 'uninstalled');
   assert.deepEqual(result.installations[0].preservedExternal, [f.startup]);
   assert.equal(await fs.readFile(f.startup, 'utf8'), 'owner modified launcher');
@@ -310,7 +307,7 @@ test('unknown and modified internal resume files are retained under the existing
   const f = await resumeFixture(t);
   await fs.writeFile(path.join(f.directory, 'resume-prompt.txt'), 'owner modified prompt');
   await fs.writeFile(path.join(f.directory, 'owner.txt'), 'owner file');
-  const result = await uninstall(f.root, { confirmOffline: true, purge: true, confirmPurge: true }, f.deps);
+  const result = await uninstall(f.root, { confirmOffline: true, settings: 'remove' }, f.deps);
   assert.equal(result.status, 'blocked');
   assert.equal(await fs.readFile(path.join(f.directory, 'resume-prompt.txt'), 'utf8'), 'owner modified prompt');
   assert.equal(await fs.readFile(path.join(f.directory, 'owner.txt'), 'utf8'), 'owner file');
@@ -359,17 +356,14 @@ test('a lock left by a crash no longer blocks uninstall; a lock whose program st
   assert.equal(await fs.readFile(supervisor, 'utf8'), live);
 });
 
-test('uninstall is not blocked when the recorded Claude Code program is gone: only its settings entry is left, and the result says so', async t => {
-  const f = await fixture(t, { claude: true }), home = path.join(f.base, 'home');
-  await fs.mkdir(home);
-  const entry = { type: 'stdio', command: 'node.exe', args: [path.join(f.root, 'mcp.mjs')], env: { OMP_BRIDGE_STATE: path.join(f.root, 'connections') } };
-  await fs.writeFile(path.join(home, '.claude.json'), JSON.stringify({ mcpServers: { 'omp-session-bridge': entry } }));
-  f.deps.integration = claudeIntegration({ home, env: {}, run: async () => { throw new Error('the missing program must never be run'); } });
+test('a 1.0.22 record names no settings file and its Claude Code program is gone: uninstall still takes our entry out of the file Claude Code reads now', async t => {
+  const f = await fixture(t, { claude: true });
+  await fs.writeFile(path.join(f.root, 'uninstall-record.json'), JSON.stringify({ ...f.record, claudeCode: { exe: f.record.claudeCode.exe } }));
+  f.deps.integration = claudeIntegration({ home: path.join(f.base, 'home'), env: {} });
   const result = await uninstall(f.root, { confirmOffline: true }, f.deps);
   assert.equal(result.status, 'uninstalled');
-  assert.deepEqual([result.installations[0].claudeCodeKept, result.installations[0].claudeCodeGone], [true, true]);
   assert.equal(await exists(f.root), false);
-  assert.ok(JSON.parse(await fs.readFile(path.join(home, '.claude.json'), 'utf8')).mcpServers['omp-session-bridge'], 'the entry is left, as the result says');
+  assert.equal(await f.settings(), claudeText(null));
 });
 
 test('a blocked uninstall does not leave the watchdog paused, and never touches a pause the owner wrote', async t => {
@@ -396,45 +390,51 @@ test('files the product itself left half-written (temp files, a cut-off lock fol
   const blocked = await uninstall(f.root, { confirmOffline: true }, f.deps);
   assert.deepEqual([blocked.status, blocked.installations[0].items], ['blocked', ['coordinator-resume/control/state.json.tmp']]);
   await fs.unlink(path.join(control, 'state.json.tmp'));
-  assert.equal((await uninstall(f.root, { confirmOffline: true, purge: true, confirmPurge: true }, f.deps)).status, 'uninstalled');
+  assert.equal((await uninstall(f.root, { confirmOffline: true, settings: 'remove' }, f.deps)).status, 'uninstalled');
   assert.equal(await exists(f.root), false);
 });
 
-test('a purge copies the handoff file next to the install folder first and says so; a normal removal keeps it in the recovery copy', async t => {
+test('keeping the settings saves the handoff notes next to the install folder without writing over a folder that is there; removing them deletes the notes and every earlier copy; a plain removal keeps them in the recovery copy', async t => {
   const notes = await resumeFixture(t), text = 'Goal: finish the report. Next: ask the owner.';
   await fs.writeFile(path.join(notes.directory, 'handoff.md'), text);
-  const asked = await uninstall(notes.root, { confirmOffline: true, purge: true }, notes.deps);
-  assert.equal(asked.status, 'confirmation-required');
-  assert.match(asked.note, /handoff file.*copied next to the install folder first/);
-  const purged = (await uninstall(notes.root, { confirmOffline: true, purge: true, confirmPurge: true }, notes.deps)).installations[0];
-  assert.equal(purged.handoffKept, path.join(notes.base, 'Pi on the Side handoff.md'));
-  assert.equal(await fs.readFile(purged.handoffKept, 'utf8'), text);
+  const mine = path.join(notes.base, 'Pi on the Side saved settings'); await fs.mkdir(mine); await fs.writeFile(path.join(mine, 'own.txt'), 'mine');
+  const saved = (await uninstall(notes.root, { confirmOffline: true, settings: 'keep' }, notes.deps)).installations[0];
+  assert.equal(saved.savedTo, path.join(notes.base, 'Pi on the Side saved settings (2)'));
+  assert.equal(await fs.readFile(path.join(saved.savedTo, 'coordinator-resume', 'handoff.md'), 'utf8'), text);
+  assert.deepEqual(await fs.readdir(mine), ['own.txt'], 'a folder that is already there is never written over');
+  assert.equal(await exists(path.join(saved.savedTo, 'credentials')), false, 'no credential is saved');
   assert.equal(await exists(notes.root), false);
-  const again = await resumeFixture(t);
-  await fs.writeFile(path.join(again.directory, 'handoff.md'), 'second');
-  await fs.writeFile(path.join(again.base, 'Pi on the Side handoff.md'), 'an earlier copy');
-  const second = (await uninstall(again.root, { confirmOffline: true, purge: true, confirmPurge: true }, again.deps)).installations[0];
-  assert.equal(second.handoffKept, path.join(again.base, 'Pi on the Side handoff (2).md'));
-  assert.equal(await fs.readFile(path.join(again.base, 'Pi on the Side handoff.md'), 'utf8'), 'an earlier copy', 'a file that is already there is never overwritten');
+  assert.equal(await exists(path.join(notes.base, 'Pi on the Side Recovery')), false);
+
+  const gone = await resumeFixture(t);
+  await fs.writeFile(path.join(gone.directory, 'handoff.md'), text);
+  for (const name of ['Pi on the Side handoff.md', 'Pi on the Side handoff (2).md']) await fs.writeFile(path.join(gone.base, name), 'an earlier copy');
+  assert.equal((await uninstall(gone.root, { confirmOffline: true, settings: 'remove' }, gone.deps)).status, 'uninstalled');
+  assert.deepEqual((await fs.readdir(gone.base)).filter(name => name.startsWith('Pi on the Side')), []);
+
   const kept = await resumeFixture(t);
   await fs.writeFile(path.join(kept.directory, 'handoff.md'), 'stays');
   const removed = (await uninstall(kept.root, { confirmOffline: true }, kept.deps)).installations[0];
-  assert.equal(removed.handoffKept, undefined);
   assert.equal(await fs.readFile(path.join(removed.recovery, 'coordinator-resume', 'handoff.md'), 'utf8'), 'stays');
 });
 
-test('the Windows-window removal takes its pause away again when the removal is blocked, and keeps it when the removal can go on', async t => {
+test('the Windows-window removal asks its one question, takes its pause away again when the removal is blocked or cancelled, and keeps it when the removal goes on', async t => {
   const f = await resumeFixture(t), marker = path.join(f.directory, 'control', 'disabled');
   await fs.writeFile(path.join(f.root, 'my-notes.txt'), 'mine');
-  const blocked = await uiPreview(f.root, {}, [f.root], f.deps);
+  const blocked = await uiPreview(f.root, {}, [f.root], f.deps, async () => { throw Error('a blocked removal asks nothing'); });
   assert.equal(blocked.preview.status, 'blocked');
   assert.equal(await exists(marker), false, 'wake-ups are not left off by a removal that never started');
   await fs.unlink(path.join(f.root, 'my-notes.txt'));
-  const ready = await uiPreview(f.root, {}, [f.root], f.deps, async () => 'cancel');
-  assert.equal(ready.preview.status, 'preview');
-  assert.equal(ready.mode, 'cancel');
-  assert.deepEqual(ready.paused, [marker]);
-  assert.equal(await exists(marker), true, 'the person said yes to the pause, and it stays while they decide');
+  const asked = [];
+  const cancelled = await uiPreview(f.root, {}, [f.root], f.deps, async question => { asked.push(question); return 'cancel'; });
+  assert.equal(cancelled.preview.status, 'preview');
+  assert.equal(cancelled.mode, 'cancel');
+  assert.equal(asked.length, 1);
+  assert.ok(asked[0].startsWith(`Remove Pi on the Side from ${f.root}? Close your OMP windows and assistant apps first. Do you want to keep your Pi on the Side settings for a later reinstall?`), asked[0]);
+  assert.equal(await exists(marker), false, 'a cancelled removal does not leave wake-ups off');
+  const going = await uiPreview(f.root, {}, [f.root], f.deps, async () => 'keep');
+  assert.equal(going.mode, 'keep');
+  assert.equal(await exists(marker), true, 'the pause stays while the removal goes on');
 });
 
 test('a confirmation window that fails or times out takes the pause away again', async t => {
@@ -469,7 +469,7 @@ test('what an interrupted update, install or setup leaves behind does not block 
   const blocked = await uninstall(f.root, { confirmOffline: true }, f.deps);
   assert.deepEqual([blocked.status, blocked.installations[0].items], ['blocked', ['runtime/current/staging/' + id + '/my-notes.txt']]);
   await fs.unlink(path.join(runtime, 'current', 'staging', id, 'my-notes.txt'));
-  assert.equal((await uninstall(f.root, { confirmOffline: true, purge: true, confirmPurge: true }, f.deps)).status, 'uninstalled');
+  assert.equal((await uninstall(f.root, { confirmOffline: true, settings: 'remove' }, f.deps)).status, 'uninstalled');
   assert.equal(await exists(f.root), false);
 });
 
@@ -488,7 +488,7 @@ test('an empty launcher, backup, instructions or project-record folder that a cu
   const blocked = await uninstall(f.root, { confirmOffline: true }, f.deps);
   assert.deepEqual([blocked.status, blocked.installations[0].items], ['blocked', ['launchers/Odd Name/']]);
   await fs.rmdir(path.join(f.root, 'launchers', 'Odd Name'));
-  assert.equal((await uninstall(f.root, { confirmOffline: true, purge: true, confirmPurge: true }, f.deps)).status, 'uninstalled');
+  assert.equal((await uninstall(f.root, { confirmOffline: true, settings: 'remove' }, f.deps)).status, 'uninstalled');
   assert.equal(await exists(f.root), false);
 });
 
@@ -505,32 +505,32 @@ test('a launcher folder holding only the settings file an older Setup wrote firs
   }
 });
 
-test('a failed handoff copy during a purge stops it before anything is removed, with its own reason, and the scheduled task stays', async t => {
+test('settings that cannot be saved stop the uninstall before anything is removed, with their own reason, and the scheduled task stays', async t => {
   const f = await resumeFixture(t), removed = [];
   await fs.writeFile(path.join(f.directory, 'handoff.md'), 'my notes');
-  f.deps.tasks = { remove: async name => { removed.push(name); } };
-  const real = fs.copyFile;
-  fs.copyFile = async () => { throw Object.assign(Error('denied'), { code: 'EACCES' }); };
-  let result;
-  try { result = await uninstall(f.root, { confirmOffline: true, purge: true, confirmPurge: true }, f.deps); } finally { fs.copyFile = real; }
+  f.deps.tasks = { query: async () => null, remove: async name => { removed.push(name); } };
+  f.deps.permissions = { ...f.deps.permissions, protect: async () => { throw Object.assign(Error('denied'), { code: 'EACCES' }); } };
+  const result = await uninstall(f.root, { confirmOffline: true, settings: 'keep' }, f.deps);
   assert.equal(result.status, 'incomplete');
-  assert.deepEqual([result.installations[0].status, result.installations[0].reason], ['blocked', 'handoff-not-copied']);
-  assert.match(result.installations[0].note, /The handoff file could not be copied next to the install folder, so nothing was removed/);
+  assert.deepEqual([result.installations[0].status, result.installations[0].reason], ['blocked', 'settings-not-saved']);
+  assert.match(result.installations[0].note, /^Your settings could not be saved next to the install folder, so nothing was removed from/);
   assert.deepEqual(removed, [], 'the scheduled task is still in place');
   assert.equal(await fs.readFile(path.join(f.directory, 'handoff.md'), 'utf8'), 'my notes');
+  assert.equal(await exists(f.startup), true);
+  assert.deepEqual((await fs.readdir(f.base)).filter(name => name.startsWith('Pi on the Side')), [], 'no half-saved folder is left');
 });
 
 test('a folder or a link named disabled in the wake-up folder does not block uninstall; a link is removed without touching what it points to', async t => {
   const folder = await resumeFixture(t);
   await fs.mkdir(path.join(folder.directory, 'control', 'disabled'));
-  assert.equal((await uninstall(folder.root, { confirmOffline: true, purge: true, confirmPurge: true }, folder.deps)).status, 'uninstalled');
+  assert.equal((await uninstall(folder.root, { confirmOffline: true, settings: 'remove' }, folder.deps)).status, 'uninstalled');
   assert.equal(await exists(folder.root), false);
   const link = await resumeFixture(t), elsewhere = path.join(link.base, 'elsewhere');
   await fs.mkdir(elsewhere); await fs.writeFile(path.join(elsewhere, 'keep.txt'), 'kept');
   await fs.symlink(elsewhere, path.join(link.directory, 'control', 'disabled'), 'junction');
   const preview = await uninstall(link.root, {}, link.deps);
   assert.equal(preview.status, 'preview');
-  const done = (await uninstall(link.root, { confirmOffline: true, purge: true, confirmPurge: true }, link.deps)).installations[0];
+  const done = (await uninstall(link.root, { confirmOffline: true, settings: 'remove' }, link.deps)).installations[0];
   assert.deepEqual([done.status, done.linkRemoved], ['uninstalled', true]);
   assert.equal(await exists(link.root), false);
   assert.equal(await fs.readFile(path.join(elsewhere, 'keep.txt'), 'utf8'), 'kept');
@@ -608,10 +608,11 @@ async function commandAndTask(f) {
   await fs.mkdir(apps); await fs.writeFile(shim, text);
   await fs.writeFile(path.join(f.root, 'uninstall-record.json'), JSON.stringify({ ...f.record, assistants: [{ kind: 'pots-command', file: shim, sha256: hash(text) }] }));
   const name = installationId(f.root) + '-Resume', tasks = new Map([[name, '<Description>Pi on the Side resume watchdog ' + installationId(f.root) + '</Description>']]);
-  const snapshot = async what => log.push([what, await exists(f.root), await exists(shim)]);
-  f.deps.tasks = { query: async task => tasks.get(task) ?? null, remove: async task => { await snapshot('task'); tasks.delete(task); return 'removed'; } };
-  const host = f.deps.integration.remove, registry = f.deps.registry.remove;
-  f.deps.integration.remove = async (...args) => { await snapshot('host'); return host(...args); };
+  // [step, install folder still there, pots command still there, Claude Code still has our entry]
+  const snapshot = async what => log.push([what, await exists(f.root), await exists(shim), (await f.settings()).includes('omp-session-bridge')]);
+  f.deps.tasks = { query: async task => tasks.get(task) ?? null, remove: async task => { await snapshot('task'); tasks.delete(task); return 'removed'; },
+    register: async (task, xml) => tasks.set(task, xml), start: async () => {} };
+  const registry = f.deps.registry.remove;
   f.deps.registry.remove = async (...args) => { await snapshot('registry'); return registry(...args); };
   return { shim, tasks, log };
 }
@@ -625,22 +626,36 @@ test('a folder that cannot be moved (a program is running inside it) leaves ever
   assert.deepEqual([stuck.status, stuck.reason, stuck.recovery], ['incomplete', 'locked-or-removal-failed', undefined]);
   assert.equal(await exists(shim), true, 'the pots command is still there');
   assert.equal(tasks.size, 1, 'the wake-up task was not removed');
-  assert.equal(f.removedHost, 0); assert.equal(f.registrations.has(f.record.id), true);
+  assert.equal(await f.settings(), f.written); assert.equal(f.registrations.has(f.record.id), true);
   assert.deepEqual(log, []);
   assert.equal(await fs.readFile(path.join(f.root, 'credentials', 'controller.json'), 'utf8'), 'controller-credential-fixture-bytes');
   assert.deepEqual(await fs.readdir(path.join(f.base, 'Pi on the Side Recovery')), [], 'the refused move leaves no recovery folder behind');
   const again = await uninstall(f.root, { confirmOffline: true }, f.deps);
   assert.equal(again.status, 'uninstalled', JSON.stringify(again));
   assert.equal(await exists(f.root), false); assert.equal(await exists(shim), false); assert.equal(tasks.size, 0);
+  assert.equal(await f.settings(), claudeText(null));
 });
 
-test('a removal that works takes things away in this order: the install folder, the Claude Code entry, the Installed apps entry, the wake-up task, and the pots command last', async t => {
+test('a removal that works takes things away in this order: the install folder, the Installed apps entry, the wake-up task, the Claude Code entry, and the pots command last', async t => {
   const f = await fixture(t, { claude: true }), { shim, tasks, log } = await commandAndTask(f);
   f.registrations.set(f.record.id, { root: f.root, command: f.record.command });
   const result = (await uninstall(f.root, { confirmOffline: true }, f.deps)).installations[0];
   assert.deepEqual([result.status, result.commandRemoved], ['uninstalled', true]);
-  assert.deepEqual(log, [['host', false, true], ['registry', false, true], ['task', false, true]], 'each step: [name, install folder still there, pots command still there]');
+  assert.deepEqual(log, [['registry', false, true, true], ['task', false, true, true]]);
+  assert.equal(await f.settings(), claudeText(null));
   assert.equal(await exists(shim), false); assert.equal(tasks.size, 0); assert.equal(f.registrations.size, 0);
+
+  // Claude Code rewrote its entry between the checks and the cut: the cut is refused, what was already taken away is put back, and the pots command, which goes last, is still there.
+  const g = await fixture(t, { claude: true }), later = await commandAndTask(g);
+  g.registrations.set(g.record.id, { root: g.root, command: g.record.command });
+  const changed = claudeText({ type: 'stdio', command: 'somebody-else', args: [], env: {} }), removeTask = g.deps.tasks.remove;
+  g.deps.tasks.remove = async (...args) => { await fs.writeFile(g.claudeFile, changed); return removeTask(...args); };
+  const stopped = (await uninstall(g.root, { confirmOffline: true }, g.deps)).installations[0];
+  assert.deepEqual([stopped.status, stopped.reason], ['incomplete', 'removal-failed']);
+  assert.match(stopped.note, /was changed after Pi on the Side set it up, so it was kept as it is\. Nothing was removed and everything is as it was\./);
+  assert.equal(await g.settings(), changed);
+  assert.equal(await exists(path.join(g.root, 'credentials', 'controller.json')), true);
+  assert.equal(await exists(later.shim), true); assert.equal(later.tasks.size, 1); assert.equal(g.registrations.has(g.record.id), true);
 });
 
 test('when the Installed apps entry cannot be removed the install folder is moved back and nothing else is touched', async t => {
@@ -654,11 +669,15 @@ test('when the Installed apps entry cannot be removed the install folder is move
   assert.deepEqual(await fs.readdir(path.join(f.base, 'Pi on the Side Recovery')), []);
 });
 
-test('a scheduled task that cannot be deleted after the install is gone is reported as the one thing left, with a step that works', async t => {
-  const f = await fixture(t), { shim, tasks } = await commandAndTask(f);
+test('a scheduled task that cannot be deleted stops the whole uninstall late: everything is put back, the copy of the settings it had saved goes again, and the next step says what to do', async t => {
+  const f = await fixture(t, { claude: true }), { shim, tasks } = await commandAndTask(f);
+  f.registrations.set(f.record.id, { root: f.root, command: f.record.command });
   f.deps.tasks.remove = async () => { throw new Error('scheduled task not removed'); };
-  const result = (await uninstall(f.root, { confirmOffline: true }, f.deps)).installations[0];
-  assert.deepEqual([result.status, result.reason, result.leftovers], ['incomplete', 'removed-with-leftovers', true]);
-  assert.match(result.note, /scheduled task .* Next: open Task Scheduler and delete that task\.$/);
-  assert.equal(await exists(f.root), false); assert.equal(await exists(shim), false); assert.equal(tasks.size, 1);
+  const result = (await uninstall(f.root, { confirmOffline: true, settings: 'keep' }, f.deps)).installations[0];
+  assert.deepEqual([result.status, result.reason], ['incomplete', 'removal-failed']);
+  assert.match(result.note, /^Windows would not delete the scheduled task .*\. Nothing was removed and everything is as it was\. Next: restart the PC, then run pots uninstall again\.$/);
+  assert.equal(await fs.readFile(path.join(f.root, 'credentials', 'controller.json'), 'utf8'), 'controller-credential-fixture-bytes');
+  assert.equal(await exists(shim), true); assert.equal(tasks.size, 1); assert.equal(f.registrations.has(f.record.id), true);
+  assert.equal(await f.settings(), f.written);
+  assert.deepEqual((await fs.readdir(f.base)).filter(name => name.startsWith('Pi on the Side')), [], 'no saved copy and no recovery folder is left');
 });

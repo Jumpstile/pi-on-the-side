@@ -932,7 +932,9 @@ test('the coordinator text of the earlier 0.2.23 build is upgraded in place to t
   const f = await fixture(t); await f.run({});
   const file = path.join(f.root, 'coordinator-instructions', 'claude-skill.md'), current = await fs.readFile(file, 'utf8');
   assert.match(current, /EXPIRED line means a queued task was not started/);
-  const earlier = current.replace('RESULT, GONE, ERROR and EXPIRED lines', 'RESULT, GONE and ERROR lines').replace('IDLE, RESULT, GONE or EXPIRED lines', 'IDLE, RESULT or GONE lines')
+  const earlier = current.replace('STOPPED, QUESTION, NOTRESPONDING, RECOVER, OWNERNEEDED, RESULT, GONE, ERROR, EXPIRED and ADVISOR lines', 'RESULT, GONE and ERROR lines')
+    .replace('IDLE, STOPPED, QUESTION, NOTRESPONDING, RESULT, GONE or EXPIRED lines', 'IDLE, RESULT or GONE lines')
+    .replace(/STOPPED, QUESTION and NOTRESPONDING lines are .*?did not work:/, 'An ERROR line means the watcher could not read its files:')
     .replace(' An EXPIRED line means a queued task was not started because its time ran out: tell the user and say it has to be queued again.', '');
   assert.notEqual(earlier, current);
   await fs.writeFile(file, earlier);

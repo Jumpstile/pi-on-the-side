@@ -37,7 +37,7 @@ test('Installed apps entry shows the logo from inside the install folder, upgrad
   assert.equal([...f.rows.values()][0].DisplayIcon, icon);
   assert.deepEqual(await fs.readFile(icon), await fs.readFile(path.join(CHECKOUT, 'assets', 'pots.ico')));
 
-  const deps = { ...uninstallDefaults, platform: 'win32', registry: f.registry, processes: async () => [], audit: async () => [],
+  const deps = { ...uninstallDefaults, platform: 'win32', registry: f.registry, processes: async () => [], audit: async () => [], tasks: undefined,
     permissions: { verify: async () => {}, verifyTree: async () => {}, protect: async () => {} } };
   const result = await uninstall(f.root, { confirmOffline: true }, deps);
   assert.equal(result.status, 'uninstalled');

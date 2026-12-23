@@ -54,6 +54,7 @@ Per lane, in that lane's private `control` folder (the same folder as `lane-even
 | `lane-watch-recovery.json` | The newest automatic recovery (what was done, when, which try, whether the 3 tries are used up); removed when the lane starts again |
 | `lane-limits.json` | The time and cost limits the lane was started with, used again by `pots lane restore` |
 | `lane-watch.json` | Your optional settings (Setup writes the defaults once and never overwrites your edits) |
+| `lane-advisor.json` | How many advisor follow-ups were sent for the current task; only for lanes started with `pots lane new` |
 
 ### Line format
 
@@ -85,7 +86,7 @@ Per lane, in that lane's private `control` folder (the same folder as `lane-even
 | `OWNERNEEDED` | The 3 tries are used up and the lane is still stalled; nothing more is done for this stall. Said once per stall | `action`, `count`, `since` |
 | `RESULT` | A group of result files is complete and has stopped changing | `prefix` (`-` for the bare names; the file-name prefix with unusual characters replaced and cut at 64 characters; it is your own file naming, so treat it as visible metadata), `files` |
 | `GONE` | The OMP process ended; always the last event of a run | `pid`, `reason` (`exit`, `closed` or `lost`), `code` (exit code, when known) |
-| `EXPIRED` | A queued task never started because its time ran out while the lane stayed busy (it is not retried). Tell the person: "A queued task was not started because the lane stayed busy until its time limit ran out. Queue it again when the lane is free." | `plan` (the task id) |
+| `EXPIRED` | A queued task never started because its time ran out before the lane could take it (it is not retried). Tell the person: "A queued task was not started because its time limit ran out before the lane could take it. Queue it again when the lane is free." | `plan` (the task id) |
 | `ADVISOR` | Two uses. (1) A lane started with `pots lane new` finished with `LANE-FINISHED` and the advisor's notes were dealt with. The reader adds plain words after the line. `act=sent`: the lane was asked to answer the notes (`n` follow-ups sent so far, at most `max`, `notes` waiting); `act=limit`: notes came after the last follow-up, so no more are sent for this task; `act=quiet`: no note came within 3 minutes of the finish; `act=failed`: a follow-up could not be delivered. (2) Any lane: `act=changed` is written once when the advisor model that answered changes from one model to another (looked at every 30 seconds); `from` and `to` are `provider:model` (a `/` is written as `:`), and `why=usage_limit` is added only when the advisor record shows the old model ended with its usage limit; the reader adds plain words. See [the advisor and how the lane finishes](lane-starter.md#the-advisor-and-how-the-lane-finishes) | `act`, `n`, `max`, `notes` (for `act=changed`: `act`, `from`, `to`, `why`) |
 | `ERROR` | The watcher could not read events or scan the result folder (once per episode), or an automatic recovery did not work (once per try) | `reason` (`read`, `scan`, `recover`) |
 | `STOP` | Watcher stopped (informational) | `pid` |
@@ -187,7 +188,7 @@ ChatGPT reaches this PC only through the local desktop (STDIO) connection descri
 - **Setup** adds the watcher automatically as a normal step: the runtime copy contains it, and Setup writes `lane-watch.json` once (kept if you edited it). No question is asked and no Startup entry is created. The `setup-auto` result (JSON) lists the watcher, its settings and the coordinator command; `pots install` does not print them.
 - **Prerequisites**: Node 22 or newer and OMP (any version, as for the rest of Pi on the Side), and starting lanes with the generated launcher.
 - **Older installs**: the runtime file list changed (see the [changelog](../CHANGELOG.md)), and an update run by an older version (v0.2.11 or earlier) cannot apply a bundle with a changed list by itself. Run `pots install` from the new release instead: it upgrades in place in one step and the install then contains the watcher. See [updates](update.md#upgrading-with-setup).
-- **Uninstall** removes the watcher with the rest of the install: the runtime copy and the five `lane-watch*` data files per lane are recognised as owned and removed (or moved to the recovery folder) like the lane events. Nothing outside the install folder is touched.
+- **Uninstall** removes the watcher with the rest of the install: the runtime copy and the five `lane-watch*` data files per lane are recognised as owned and removed like the lane events. If you choose to keep your settings, the newest `lane-watch.json` is first copied to the saved settings folder next to the install folder.
 - **Turn off** per lane: set `"enabled": false`. The launcher prints that the watcher is off.
 
 ## Limits

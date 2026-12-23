@@ -1,12 +1,13 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import {acquireLock,isStaleLock,plain,readJson,Store,unlinkRetry,writeJson,same} from './control.mjs';
-import {loadSetup,exists,CHECKOUT} from './setup.mjs';
+import {loadSetup,exists,CHECKOUT,MESSAGES} from './setup.mjs';
 import {CONTROLLER_RECORD_NOT_FILE} from './controller.mjs';
 import {commandClause,commandSummary,readLaneEvents,readRecovery,runningLaneNotice,withRecovery} from './lane-status.mjs';
 export const NAME=/^[a-z][a-z0-9-]{0,31}$/;
 const NOT_EMPTY='That connections folder already holds other files, so nothing was changed. Next: choose a new or empty folder for the connections, then run the command again.';
-export const CONNECTION_ERRORS=['invalid connections registry','duplicate connection name or session','unknown connection','explicit connection required','connections changed; restart the adapter','connections registration busy',NOT_EMPTY];
+export const REGISTRY_BUSY='The lane list is busy: another Pi on the Side command is changing it. Nothing was changed. Next: wait a moment and try again. If this keeps happening, restart this PC, then run pots install.';
+export const CONNECTION_ERRORS=['invalid connections registry','duplicate connection name or session','unknown connection','explicit connection required','connections changed; restart the adapter',REGISTRY_BUSY,NOT_EMPTY];
 export const MAX_CONNECTIONS=64;
 export const BAD_LANE_NAME='Lane names can only use lowercase letters, digits and hyphens, must start with a letter, and can be at most 32 characters (for example guide-trim-b-review). Next: choose a name like that and run the command again. Nothing was changed.';
 // When the list is full, finished lanes are taken off it (oldest first) down to this many, then the new lane is added.
@@ -30,9 +31,14 @@ const TRANSIENT=new Set(['EPERM','EACCES','EBUSY','ENOENT']);
 const transient=e=>e instanceof SyntaxError||e?.message==='file changed'||TRANSIENT.has(e?.code);
 async function readOnce(root){
  await plain(root,true);
- const names=await fs.readdir(root),busy=names.length===0||names.some(n=>n==='connections.lock'||TMP.test(n));
+ let names=await fs.readdir(root);
+ const empty=names.length===0;
+ // A lock whose owner is gone was left by a run that was cut off, and so were its temp files: no writer is coming to wait for.
+ const left=names.includes('connections.lock')&&await isStaleLock(path.join(root,'connections.lock'));
+ if(left)names=names.filter(n=>n!=='connections.lock'&&!TMP.test(n));
+ const busy=empty||names.some(n=>n==='connections.lock'||TMP.test(n));
  if(names.some(n=>n!=='connections.json'&&n!=='connections.lock'&&!TMP.test(n)&&!BAK.test(n)))fail('invalid connections registry');
- if(!names.includes('connections.json')){if(busy)return {busy};if(names.length&&names.every(n=>BAK.test(n)))throw say('No lanes are connected on this PC. Next: run pots install to connect your saved OMP sessions.');fail('invalid connections registry');}
+ if(!names.includes('connections.json')){if(busy)return {busy};if(names.every(n=>BAK.test(n)))throw say('No lanes are connected on this PC. Next: run pots install to connect your saved OMP sessions.');fail('invalid connections registry');}
  try{return {value:await readJson(path.join(root,'connections.json'))};}
  catch(e){if(!transient(e))throw e;return {busy};}
 }
@@ -41,7 +47,7 @@ export async function readConnections(root,{tries=40,delayMs=50}={}){
  for(let attempt=1;;attempt++){
   const got=await readOnce(root);
   if(got.value!==undefined){value=got.value;break;}
-  if(attempt>=tries)fail(got.busy?'connections registration busy':'invalid connections registry');
+  if(attempt>=tries)fail(got.busy?REGISTRY_BUSY:'invalid connections registry');
   await sleep(delayMs);
  }
  if(!value||value.version!==1||Object.keys(value).sort().join()!=='connections,version'||!Array.isArray(value.connections)||!value.connections.length||value.connections.length>MAX_CONNECTIONS)fail('invalid connections registry');
@@ -58,17 +64,19 @@ export async function loadConnection(row,now=Date.now){
  if(JSON.stringify(identity(loaded))!==JSON.stringify(row.binding))fail('connections changed; restart the adapter');
  return loaded;
 }
+// Problems that say nothing about the saved session: the row is shown with its own words and never removed for them.
+const KEPT=new Set([CONTROLLER_RECORD_NOT_FILE,MESSAGES.busy,MESSAGES.denied]);
 // One connection whose saved OMP session was deleted or changed must not break the others. It is named, never loaded.
 export const unavailableText=name=>`The connection ${name} cannot be used because its saved OMP session was deleted or changed. The other connections work normally. Next: run pots status, then pots install to remove it; your saved sessions are not touched.`;
 export async function loadConnections(registry,now=Date.now){
  const rows=[],unavailable=[];
- for(const row of registry.connections){try{rows.push({name:row.name,loaded:await loadConnection(row,now)});}catch(e){const plainProblem=e?.message===CONTROLLER_RECORD_NOT_FILE;unavailable.push({name:row.name,problem:plainProblem?e.message:unavailableText(row.name),...(plainProblem?{kept:true}:{})});}}
+ for(const row of registry.connections){try{rows.push({name:row.name,loaded:await loadConnection(row,now)});}catch(e){const plainProblem=KEPT.has(e?.message);unavailable.push({name:row.name,problem:plainProblem?e.message:unavailableText(row.name),...(plainProblem?{kept:true}:{})});}}
  return {rows,unavailable};
 }
 async function acquire(lock,tries=100,delayMs=50){
  for(let attempt=1;;attempt++){
   try{return await acquireLock(lock);}
-  catch(e){if(e.code!=='EEXIST'&&!TRANSIENT.has(e.code))throw e;if(attempt>=tries)fail('connections registration busy');}
+  catch(e){if(e.code!=='EEXIST'&&!TRANSIENT.has(e.code))throw e;if(attempt>=tries)fail(REGISTRY_BUSY);}
   await sleep(delayMs);
  }
 }
@@ -136,7 +144,8 @@ export async function registerConnection(rootArg,name,stateArg,{write=writeJson}
  });
 }
 // Takes one lane off the list. Only its row goes; its saved session, state folder and results stay.
-export async function closeConnection(rootArg,name,{write=writeJson}={}){
+// `remember: false` is for taking back a row Setup has just added: it was never a lane the person closed.
+export async function closeConnection(rootArg,name,{write=writeJson,remember=true}={}){
  const root=path.resolve(rootArg);
  await plain(root,true);
  return locked(root,async()=>{
@@ -145,7 +154,7 @@ export async function closeConnection(rootArg,name,{write=writeJson}={}){
   if(old.connections.length===1)throw say('That is the only lane on the list, and the list cannot be empty, so it was not closed. Nothing was changed.');
   if((await laneState(row,Date.now())).running)throw say(`Lane ${name} is running, so it was not closed. Next: close its OMP window, then run this command again. Nothing was changed.`);
   const next={version:1,connections:old.connections.filter(r=>r!==row)};
-  await publish(root,old,next,write,true);
+  await publish(root,old,next,write,remember);
   // `pots lane restore` finds a lane again only through the launcher record Setup saved, so only promise it when that record exists.
   const again=await savedLaneState(root,name)?` Bring it back with: pots lane restore ${name}`:'';
   return {closed:name,connections:next.connections.map(r=>r.name),note:`Lane ${name} is off the list. Only its entry was removed: its saved session, its folder and its results were not touched.${again}`};
@@ -156,15 +165,17 @@ export async function closeConnection(rootArg,name,{write=writeJson}={}){
 async function removedLanes(rootArg){
  const root=path.resolve(rootArg),found=new Map();
  for(let i=1;i<=5;i++){
-  try{for(const row of (await readJson(path.join(root,`connections.json.bak${i}`))).connections??[])if(typeof row?.name==='string'&&NAME.test(row.name)&&typeof row.root==='string'&&!found.has(row.name))found.set(row.name,row.root);}catch{/* a missing or unreadable copy names nothing */}
+  try{for(const row of (await readJson(path.join(root,`connections.json.bak${i}`))).connections??[])if(typeof row?.name==='string'&&NAME.test(row.name)&&typeof row.root==='string'&&!found.has(row.name))found.set(row.name,row);}catch{/* a missing or unreadable copy names nothing */}
  }
  return found;
 }
+// The sessions the kept copies name. One of these that is not on the list now was taken off it.
+export const removedSessions=async rootArg=>new Set([...(await removedLanes(rootArg)).values()].map(row=>row.binding?.sessionId));
 // The state folder Setup saved for a lane in its launcher (next to the connections folder), else the one a kept copy of the list names, or undefined.
 export async function savedLaneState(rootArg,name){
  if(typeof name!=='string'||!NAME.test(name))return undefined;
  try{const state=(await readJson(path.join(path.dirname(path.resolve(rootArg)),'launchers',name,'launch-settings.json'))).state;if(typeof state==='string')return state;}catch{/* no launcher record: look in the kept lists */}
- return (await removedLanes(rootArg)).get(name);
+ return (await removedLanes(rootArg)).get(name)?.root;
 }
 // Every lane on the list with what it is doing, and the lanes that are off the list but can be brought back.
 export async function laneOverview(rootArg){
@@ -206,7 +217,7 @@ export async function dropUnavailableConnections(rootArg,{onlyDeleted=false}={})
   // One passing error (a scanner, or OMP writing the file just then) must not drop a working row: look twice before dropping.
   // A row whose controller file is a folder or link is kept: that is a plain, fixable problem, not a deleted session.
   const sessionThere=row=>fs.lstat(row.binding.sessionFile).then(()=>true,e=>e.code!=='ENOENT');
-  const check=row=>loadConnection(row).then(()=>true,async e=>e?.message===CONTROLLER_RECORD_NOT_FILE||(onlyDeleted&&await sessionThere(row)));
+  const check=row=>loadConnection(row).then(()=>true,async e=>KEPT.has(e?.message)||(onlyDeleted&&await sessionThere(row)));
   for(const row of value.connections){let ok=await check(row);if(!ok){await sleep(100);ok=await check(row);}if(ok)keep.push(row);else dropped.push(row.name);}
   if(dropped.length){if(keep.length)await publish(root,value,{...value,connections:keep},writeJson,true);else{await backup(file);await fs.unlink(file);}}
   return dropped;

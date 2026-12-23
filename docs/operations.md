@@ -14,7 +14,7 @@ The internal lock prevents a second bridge supervisor sharing its state root/ses
 
 The commands that write (`pots lane send`, `pots queue`, `pots cancel`, `pots abort`, `pots lane retry`, `pots lane command`) need no credential and no setup (`OMP_BRIDGE_CONTROLLER` is ignored). A command run inside a lane's own OMP is refused with a plain message, because a lane may not send work to any lane. A write lock left stuck by a crash clears itself after 60 seconds. When a lane cannot be found or read, `pots` says "There is no lane called X. Next: run pots lane list to see the lane names." and changes nothing; only the assistant tools with named connections answer "There is no lane called X. Lanes now: ...", and a single setup answers `unknown connection`. `pots` still removes `OMP_BRIDGE_CONTROLLER` from the environment it starts a lane's OMP with.
 
-Use `node bin/bridge.mjs status "<state-folder>"`. No receipt means queued, not running. If the lane's own session is not running, the entry also says `"note": "queued, session not running"`: nothing will pick that task up until the lane is restored (`pots lane restore`), so restore it or cancel the task (after a cancel, the entry says the cancel is recorded). When you queue a task for such a lane, `queue` and `enqueue` still queue it, print a warning, and exit with code 3 instead of 0. Receipts are durable observations, not a heartbeat; an old submitted receipt cannot establish current liveness. A tool/agent can hang beyond the plan deadline; the next bridge tick expires future authority, while execution may continue.
+Use `node bin/bridge.mjs status "<state-folder>"`. No receipt means queued, not running; once the task's time has run out it shows `expired` instead. If the lane's own session is not running, the entry also says `"note": "queued, session not running"`: nothing will pick that task up until the lane is restored (`pots lane restore`), so restore it or cancel the task (after a cancel, the entry says the cancel is recorded). When you queue a task for such a lane, `queue` and `enqueue` still queue it, print a warning, and exit with code 3 instead of 0. Receipts are durable observations, not a heartbeat; an old submitted receipt cannot establish current liveness. A tool/agent can hang beyond the plan deadline; the next bridge tick expires future authority, while execution may continue.
 
 | Symptom | Action |
 | --- | --- |
@@ -26,7 +26,7 @@ Use `node bin/bridge.mjs status "<state-folder>"`. No receipt means queued, not 
 | queue doesn't advance | Check OMP is running, idle and has no pending messages; inspect failed or malformed receipts (queued plans wait about 5 seconds behind them), expiry and cancellation |
 | file/path rejected | Replace symlink/junction/shared roots with a new plain private local directory; never weaken checks |
 | `EPERM` when `npm test` spawns | On the tested Node 26 runtime try `node --test --test-isolation=none`; Node 22.23.3 lacks that option. CLI/probe tests still require an authorized child-process-capable environment |
-| queue capacity reached | The project holds 128 unfinished tasks. Finished tasks free room by themselves (the oldest finished task's plan is retired; its receipt stays). Wait for queued tasks to finish, or cancel some with `pots cancel` (OMP must be running to close them), then queue again. Never reuse old IDs |
+| queue capacity reached | The project holds 128 unfinished tasks. Finished tasks free room by themselves (the oldest finished task's plan is retired; its receipt stays). A task whose time ran out before it started counts as finished here; it is recorded as expired first. Wait for queued tasks to finish, or cancel some with `pots cancel` (OMP must be running to close them), then queue again. Never reuse old IDs |
 | provider unavailable or quota exhausted | Use OMP's supported provider workflow. This bridge cannot restore unavailable model service or bypass quotas |
 | persistence failure | Stop, inspect private state/storage. Do not delete the receipt/lock or resend to manufacture success |
 
@@ -52,19 +52,55 @@ Keep a private copy of the old checkout/commit and state before upgrading. Quies
 
 ## Uninstall
 
-For an automatically managed Windows installation, use **Settings > Apps > Installed apps > Pi on the Side!** after the selected OMP session is safely closed. The uninstaller checks its private ownership record, exact installed-file hashes, locks, running processes and recorded host registration; unknown or changed files and foreign entries stop removal without deleting them. It recognises every version folder by that folder's own manifest (a runtime-shaped file that no manifest lists is never claimed) and the installer's `backups` folder as owned data. The default **Yes** moves only the verified managed installation and its bridge-owned private state to a same-volume recovery folder. **No** opens a separate permanent-purge confirmation (a purge deletes everything except your handoff file, which it first copies next to the install folder and names in the result); **Cancel** changes nothing. Restore from that recovery folder only after verifying the installation identity and resolving any active work. OMP, Node, projects, original OMP sessions, provider settings and untracked client adapters are not removed. What Setup registered in assistant apps (the Claude Code server entry and skill, the ChatGPT / Codex `config.toml` block) is removed only while it is still exactly what Setup wrote; a host entry is removed only when its recorded ownership digest still matches. The uninstaller also removes what older versions left behind, with the same proofs as Setup (see [updates](update.md#older-copies-are-left-alone)): older setup folders, dated builds, stale entries in Installed apps and Startup. Anything still in use, or that it cannot prove is Setup's own, stays and is listed. This does not undo project edits, provider submissions or tasks already running.
+Close your OMP windows and assistant apps first. Then run `pots uninstall`, or use **Settings > Apps > Installed apps > Pi on the Side!**.
+
+Uninstall asks one question: do you want to keep your settings for a later reinstall?
+
+| Command line | Installed apps window | What happens |
+| --- | --- | --- |
+| Type `keep` | **Yes** | Saves your settings, then deletes the install |
+| Type `remove` | **No** | Deletes the install, your settings and what earlier uninstalls saved |
+| Press Enter | **Cancel** (selected by default) | Changes nothing |
+
+With either answer, the program, its logs, queue, receipts, lane list and controller credential are deleted, along with any recovery copy of this install that an earlier uninstall left in `Pi on the Side Recovery`. There is no undo for a finished uninstall.
+
+- **Keep** saves your assistant and wake-up choices, connection names, lane starter settings and rules, the credit-first switch, lane watcher settings and your handoff notes, as far as you have them. They go into a folder named `Pi on the Side saved settings` next to the install folder (a number is added when that name is taken). No password, key or token is copied. The next install asks whether to use them; see [Windows setup](windows-setup.md).
+- **Remove** also deletes your handoff notes, the saved settings folders from earlier uninstalls and the handoff copies (`Pi on the Side handoff.md`) that older versions left next to the install folder. If one cannot be deleted, the message names it so you can delete it yourself.
+- A handoff file you placed outside the install folder with `--handoff-file` stays where it is with either answer.
+
+To give the answer in the command, add `--keep-settings` or `--remove-settings`. When nobody can be asked (an assistant or a script runs the command) and you gave neither, nothing changes and the message says what to add. If the Installed apps window fails or is not answered within five minutes, nothing is removed and wake-ups are switched back on.
+
+### What stops an uninstall
+
+Uninstall checks its private ownership record, the installed files, locks, running programs and the entries it made in your assistants' settings before it removes anything. It stops, and `pots uninstall --details` tells you why, in cases like these:
+
+- The install folder, or a recovery copy of it, holds a file that Setup did not make, or one you changed. Files that Pi on the Side expects to change, such as your handoff notes and logs, are fine. Move the file out, then uninstall again.
+- An entry Pi on the Side added to an assistant settings file was changed, or the file cannot be read or edited. The message names the file.
+- Something from Pi on the Side is still running or locked.
+
+If a step fails partway, uninstall puts back what it already removed and deletes the settings copy it just made. If it cannot put something back, the message says what and what to do next. If it names a `Pi on the Side Recovery` folder that it kept, do not delete that folder. If it says Pi on the Side was removed except for some files that are in use, quit your assistant apps and OMP, then delete the folder it names.
+
+### What uninstall removes and what stays
+
+Uninstall removes the wake-up scheduled task (only one that carries this install's marker), its Installed apps entry, the `pots` command and its own entries for Claude Code, Claude Desktop, and Codex (which the ChatGPT desktop app shares). See [Windows setup](windows-setup.md) for how the settings files are edited.
+
+These stay:
+
+- Your projects, lane work folders, OMP, your own Node and your OMP sessions.
+- A Claude skill file, `pots` command file or old Startup file that you changed after Setup wrote it. The message names it.
+- An API key saved with `pots credit setup`, in Windows Credential Manager under `OMP-Anthropic-API`, because other programs may use it.
+- Text you pasted into ChatGPT custom instructions, and cloud tasks you created yourself. Delete them there.
+- Backups of OMP's `WATCHDOG.yml` made by `pots doctor --fix-advisor`, and older setup folders from other layouts that this install never recorded (see [updates](update.md#older-copies-are-left-alone)).
+
+### Several installs
 
 If the install folder is already gone but Windows still lists Pi on the Side, `pots uninstall` removes that one entry together with this install, and so does Settings > Apps from an install that still works; the folder is compared without regard to letter case. It does so only when the entry names that folder and the uninstall command Setup wrote for it: an entry for any other folder or command is never touched, and one such leftover entry does not stop the removal of an install that still works. If such a folder has come back by the time its entry would be removed, it is a working install again: it is left alone and the result says so. Plain `pots uninstall` takes no other install that still exists.
 
-`pots uninstall --all` removes nothing by itself. It prints every install that Windows lists (the folder, and that its files would be moved to a private recovery folder next to it, not deleted), and says to add `--confirm-offline` to go ahead. `pots uninstall --all --confirm-offline` removes them all. "All" means this install plus every install Windows lists: when Windows lists none, it removes this install only, and when Windows cannot give the list, it stops and removes nothing.
+**Settings > Apps** removes every install that Windows lists, not just one. It and `pots uninstall --all --confirm-offline` also stop if they find a copy of Pi on the Side that Setup did not record, in an old default folder or as a Claude Desktop extension; remove that copy first.
 
-If one install is removed and a later one cannot be, the result says which installs were removed and where each one's files went, and which one was not. The `pots` command goes with the install that owns it, so then the way to uninstall again is Settings > Apps > Installed apps, and the result says so.
+`pots uninstall --all` removes nothing by itself. It lists every install that Windows knows about and says to add `--confirm-offline` to go ahead. `pots uninstall --all --confirm-offline` asks the question once and then removes them all with that answer. "All" means this install plus every install Windows lists: when Windows lists none, it removes this install only, and when Windows cannot give the list, it stops and removes nothing.
 
-The purge window says exactly where the handoff file goes: next to the install folder, readable by anyone who can open that folder. Files outside the install folder that you changed after Setup wrote them (a changed Startup launcher, a changed assistant entry) stay where they are. If the confirmation window fails or is not answered within five minutes, wake-ups are switched back on.
-
-A file in `coordinator-resume` that Setup did not record as its own (one you made, or one you changed after Setup wrote it) is treated like any other unknown file: removal stops, `pots uninstall --details` names it, and it is never moved into the recovery folder and never purged. Move it out of the install folder, then uninstall again.
-
-The wake-up scheduled task, if the install made one, is deleted by the uninstaller after it has paused the watchdog, and only when the task still carries this install's marker in its description; a task without the marker is never deleted. What Setup registered in Claude Desktop (its own entry in `claude_desktop_config.json`) is removed the same way, only while it is still ours. `pots doctor` shows the state of the task and the watchdog before you decide to uninstall.
+If one install is removed and a later one cannot be, the message says which installs were removed, where their settings were saved, and which one was not. The `pots` command goes with the install that owns it, so then the way to uninstall again is Settings > Apps > Installed apps, and the message says so.
 
 ## In-process enable, disable and status
 
@@ -127,7 +163,7 @@ A restored lane starts with OMP going on by itself with the turn it had open. Th
 
 The bridge reads this from the rows OMP writes into the session for the jobs it keeps track of: a command left running with `&`, a bash call OMP moved to the background, and helpers. A job counts from its start row until a row says it ended (OMP recording or delivering the result, a kill, or the result of `wait`), only when it started after the OMP that runs now opened its bridge (a job dies with its OMP, so nothing from before a restore counts), and not after its time limit has passed. It does not count a named service (OMP does not wait on one), and it cannot see a process that a command starts completely on its own (for example `Start-Process`), a job that started before the last 4 MiB of the session, or an OMP whose rows look different; the rows were checked with OMP 19.5.1 only. In all of those cases the line reads as it always did.
 
-When the lane was restored (whether or not a task was running), the line also says `restored at 7:58 pm` after the last plan, and `restored at 7:58 pm, working again` when OMP's own fresh snapshot says it is not idle (with no snapshot, or an old one, the line says only `restored at 7:58 pm`). The time is when the restored OMP's bridge opened, as that OMP's lock file records it (or the later stamp of the receipt that says `resumed: true`, when a task was running). It is shown only while the OMP that was restored is the one running, and a lane that was never restored shows nothing. The tool `bridge_lane_state` returns these words in its `waiting` and `restored` fields, and `bridge_lanes_status` carries the time as `restoredAt`.
+When the lane was restored (whether or not a task was running), the line also says `restored at 7:58 pm` after the last plan, and `restored at 7:58 pm, working again` when OMP's own fresh snapshot says it is not idle (with no snapshot, or an old one, the line says only `restored at 7:58 pm`). The time is when the restored OMP's bridge opened, as that OMP's lock file records it (or the later stamp of the receipt that says `resumed: true`, when a task was running). It is shown only while the OMP that was restored is the one running, and a lane that was never restored shows nothing. The tool `bridge_lane_state` returns these words in its `waiting` and `restored` fields, and `bridge_lanes_status` carries the time as `restoredAt`. For queued tasks the bridge freed by itself (see above), `bridge_lane_state` returns the words in its `released` field and `bridge_lanes_status` carries the time as `releasedAt`.
 
 To limit what a lane may spend, add any of `--warn-cost <dollars>`, `--max-cost <dollars>` and `--max-time <time such as 30m or 2h>` to `start` or to `pots lane restore`. They are passed to OMP as they are; with none given, there is no limit.
 

@@ -8,7 +8,9 @@ import { discoverSessions, AUTO_ERRORS } from '../src/autosetup.mjs';
 async function folderWith(t, count, name) {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'pots-limit-'));
   t.after(() => fs.rm(dir, { recursive: true, force: true }));
-  await Promise.all(Array.from({ length: count }, (_, i) => fs.writeFile(path.join(dir, name(i)), 'x')));
+  // A few hundred at a time: all at once, Node 24 on Windows runs out of file handles (EMFILE near 8192); Node 26.15 happens not to.
+  for (let start = 0; start < count; start += 256)
+    await Promise.all(Array.from({ length: Math.min(256, count - start) }, (_, i) => fs.writeFile(path.join(dir, name(start + i)), 'x')));
   return dir;
 }
 

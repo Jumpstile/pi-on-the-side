@@ -1,4 +1,4 @@
-import {uninstall,UNINSTALL_ERRORS,REVIEW,reviewText} from './uninstall.mjs';
+import {uninstall,savedSettings,chooseSettings,askLine,uninstallNotes,UNINSTALL_ERRORS,REVIEW,reviewText} from './uninstall.mjs';
 import { registerConnection, closeConnection, closeFinishedConnections, laneOverview, savedLaneState, readConnections, loadConnections, loadConnectionsTidy, CONNECTION_ERRORS, MAX_CONNECTIONS } from './connections.mjs';
 import { createCredential, acquireController, handoffController, withWriter, withoutControllerSecret, controllerText, insideLane, CONTROLLER_ERRORS } from './controller.mjs';
 import fs from 'node:fs/promises';
@@ -13,7 +13,7 @@ import { appendCreditLog, lastCreditNote, planEnv } from './credit.mjs';
 import { advisorRows, applyFix, checkAdvisor, previewText, ROSTER_MESSAGES } from './advisor-roster.mjs';
 import { validateSavedSession } from './transcript.mjs';
 import { detectHost } from './host.mjs';
-import { CANCEL_NOTE, CHECKOUT, diagnostic, exists, FIXED, loadSetup, locateOmp, MESSAGES, nodeSupported, OWNER_ONLY,
+import { CANCEL_NOTE, CHECKOUT, defaultRootBase, defaultRootStates, diagnostic, exists, FIXED, loadSetup, locateOmp, MESSAGES, nodeSupported, OWNER_ONLY,
   PROVIDER_AUTH, requireHost, setup } from './setup.mjs';
 import { applyUpdate, checkUpdate, installUpdate, MESSAGES as UPDATE_MESSAGES, noteOf, NOTES, REASONS, rollbackUpdate, runGh, startCheck, SUCCESS } from './update.mjs';
 import { autoSetup, autoDefaults, discoverSessions, inside, resultDetails, resultMessage, NOTHING_LEFT, AUTO_ERRORS, INSTALL_STOPPED } from './autosetup.mjs';
@@ -45,11 +45,11 @@ const COMMANDS = 'Pi on the Side! commands:\n' +
   '  pots lane state <name> [<more names>]  show only those lanes: state, model, last plan result, last event time and the advisor (the model it used and whether its notes were answered, once there is a record)\n' +
   '  pots instructions  print the text to paste into ChatGPT\n' +
   '  pots --version   show the version\n' +
-  '  pots uninstall   remove it (pots uninstall --all lists every install that Windows lists and removes them only when --confirm-offline is added)';
+  '  pots uninstall   remove it; it asks whether to keep your settings (--keep-settings or --remove-settings answers that; pots uninstall --all lists every install that Windows lists and removes them only when --confirm-offline is added)';
 const USAGE = COMMANDS + '\n\n' +
   'Pi on the Side! lets your AI assistant control multiple Oh My Pi (OMP) sessions through a reliable local connection.\n' +
   'It is designed to work across OMP versions; compatibility problems are bugs to fix, though not every past or future release has been tested. Choose a named project, send one approved task, check recorded progress, and cancel before OMP accepts it. Queued work may continue through a temporary assistant-connection interruption only while OMP and its provider remain available; this is not guaranteed. Receipts are observations, not proof of success; work that did not complete is never replayed automatically.\n' +
-  'Uninstall: uninstall <installation-root> [--all] [--confirm-offline] [--purge --confirm-purge]\n' +
+  'Uninstall: uninstall <installation-root> [--all] [--confirm-offline] [--keep-settings | --remove-settings]\n' +
   'Usage: bridge.mjs setup-auto (connects every saved session; --session <saved-file> connects only that one) [--root <private-folder>] [--name <connection>] [--session-dir <sessions-folder>] [--clients claude|chatgpt|both] [--coordinator-wakeups | --no-coordinator-wakeups] | connect <connections-folder> <name> <saved-state-folder> | setup <saved-session.jsonl> <new-state-folder> | start <state-folder> [--confirm-offline [--no-update]] | ' +
   'Resume opt-in: --resume-cli none|claude|chatgpt|both --resume-cloud none|claude|chatgpt|both --handoff-file <absolute-file> [--claude-executable <absolute-exe>] [--codex-executable <absolute-exe>] [--claude-session <id> | --claude-continue] [--resume-dry-run] [--resume-poll-ms 1000..15000]. Cloud text is manual best-effort; fresh sessions lack memory/local access and may stall on permissions. CLI resume is the reliable path.\n' +
   'controller-create <new-credential-file> | controller-acquire <state-folder> <credential-file> | controller-handoff <state-folder> <current-credential-file> <next-credential-file> | ' +
@@ -200,7 +200,7 @@ async function status(flags, deps) {
   const found = new Set([...(await discoverSessions([path.join(agent, 'sessions'), path.join(agent, 'custom-session-files')]).catch(() => [])).filter(row => !inside(root, row.cwd)).map(row => row.sessionId), ...connected.map(row => row.binding.sessionId)]).size;
   const record = await readRecord(root);
   const NAMES = { 'claude-desktop': 'Claude Desktop', codex: 'Codex', 'claude-skill': 'Claude skill' };
-  const assistants = [...(record.claudeCode ? ['Claude Code'] : []), ...(record.assistants ?? []).filter(row => NAMES[row.kind]).map(row => NAMES[row.kind])];
+  const assistants = [...new Set([...(record.claudeCode ? ['Claude Code'] : []), ...(record.assistants ?? []).filter(row => NAMES[row.kind]).map(row => NAMES[row.kind])])];
   const open = await (deps.openSessions?.() ?? 0).catch(() => 0);
   const capped = connected.length >= MAX_CONNECTIONS && found > connected.length, missing = connected.length < found && !capped;
   const lost = unavailable.filter(row => !row.kept), folderRows = unavailable.filter(row => row.kept);
@@ -222,10 +222,27 @@ async function status(flags, deps) {
 
 // `pots install`: the one code path behind the one-line installer and a repeat run.
 async function install(flags, deps) {
+  if (flags.includes('--use-saved-settings') && flags.includes('--skip-saved-settings')) throw new Error(USAGE);
   // Run from an installed copy, it repeats the install of THAT folder (a custom --root included), never a second one in the default folder.
   if (flags.includes('--coordinator-wakeups') && flags.includes('--no-coordinator-wakeups')) throw new Error(BOTH_WAKEUP_FLAGS);
   const options = { ...(deps.managed ? { root: installRoot(deps) } : {}), ...(flags.includes('--no-coordinator-wakeups') ? { coordinatorWakeups: false } : {}), ...(flags.includes('--coordinator-wakeups') ? { coordinatorWakeups: true } : {}) };
-  const result = await autoSetup(options, deps), message = resultMessage(result), details = resultDetails(result);
+  // Settings an earlier uninstall kept: only a first install uses them, and it asks once; over an existing install they could put older choices over current ones.
+  // POTS_SAVED_SETTINGS answers for the one-line install, which takes no options.
+  let unused = '';
+  if (deps.platform === 'win32') {
+    const rows = deps.managed ? [] : await defaultRootStates(defaultRootBase(deps)), root = deps.managed ? installRoot(deps) : (rows.find(row => row.state === 'ours') ?? rows.find(row => row.state === 'free') ?? rows[0]).root;
+    const saved = (await savedSettings(path.dirname(root)))[0];
+    let use = flags.includes('--use-saved-settings') ? 'use' : flags.includes('--skip-saved-settings') ? 'skip' : deps.env.POTS_SAVED_SETTINGS;
+    const usable = saved && !await exists(path.join(root, 'uninstall-record.json'));
+    if (usable && !['use', 'skip'].includes(use)) {
+      if (!deps.interactive()) { deps.stdout(`Settings saved by an earlier uninstall are in ${saved.folder}, so nothing was changed: ask the person, then run the same install again with --use-saved-settings or --skip-saved-settings (for the one-line install, first type $env:POTS_SAVED_SETTINGS='use' or 'skip').`); return 1; }
+      use = /^n/.test(await deps.ask(`Settings saved by an earlier uninstall are in ${saved.folder}. Use them for this install? [Y/n]`)) ? 'skip' : 'use';
+    }
+    if (usable && use === 'use') options.saved = saved;
+    else if (use === 'use') unused = ` ${flags.includes('--use-saved-settings') ? '--use-saved-settings' : "POTS_SAVED_SETTINGS='use'"} was ignored because ${saved ? `Pi on the Side is already installed here; your saved settings are still in ${saved.folder}` : 'there are no saved settings to use'}.`;
+    else if (saved && use === 'skip') unused = ` Your saved settings were not used; they are still in ${saved.folder}.`;
+  }
+  const result = await autoSetup(options, deps), message = resultMessage(result) + unused, details = resultDetails(result);
   deps.stdout(message);
   if (flags.includes('--details')) deps.stdout('\n' + details);
   // The install itself is done, but a failed wake-up self-test means the wake-up path is not proven: the exit code says so (the reason is in the message above).
@@ -272,7 +289,7 @@ async function doctor(deps) {
 }
 // One plain sentence and one next step for every reason uninstall can stop. The raw reason and the items only appear with --details.
 const WHY = {
-  'host-registration-changed': 'The Pi on the Side entry in Claude Code was changed after Setup made it, so it was left alone. Next: run claude mcp remove omp-session-bridge --scope user, then run pots uninstall again.',
+  'host-registration-changed': 'A Pi on the Side entry in one of your assistant settings files was changed after Setup made it, so it was left alone and nothing was removed. Next: delete the "omp-session-bridge" entry from that file yourself (keep the rest of the file), then run pots uninstall again.',
   'unverified-files': 'The install folder has a file that Pi on the Side did not make, so nothing was removed. Next: move your own files out of the install folder (pots uninstall --details lists them), then run pots uninstall again.',
   'unresolved-external-copies': 'Another copy of Pi on the Side was found outside the install folder. Next: remove that copy the way you installed it, then run pots uninstall again.',
   'unverified-recovery-containers': 'The recovery folder next to the install holds something Pi on the Side did not make. Next: look at it (pots uninstall --details names it), keep what you need, then run pots uninstall again.',
@@ -289,26 +306,31 @@ const WHY = {
 };
 async function removeAll(deps, flags = []) {
   // Besides this install, plain `pots uninstall` cleans up an Installed-apps entry whose folder is gone (only one Setup wrote). `--all` takes every listed install (or only this one when Windows lists none), so it only shows the list until `--confirm-offline` is added.
-  const all = flags.includes('--all'), root = installRoot(deps), result = await uninstall(root, { confirmOffline: !all || flags.includes('--confirm-offline'), orphans: true, all }, deps.uninstallDeps);
+  const all = flags.includes('--all'), root = installRoot(deps), confirmOffline = !all || flags.includes('--confirm-offline');
+  let choice = flags.includes('--keep-settings') ? 'keep' : flags.includes('--remove-settings') ? 'remove' : undefined;
+  if (confirmOffline && !choice) {
+    const asked = await chooseSettings(root, deps);
+    if (!asked.choice) { deps.stdout(asked.say); return asked.code; }
+    choice = asked.choice;
+  }
+  const result = await uninstall(root, { confirmOffline, orphans: true, all, settings: confirmOffline ? choice : undefined }, deps.uninstallDeps);
   const parts = result.installations ?? [];
   if (result.status === 'preview') {
-    const lines = parts.filter(part => part.status === 'ready' || part.orphan).map(part => `${part.root} (${part.status === 'ready' ? 'its files are moved to a private recovery folder next to it, not deleted' : 'the folder is already gone, so only its Installed apps entry is removed'})`);
-    deps.stdout(`Nothing was removed. pots uninstall --all would remove ${lines.length === 1 ? 'this install' : 'these installs'}: ${lines.join('; ')}. Next: to go ahead, run pots uninstall --all --confirm-offline.`);
+    const lines = parts.filter(part => part.status === 'ready' || part.orphan).map(part => `${part.root} (${part.status === 'ready' ? 'the whole install' : 'the folder is already gone, so only its Installed apps entry is removed'})`);
+    deps.stdout(`Nothing was removed. pots uninstall --all would remove ${lines.length === 1 ? 'this install' : 'these installs'}: ${lines.join('; ')}. Next: to go ahead, run pots uninstall --all --confirm-offline, which asks whether to keep your settings.`);
     return 0;
   }
   if (['uninstalled', 'already-absent'].includes(result.status)) {
     // The files the person changed are in each installation's own result.
-    const kept = parts.flatMap(part => part.preservedExternal ?? []), settingsKept = parts.flatMap(part => part.preservedSettings ?? []), settingsNote = settingsKept.length ? ' Next: these settings files still have a Pi on the Side entry. Open each file and remove only that entry. Do not delete the file, because it also holds your other settings: ' + settingsKept.join(', ') : '', commandGone = parts.some(part => part.commandRemoved), cameBack = parts.filter(part => part.cameBack).map(part => ` The folder ${part.root} came back while this ran, so it was left alone.`).join('');
-    const claudeKept = parts.some(part => part.claudeCodeGone) ? ' Claude Code was not found any more, so its Pi on the Side entry could not be removed with it and was left in Claude Code\'s settings file (.claude.json in your user folder). It does nothing without Pi on the Side. Next: delete the "omp-session-bridge" entry under mcpServers in that file, or install Claude Code again and run: claude mcp remove omp-session-bridge --scope user'
-      : parts.some(part => part.claudeCodeKept) ? ' Claude Code\'s settings file could not be read, so its Pi on the Side entry was left. Next: run claude mcp remove omp-session-bridge --scope user.' : '';
-    deps.stdout(`Pi on the Side was removed${commandGone ? ', including the pots command' : ''}. Your projects and OMP sessions were not touched.${parts.some(part => part.linkRemoved) ? ' A link named disabled in the wake-up folder was removed (only the link, not what it pointed to).' : ''}${parts.some(part => typeof part.recovery === 'string') ? ' A private copy of what was removed is kept for recovery.' : ''}${cameBack} ${kept.length ? `Next: these files were kept because they look changed after Setup wrote them. Delete them yourself if you do not want them: ${kept.join(', ')}` : settingsKept.length ? settingsNote.trim() : NOTHING_LEFT}${kept.length && settingsKept.length ? settingsNote : ''}${claudeKept}`);
+    const kept = parts.flatMap(part => part.preservedExternal ?? []), commandGone = parts.some(part => part.commandRemoved), cameBack = parts.filter(part => part.cameBack).map(part => ` The folder ${part.root} came back while this ran, so it was left alone.`).join('');
+    deps.stdout(`Pi on the Side was removed${commandGone ? ', including the pots command' : ''}. Your projects and OMP sessions were not touched.${parts.some(part => part.linkRemoved) ? ' A link named disabled in the wake-up folder was removed (only the link, not what it pointed to).' : ''}${cameBack} ${uninstallNotes(result, choice)}${kept.length ? ` Next: these files were kept because they look changed after Setup wrote them. Delete them yourself if you do not want them: ${kept.join(', ')}` : ''}`);
     return 0;
   }
   // An earlier install may already be gone (and the pots command with it) when a later one fails: say what was removed and where its files went.
   const done = parts.filter(part => part.status === 'uninstalled'), shimGone = done.some(part => part.commandRemoved);
   const why = parts.find(row => !['uninstalled', 'already-absent'].includes(row.status)) ?? result;
   const reason = why.reason ?? why.status, items = [...(why.items ?? []), ...(why.pids ?? []).map(pid => `process ${pid}`)];
-  const lead = why.leftovers ? 'Pi on the Side was removed, except for one thing.' : done.length ? `Pi on the Side was only partly removed. Removed: ${done.map(part => part.root + (typeof part.recovery === 'string' ? ` (its files are in ${part.recovery})` : '')).join('; ')}.${why.root ? ` Not removed: ${why.root}.` : ''}${shimGone ? ' The pots command went with the removed install.' : ''}` : 'Pi on the Side was not removed.';
+  const lead = why.leftovers ? 'Pi on the Side was removed, except for one thing.' : done.length ? `Pi on the Side was only partly removed. Removed: ${done.map(part => part.root + (part.savedTo ? ` (its settings are saved in ${part.savedTo})` : '')).join('; ')}.${why.root ? ` Not removed: ${why.root}.` : ''}${shimGone ? ' The pots command went with the removed install.' : ''}` : 'Pi on the Side was not removed.';
   const next = why.note ?? WHY[reason] ?? 'Close OMP and your assistants, then run pots uninstall again.';
   deps.stdout(`${lead} ${shimGone ? next.replaceAll('run pots uninstall again', 'uninstall again from Settings > Apps > Installed apps (Pi on the Side!)') : next}${typeof why.recovery === 'string' ? ` The files are in ${why.recovery}.` : ''}${flags.includes('--details') ? `\nDetails: ${reason}${items.length ? ` (${items.join(', ')})` : ''}${typeof why.detail === 'string' ? `; ${why.detail}` : ''}` : ''}`);
   return 1;
@@ -359,6 +381,7 @@ const DEFAULTS = {
   detect: executable => detectHost(executable),
   launch: launchForeground,
   interactive: () => process.stdin.isTTY === true && process.stdout.isTTY === true,
+  ask: askLine,
   watch: startLaneWatch,
   lease: askLease,
   now: Date.now,
@@ -672,7 +695,7 @@ async function dispatch(argv, deps) {
   const flags = argv.slice(1), only = allowed => flags.every(flag => allowed.includes(flag)) && new Set(flags).size === flags.length;
   const requireNode = () => { if (!nodeSupported(deps.nodeVersion)) throw new Error(MESSAGES.node); };
   if (['--version', 'version'].includes(command) && !flags.length) { deps.stdout(`Pi on the Side ${await packageVersion()}`); return 0; }
-  if (command === 'install' && only(['--details', '--coordinator-wakeups', '--no-coordinator-wakeups'])) return install(flags, deps);
+  if (command === 'install' && only(['--details', '--coordinator-wakeups', '--no-coordinator-wakeups', '--use-saved-settings', '--skip-saved-settings'])) return install(flags, deps);
   if (command === 'instructions' && !flags.length) return instructions(deps);
   if (command === 'upgrade' && only(['--details'])) return upgrade(flags, deps);
   if (command === 'doctor') {
@@ -681,7 +704,7 @@ async function dispatch(argv, deps) {
     deps.stderr(ROSTER_MESSAGES.USAGE); return 2;
   }
   if (command === 'status' && !flags.filter(flag => flag !== '--details').length && flags.length <= 1) return status(flags, deps);
-  if (command === 'uninstall' && only(['--details', '--all', '--confirm-offline']) && (flags.includes('--all') || !flags.includes('--confirm-offline'))) return removeAll(deps, flags);
+  if (command === 'uninstall' && only(['--details', '--all', '--confirm-offline', '--keep-settings', '--remove-settings']) && (flags.includes('--all') || !flags.includes('--confirm-offline')) && !(flags.includes('--keep-settings') && flags.includes('--remove-settings'))) return removeAll(deps, flags);
   if (command === 'lane' && target === 'list' && argv.length === 2) {
     const registry = path.join(installRoot(deps), 'connections');
     if (!(await exists(path.join(registry, 'connections.json')))) { deps.stdout('No lanes are on the list yet.'); return 0; }
@@ -825,8 +848,10 @@ async function dispatch(argv, deps) {
     return start(state, true, deps, { restore: true, limits, relist, laneName: name });
   }
   if (command === 'uninstall') {
-    const [root,...flags]=argv.slice(1);if(!root||root.startsWith('--')||flags.some(f=>!['--all','--confirm-offline','--purge','--confirm-purge'].includes(f))||new Set(flags).size!==flags.length)usage();
-    const result=await uninstall(path.resolve(root),{all:flags.includes('--all'),confirmOffline:flags.includes('--confirm-offline'),purge:flags.includes('--purge'),confirmPurge:flags.includes('--confirm-purge')},deps.uninstallDeps);deps.stdout(JSON.stringify(result,null,2));return ['preview','uninstalled'].includes(result.status)?0:1;
+    const [root,...flags]=argv.slice(1);if(!root||root.startsWith('--')||flags.some(f=>!['--all','--confirm-offline','--keep-settings','--remove-settings'].includes(f))||new Set(flags).size!==flags.length||flags.includes('--keep-settings')&&flags.includes('--remove-settings'))usage();
+    let settings=flags.includes('--keep-settings')?'keep':flags.includes('--remove-settings')?'remove':undefined;const confirmOffline=flags.includes('--confirm-offline');
+    if(confirmOffline&&!settings){const asked=await chooseSettings(path.resolve(root),deps);if(!asked.choice){deps.stdout(asked.say);return asked.code;}settings=asked.choice;}
+    const result=await uninstall(path.resolve(root),{all:flags.includes('--all'),confirmOffline,settings},deps.uninstallDeps);deps.stdout(JSON.stringify(result,null,2));return ['preview','uninstalled'].includes(result.status)?0:1;
   }
   if (command === 'setup-auto') {
     const options = {}, names = { '--session': 'session', '--root': 'root', '--name': 'name', '--session-dir': 'sessionDir', '--clients': 'clients' };
@@ -968,6 +993,7 @@ async function dispatch(argv, deps) {
       for (const id of await store.ids()) {
         const receipt = await store.receipt(id);
         if (receipt) { rows.push(receipt); continue; }
+        if (await store.expiredUnstarted(id) !== null) { rows.push({ id, state: 'expired', reason: 'expired_before_submission', taskSuccess: 'unverified' }); continue; }
         // A cancel is recorded at once, but the task only ends when a running lane reads it: say so instead of a bare queued.
         const note = await store.cancelled(id) ? CANCEL_RECORDED_NOTE : up ? null : NOT_RUNNING_NOTE;
         rows.push({ id, state: 'queued', taskSuccess: 'unverified', ...(note ? { note } : {}) });

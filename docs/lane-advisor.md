@@ -6,7 +6,7 @@ This page explains one thing: how `pots lane state` shows which model your lane'
 
 An OMP lane can have an advisor. The advisor is a second model that watches each turn and writes notes into the lane's session. OMP saves what the advisor says in a file next to the lane's session. Each advisor answer records the model that gave it.
 
-`pots lane state` reads the newest of those answers and adds the model to the end of the lane's line. For a lane started with `pots lane new` it also says whether the notes that came after the lane finished were answered. It does not call any model, and it changes nothing. It never reads anything from the advisor's answer except the role, the provider, the model and the time.
+`pots lane state` reads the newest of those answers and adds the model to the end of the lane's line. For a lane started with `pots lane new` it also says whether the notes that came after the lane finished were answered. It does not call any model, and it changes nothing. From the advisor's answer it reads only the role, the provider, the model and the time, plus whether the answer failed and its error text, which it uses only to recognize a usage limit.
 
 Why this helps: the model in your settings and the model that answers can differ. One real cause: the model you chose hit its provider's usage limit, so OMP used the model in its own fallback list. Another: a named advisor in OMP's `WATCHDOG.yml` file with its own `model:` line wins over the `advisor` role in `config.yml`. (This comes from reading how OMP 19.4.9 is built and from the saved advisor records on one PC. It is not yet confirmed by a test run, so check it on your own setup.) The line from `pots lane state` shows what really happened.
 
@@ -85,7 +85,7 @@ Which advisor OMP runs is set in OMP, not here. In OMP, `advisor:` in `config.ym
 
 The file OMP writes for the advisor (`__advisor.<name>.jsonl`, next to the lane's session) keeps more than the model. For each answer it also records how many tokens the answer used (input, output and cache read) and OMP's own price estimate in dollars. The notes the advisor sends to the lane are recorded as calls to a tool named `advise`, each with a severity: `blocker`, `concern` or `nit`.
 
-`pots lane state` reads none of this. It still reads only the role, the provider, the model and the time. If you read these files yourself, for example to compare advisor models over many lanes, two things matter:
+`pots lane state` reads none of this: no tokens, no price and no notes from that file. From the advisor's answers it reads only the role, the provider, the model and the time, plus whether an answer failed and its error text (to recognize a usage limit). If you read these files yourself, for example to compare advisor models over many lanes, two things matter:
 
 - The price is OMP's list price, not an invoice. On a flat plan it shows how much was used, not what you paid.
 - The `<name>` in the file name is a label from OMP's advisor roster, not the model. A file called `__advisor.haiku-advisor.jsonl` can hold answers from another model. The model is written in each answer, so read it from there.

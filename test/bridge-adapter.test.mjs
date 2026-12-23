@@ -41,17 +41,26 @@ const reach = async (store, id, state, notes = [], timeoutMs = SETTLE_MS) => {
   assert.fail(`receipt never reached ${state}: ${JSON.stringify(await read())}; adapter notes: ${JSON.stringify(notes)}; trace tail:\n${trace}`);
 };
 
-async function waitForInitialWake(root) {
+// OMP calls the adapter's interval every 2 s; this fake timer does not. The status write is best effort and on Windows can lose
+// to this very poll. So once a wake has written a snapshot but no finished one follows, tick as OMP would. A startup that
+// never wakes writes no snapshot and still fails.
+async function waitForInitialWake(root, { tick, notes }) {
   const file = path.join(root, 'control', 'dispatch-diagnostic.json');
   const deadline = Date.now() + SETTLE_MS;
+  let nextTick = Date.now() + 2000, seen = 'none';
   while (Date.now() < deadline) {
     try {
-      const row = JSON.parse(await fs.readFile(file, 'utf8'));
+      seen = (await fs.readFile(file, 'utf8')).trim();
+      const row = JSON.parse(seen);
       if (row.tickCount >= 1 && Number.isSafeInteger(row.lastTickFinishedAt)) return row;
+      if (Date.now() >= nextTick) {
+        console.log(`initial wake has no finished snapshot yet, ticking the timer; last snapshot: ${seen}`);
+        nextTick += 2000; tick();
+      }
     } catch { /* Initial diagnostic write may not have completed yet. */ }
     await new Promise(resolve => setTimeout(resolve, 10));
   }
-  assert.fail('initial supervisor wake did not settle');
+  assert.fail(`initial supervisor wake did not settle; last snapshot: ${seen}; adapter notes: ${JSON.stringify(notes)}`);
 }
 async function waitForSnapshot(root, predicate) {
   const file = path.join(root,'control','dispatch-diagnostic.json'), deadline = Date.now()+SETTLE_MS;
@@ -97,7 +106,7 @@ async function harness(t, bridge, shouldStart = true) {
   });
   bridge(pi);
   await handlers.get('session_start')({}, ctx);
-  if (shouldStart) await waitForInitialWake(root);
+  if (shouldStart) await waitForInitialWake(root, { tick: () => timer?.(), notes });
   assert.equal(Boolean(timer), shouldStart, 'adapter startup admission');
   const store = new Store(settings);
   fixtureAdmissionTimers.set(store, () => timer?.());
@@ -1501,7 +1510,7 @@ test('a busy lane keeps a conversation-changing command waiting, then runs comma
   const [compact, effort] = [crypto.randomUUID(), crypto.randomUUID()];
   await h.store.requestCommand(compact, '/compact'); await h.store.requestCommand(effort, '/effort high');
   h.tick();
-  await eventually(async () => (await h.store.commandReceipt(effort))?.reason === 'waiting-queue', h.tick, 'both commands seen');
+  await eventually(async () => (await h.store.commandReceipt(compact))?.reason === 'waiting-busy' && (await h.store.commandReceipt(effort))?.reason === 'waiting-queue', h.tick, 'both commands show their final reason');
   assert.deepEqual((await h.store.commandList()).map(row => [row.command, row.status, row.reason]),
     [['/compact', 'waiting', 'waiting-busy'], ['/effort', 'waiting', 'waiting-queue']]);
   assert.deepEqual([compactions, levels], [[], []], 'the setting behind it waits too: first in, first out');
@@ -1737,7 +1746,7 @@ test('diagnostics report a fixed category without raw error text and keep contro
 });
 
 test('diagnostics retain exact setup shape and normal controller/status loading', async t => {
-  const {loadSetup}=await import('../src/setup.mjs');const h=await harness(t,known());await fs.copyFile(h.configFile,path.join(h.root,'config.json'));await writeJson(path.join(h.root,'launch.json'),{version:1,sessionFile:h.ctx.sessionManager.getSessionFile(),executable:path.join(path.dirname(h.root),'synthetic-omp.exe')});const initial=await waitForInitialWake(h.root);h.tick();await waitForSnapshot(h.root,row=>row.tickCount>initial.tickCount&&row.phase==='after-event');const loaded=await loadSetup(h.root);assert.equal(loaded.settings.sessionId,sessionId);assert.deepEqual(await loaded.store.ids(),[]);assert.equal((await fs.readdir(h.root)).includes('dispatch-diagnostic.json'),false);assert.ok(await fs.stat(path.join(h.root,'control','dispatch-diagnostic.json')));
+  const {loadSetup}=await import('../src/setup.mjs');const h=await harness(t,known());await fs.copyFile(h.configFile,path.join(h.root,'config.json'));await writeJson(path.join(h.root,'launch.json'),{version:1,sessionFile:h.ctx.sessionManager.getSessionFile(),executable:path.join(path.dirname(h.root),'synthetic-omp.exe')});const initial=await waitForInitialWake(h.root,h);h.tick();await waitForSnapshot(h.root,row=>row.tickCount>initial.tickCount&&row.phase==='after-event');const loaded=await loadSetup(h.root);assert.equal(loaded.settings.sessionId,sessionId);assert.deepEqual(await loaded.store.ids(),[]);assert.equal((await fs.readdir(h.root)).includes('dispatch-diagnostic.json'),false);assert.ok(await fs.stat(path.join(h.root,'control','dispatch-diagnostic.json')));
 });
 
 // Matching failed observations used to consume a step before an overlapping

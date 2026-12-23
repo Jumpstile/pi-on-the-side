@@ -240,27 +240,34 @@ export async function laneSessionLock(store, expectedPid) {
   try { process.kill(lock.pid, 0); return lock; } catch (error) { return error.code === 'EPERM' ? lock : null; }
 }
 export async function laneSessionRunning(store, expectedPid) { return await laneSessionLock(store, expectedPid) !== null; }
-// Any queued task, or one that is running: nothing more may be queued for the lane then.
+// Any queued task, or one that is running: nothing more may be queued for the lane then. A task that ran out of time before it started is neither.
 export async function planBusy(store, expiredRecoveryIds) {
   for (const id of await store.ids()) {
     const receipt = await store.receipt(id);
-    if (!receipt && expiredRecoveryIds?.has(id)) continue;
+    if (!receipt && (expiredRecoveryIds?.has(id) || await store.expiredUnstarted(id) !== null)) continue;
     if (!receipt || ['reserved', 'submitting', 'submitted', 'waiting'].includes(receipt.state)) return true;
   }
   return false;
 }
 
 // The newest snapshot the lane wrote about itself (every 2 seconds), or null when there is none yet. Anything else that goes wrong is thrown.
+// A running lane replaces this file atomically every few seconds; a read that lands on the swap ("file changed") is simply read again.
 export async function readDiagnostic(store) {
   const file = path.join(store.config.root, 'control', 'dispatch-diagnostic.json');
-  try {
-    const stat = await plain(file);
-    if (stat.size <= 65536) {
-      const value = await readJson(file);
-      if (value?.version === 1 && Number.isSafeInteger(value.observedAt) && typeof value.supervisorClosed === 'boolean' && typeof value.supervisorLockHeld === 'boolean') return value;
+  for (let attempt = 0; ; attempt++) {
+    try {
+      const stat = await plain(file);
+      if (stat.size <= 65536) {
+        const value = await readJson(file);
+        if (value?.version === 1 && Number.isSafeInteger(value.observedAt) && typeof value.supervisorClosed === 'boolean' && typeof value.supervisorLockHeld === 'boolean') return value;
+      }
+      return null;
+    } catch (error) {
+      if (error.code === 'ENOENT') return null;
+      if (error?.message === 'file changed' && attempt < 4) continue;
+      throw error;
     }
-  } catch (error) { if (error.code !== 'ENOENT') throw error; }
-  return null;
+  }
 }
 // Busy by the lane's own last snapshot; a lane that has written none is not called busy.
 export async function laneIsBusy(store) {
@@ -339,8 +346,10 @@ async function laneSummary({ store, lockFile, launch }, connection) {
       const receipt = await store.receipt(id);
       if (receipt && (receipt.id !== id || receipt.sessionId !== store.config.sessionId ||
           !['reserved','submitting','submitted','waiting','completed','failed','aborted','expired','malformed'].includes(receipt.state))) fail('invalid receipt identity');
-      if (!receipt) { queuedCount++; lastQueuedId ||= id; }
-      else receipts.push(receipt);
+      if (receipt) { receipts.push(receipt); continue; }
+      const expiredAt = await store.expiredUnstarted(id);
+      if (expiredAt === null) { queuedCount++; lastQueuedId ||= id; }
+      else receipts.push({ id, state: 'expired', reason: 'expired_before_submission', updatedAt: expiredAt });
     } catch { unreadable.push({ id, state: 'unreadable', problem: 'This plan or its receipt file could not be read. The other plans are shown normally.' }); }
   }
   const lockPresent = await exists(lockFile);
@@ -543,15 +552,18 @@ export async function laneBriefs(connections, names) {
   }));
 }
 
-// Queued tasks that never started because their time ran out (receipt: expired, expired_before_submission) in the last 7 days.
-export const UNSTARTED_TEXT = 'A queued task was not started because the lane stayed busy until its time limit ran out. Queue it again when the lane is free.';
+// Queued tasks that never started because their time ran out, in the last 7 days: recorded by the lane (receipt: expired, expired_before_submission),
+// or with no receipt because no lane has looked at them since. A task someone cancelled is not one of those.
+export const UNSTARTED_TEXT = 'A queued task was not started because its time limit ran out before the lane could take it. Queue it again when the lane is free.';
 export async function unstartedPlans(rows, now = Date.now()) {
   const found = [];
   for (const { name, loaded } of rows) {
     try {
       for (const id of await loaded.store.ids()) {
         const receipt = await loaded.store.receipt(id);
-        if (receipt?.state === 'expired' && receipt.reason === 'expired_before_submission' && now - receipt.updatedAt < 7 * 86400000) found.push({ name, id });
+        const since = !receipt ? await loaded.store.expiredUnstarted(id)
+          : receipt.state === 'expired' && receipt.reason === 'expired_before_submission' ? receipt.updatedAt : null;
+        if (since !== null && now - since < 7 * 86400000 && (receipt || !await loaded.store.cancelled(id))) found.push({ name, id });
       }
     } catch { /* an unreadable lane is shown by the other checks */ }
   }

@@ -9,9 +9,18 @@ import { initialize, LaneEvents, LANE_EVENTS, Store, Supervisor } from '../src/c
 const sessionId = '00000000-0000-4000-8000-000000000011';
 const FIELDS = new Set(['version', 'seq', 'time', 'pid', 'sessionId', 'event', 'planId', 'state', 'reason', 'dropped', 'model']);
 const SECRET = 'SECRET-TASK-TEXT-do-not-log';
+// Windows can still hold a just-written file for a moment, so removal fails with ENOTEMPTY: retry a few times, then report the original error.
+async function removeTree(dir, attempts = 5) {
+  for (let attempt = 1; ; attempt++) {
+    try { return await fs.rm(dir, { recursive: true, force: true }); } catch (error) {
+      if (attempt >= attempts) throw error;
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+  }
+}
 async function fixture(t) {
   const base = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'pots-lane-events-')));
-  const cleanup = [() => fs.rm(base, { recursive: true, force: true })];
+  const cleanup = [() => removeTree(base)];
   t.after(async () => { while (cleanup.length) await cleanup.pop()(); });
   const root = path.join(base, 'state'); await initialize(root);
   return { base, root, defer: fn => cleanup.push(fn) };

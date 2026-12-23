@@ -155,7 +155,7 @@ test('fresh machine: Claude Code, Claude Desktop, Codex and the Claude skill are
     'Claude Code/instructions:configured', CODEX + '/connection:configured']);
   assert.match(byClient(result, 'Claude Desktop').message, /can send and cancel tasks.*next time Claude Desktop is opened\.$/);
   assert.deepEqual(result.needsYou, []);
-  assert.deepEqual(result.claudeCode, { exe: w.exes['claude.exe'] });
+  assert.deepEqual(result.claudeCode, { exe: w.exes['claude.exe'], createdFile: true, createdServers: true });
   // Claude Code: exact vector, then the CLI-written entry.
   assert.deepEqual(w.claude.calls, [{ exe: w.exes['claude.exe'], args: ['mcp', 'add', '--scope', 'user',
     '--env', 'OMP_BRIDGE_STATE=' + w.connections, '--env', 'OMP_BRIDGE_CONTROLLER=' + w.credential,
@@ -171,7 +171,7 @@ test('fresh machine: Claude Code, Claude Desktop, Codex and the Claude skill are
   assert.match(byClient(result, 'Claude Code').message, /as the directing assistant\./);
   assert.match(byClient(result, CODEX).message, /an assistant that can send and cancel tasks/);
   // Records of what Setup owns outside its folder, for the uninstaller.
-  assert.deepEqual(result.owned, [{ kind: 'claude-desktop', file: w.desktopFile }, { kind: 'claude-skill', file: w.skillFile, sha256: sha(HEAD + INSTRUCTIONS) }, { kind: 'codex', file: w.codexFile, sha256: sha(w.block(w.launcher, false)) }]);
+  assert.deepEqual(result.owned, [{ kind: 'claude-desktop', file: w.desktopFile }, { kind: 'claude-skill', file: w.skillFile, sha256: sha(HEAD + INSTRUCTIONS) }, { kind: 'codex', file: w.codexFile, sha256: sha(w.block(w.launcher, false)), createdFile: true }]);
   // Backup records hold only our (absent) previous part.
   assert.deepEqual([...w.backup.records.keys()].sort(), ['claude-code-connection.json', 'claude-desktop-connection.json', 'claude-skill-instructions.json', 'codex-connection.json']);
   assert.deepEqual(w.backup.records.get('claude-code-connection.json'), { file: w.claudeJson, existed: false, previous: null });
@@ -210,7 +210,7 @@ test('custom CLAUDE_CONFIG_DIR and CODEX_HOME: Setup writes where the apps read,
   assert.equal(await read(path.join(claudeDir, 'skills', 'pi-on-the-side', 'SKILL.md')), HEAD + INSTRUCTIONS);
   assert.equal(await exists(w.claudeJson), false); assert.equal(await exists(path.join(w.home, '.codex')), false); assert.equal(await exists(path.join(w.home, '.claude')), false);
   await result.undo();
-  assert.equal(JSON.stringify(await readDoc(path.join(claudeDir, '.claude.json'))).includes(SERVER_NAME), false, 'the Claude Code entry is removed again');
+  assert.equal(await exists(path.join(claudeDir, '.claude.json')), false, 'the Claude Code entry is removed again, and the file the add made with it');
 });
 
 test('Claude Desktop that is not installed produces no item at all', async t => {
@@ -389,10 +389,10 @@ test('nothing installed: every assistant is reported as not installed and nothin
   const before = await w.state();
   const result = await w.go();
   assert.deepEqual(statuses(result), ['Claude Code/connection:not-installed', CODEX + '/connection:not-installed']);
-  assert.match(byClient(result, 'Claude Code').message, /was not found on this computer; install it, then run pots install again to connect it\./);
-  assert.deepEqual(result.needsYou.map(entry => entry.client), ['Claude', CODEX]);
-  assert.deepEqual(result.needsYou.map(entry => entry.action), ['connect-again', 'connect-again']);
-  assert.match(result.needsYou[0].fix, /^Install Claude Code or Claude Desktop, then run pots install again\.$/);
+  // One line offers every assistant; the per-assistant lines only say what was not found.
+  assert.match(byClient(result, 'Claude Code').message, /was not found on this computer\.$/);
+  assert.deepEqual(result.needsYou.map(entry => entry.action), ['connect-again']);
+  assert.equal(result.needsYou[0].fix, 'Install Claude Code, Claude Desktop, Codex or the ChatGPT desktop app (open a desktop app once after you install it), then run pots install again.');
   assert.deepEqual(await w.state(), before);
   assert.equal(w.backup.records.size, 0);
   assert.equal(result.claudeCode, null);
@@ -484,7 +484,7 @@ test('undo after a first install removes what was created and keeps changes made
   assert.equal(undo.left.length, 0);
   assert.equal(await read(w.codexFile), 'a = 1\n\n[x]\nz = 1\n');
   assert.ok(!await exists(w.skillFile));
-  assert.equal((await readDoc(w.claudeJson)).mcpServers[SERVER_NAME], undefined);
+  assert.ok(!await exists(w.claudeJson), 'the settings file the add made goes once nothing is left in it');
 });
 
 test('Claude Desktop: the entry is made in its own settings file, undo deletes a file Setup created and keeps the rest of a file it did not', async t => {

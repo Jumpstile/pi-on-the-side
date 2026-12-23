@@ -6,10 +6,10 @@ import os from 'node:os';
 import crypto from 'node:crypto';
 import { main, shownText } from '../src/cli.mjs';
 import { UNINSTALL_ERRORS, registerInstallation } from '../src/uninstall.mjs';
-import { CONNECTION_ERRORS } from '../src/connections.mjs';
+import { CONNECTION_ERRORS, closeConnection } from '../src/connections.mjs';
 import { WATCH_ERRORS } from '../src/lane-watch.mjs';
 import { MESSAGES as UPDATE_MESSAGES, RELEASE_FILES } from '../src/update.mjs';
-import { autoSetup, autoDefaults, resultMessage, resultDetails } from '../src/autosetup.mjs';
+import { autoSetup, autoDefaults, resultMessage, resultDetails, syncSessions } from '../src/autosetup.mjs';
 
 // A disposable fake home with the ChatGPT desktop app (a `.codex` folder) and two saved OMP sessions in two projects.
 async function fixture(t, { saved = 2 } = {}) {
@@ -116,8 +116,47 @@ test('a saved project that Setup has to skip is explained in words, never as a s
   assert.equal(result.sessions.length, 1); assert.equal(result.skipped.length, 1);
   assert.ok(result.summary.some(line => line.includes('skipped (its saved file or folder is gone)')), result.summary.join('\n'));
   assert.ok(!/ENOENT/.test(result.summary.join('\n') + result.message + result.skipped[0].reason));
-  // With nothing else to do, the sentence still says what to do about the skipped project.
-  assert.match(resultMessage({ upgrade: { kind: 'upgrade', message: 'Upgraded to 1.0.0.' }, assistants: { needsYou: [] }, skipped: [{}] }), /^Upgraded to 1\.0\.0\. Next: run pots install again/);
+  // A second run cannot bring a deleted file back, so the person is not asked to run one.
+  // (This fixture has the ChatGPT app, whose own to-do comes first, so it is taken off here.)
+  const plain = resultMessage({ ...result, assistants: { needsYou: [] } });
+  assert.ok(plain.endsWith('pots install --details says why one saved project was skipped.'), plain);
+  assert.doesNotMatch(plain, /run pots install again/);
+  const message = (notBound, reasons) => resultMessage({ upgrade: { kind: 'upgrade', message: 'Upgraded to 1.0.0.' }, assistants: { needsYou: [] }, notBound, skipped: reasons.map(reason => ({ reason })) });
+  const say = (...reasons) => message(0, reasons);
+  const copy = 'this session is already connected through another saved copy of its file, so this copy was left out', busy = 'another program is using it';
+  assert.equal(say(copy, copy), 'Upgraded to 1.0.0. Nothing else to do. pots install --details says why 2 saved projects were skipped.');
+  assert.equal(say(busy), 'Upgraded to 1.0.0. Next: run pots install again to try the skipped project. pots install --details says why one saved project was skipped.');
+  assert.equal(say(busy, busy), 'Upgraded to 1.0.0. Next: run pots install again to try the skipped projects. pots install --details says why 2 saved projects were skipped.');
+  assert.equal(say(busy, copy, copy), 'Upgraded to 1.0.0. Next: run pots install again to try 1 of the skipped projects. pots install --details says why 3 saved projects were skipped.');
+  // The projects over the limit are named too: the terminal prints only this sentence.
+  assert.equal(message(81, [copy, copy]), 'Upgraded to 1.0.0. Nothing else to do. pots install --details says why 2 saved projects were skipped and 81 were not connected.');
+  assert.equal(message(1, []), 'Upgraded to 1.0.0. Nothing else to do. pots install --details says why one saved project was not connected.');
+});
+
+test('a left-out saved copy takes none of the 64 places, and a place freed with lane close goes to a project that was not connected', async t => {
+  const f = await fixture(t, { saved: 66 }), sessions = path.join(f.root, 'agent', 'sessions'), start = Date.now() / 1000;
+  const age = (name, seconds) => fs.utimes(path.join(sessions, name), start - seconds, start - seconds);
+  // saved-0 is the newest project; it is also saved in a second copy, the next newest file.
+  for (let n = 0; n < 66; n++) await age(`saved-${n}.jsonl`, 100 * (n + 1));
+  await fs.copyFile(path.join(sessions, 'saved-0.jsonl'), path.join(sessions, 'copy.jsonl')); await age('copy.jsonl', 150);
+  const connected = result => new Set(result.sessions.map(row => row.project));
+  // One project is busy this once (the fourth look at OMP: the check at the start, saved-0, its copy, then saved-1).
+  let looks = 0;
+  const first = await install(f, { detect: async () => { if (++looks === 4) throw new Error('not now'); return 'omp/18.8.6'; } });
+  // It keeps its place, so that running again can connect it; the copy takes none.
+  assert.equal(first.sessions.length, 63); assert.equal(first.skipped.length, 2); assert.equal(first.notBound, 2);
+  const again = await install(f);
+  assert.equal(again.sessions.length, 64); assert.ok(connected(again).has(f.projects[1])); assert.equal(again.notBound, 2);
+  // The person follows the advice: close a lane, then run pots install again.
+  await closeConnection(again.connectionsFolder, again.sessions.find(row => row.project === f.projects[2]).name);
+  const after = await install(f), now = connected(after);
+  assert.equal(after.sessions.length, 64);
+  assert.ok(now.has(f.projects[64]) && !now.has(f.projects[2]), after.message);
+  // The assistant's own 30-second connect does not take a closed lane straight back either.
+  await closeConnection(after.connectionsFolder, after.sessions.find(row => row.project === f.projects[3]).name);
+  assert.equal(await syncSessions({ connectionsFolder: after.connectionsFolder, credentialFile: after.credentialFile, env: f.deps.env, home: f.deps.home, detect: f.deps.detect }), 1);
+  const list = JSON.parse(await fs.readFile(path.join(after.connectionsFolder, 'connections.json'), 'utf8')).connections.map(row => row.binding.cwd);
+  assert.ok(list.includes(f.projects[65]) && !list.includes(f.projects[3]));
 });
 
 test('the result sentence says what happened: installed, unchanged, upgraded (also while a session is open)', async t => {

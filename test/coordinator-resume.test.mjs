@@ -10,7 +10,7 @@ import { createResumeWatchdog, runResumeWatchdog, repairLaunchLog, RESUME_LIMITS
 import { applyResumeTask } from '../src/coordinator-resume-setup.mjs';
 import { coordinatorHeartbeatFresh } from '../src/coordinator-heartbeat.mjs';
 import { lanesStatus } from '../src/lane-status.mjs';
-import { writeJson } from '../src/control.mjs';
+import { Store, writeJson } from '../src/control.mjs';
 
 const eventId = value => crypto.createHash('sha256').update(String(value)).digest('hex');
 async function fixture(t, options = {}) {
@@ -232,13 +232,21 @@ test('two starts that find the same dead lock: one wins, the other backs off and
 
 // A PC with many lanes: 17 or more finished lanes in one check used to write a log row the watchdog then refused to read, for good.
 for (const count of [17, 64]) test(`${count} finished lanes in one check are logged and the watchdog keeps running`, async t => {
-  const f = await fixture(t, { dryRun: true });
+  const f = await fixture(t);
   f.setLanes(Array.from({ length: count }, (_, i) => ({ connection: 'alpha', lane: 'lane-' + i, needsAttention: true, eventId: eventId('many' + i) })));
+  const dry = await f.open({ forceDryRun: true });
+  for (let check = 0; check < 2; check++) {
+    const result = await dry.tick();
+    assert.equal(result.action, 'dry-run', 'a dry run reserves nothing, so the next check reads the log again and reports the lanes again');
+    assert.equal(result.laneCount, count);
+    f.advance(1000);
+  }
+  await dry.close();
   const w = await f.open();
   const first = await w.tick();
-  assert.equal(first.action, 'dry-run'); assert.equal(first.laneCount, count);
+  assert.equal(first.action, 'launched'); assert.equal(first.laneCount, count);
   f.advance(1000);
-  assert.equal((await w.tick()).reason, 'duplicate', 'the next check reads the log again and carries on');
+  assert.equal((await w.tick()).reason, 'duplicate', 'the next check reads the log and the saved events again and carries on');
   assert.ok(!(await f.logs()).some(row => row.reason === 'safety'));
 });
 
@@ -299,11 +307,22 @@ test('failed launch consumes persistent quota rather than retrying in a storm', 
 test('persisted malformed or future launch-control state blocks rather than resetting rate limits', async t => {
   const f = await fixture(t), w = await f.open();
   const file = path.join(f.root, 'control', 'state.json');
-  for (const state of [{ version: 1, global: [f.now() + 1], lanes: {} }, {}, { version: 1, global: Array(7).fill(f.now()), lanes: {} }]) {
+  for (const state of [{ version: 1, global: [f.now() + 300001], lanes: {} }, {}, { version: 1, global: Array(7).fill(f.now()), lanes: {} }]) {
     await fs.writeFile(file, JSON.stringify(state));
     assert.equal((await w.tick()).reason, 'safety');
   }
   assert.equal(f.launches.length, 0);
+});
+
+test('a clock set back by up to 5 minutes does not stop wake-ups or reset the limits', async t => {
+  const f = await fixture(t), w = await f.open();
+  assert.equal((await w.tick()).action, 'launched');
+  f.advance(-300000);
+  f.setLanes([{ connection: 'alpha', lane: 'fixture-lane', needsAttention: true, eventId: eventId('after-clock-change') }]);
+  assert.equal((await w.tick()).reason, 'rate-limit', 'the launch now dated ahead still counts against the limits');
+  f.advance(300000 + RESUME_LIMITS.laneCooldownMs);
+  assert.equal((await w.tick()).action, 'launched');
+  assert.equal(f.launches.length, 2);
 });
 
 test('disable is respected before launch including a marker created during resolution', async t => {
@@ -336,10 +355,20 @@ test('CLI dry-run overrides live config without resolution, launch or config mut
   await assert.rejects(fs.stat(path.join(f.root, 'control', 'watchdog.lock')), { code: 'ENOENT' });
 });
 
-test('runtime dry-run logs intent and reserves cooldown without spawning', async t => {
+test('runtime dry-run logs intent and reserves nothing, without spawning', async t => {
   const f = await fixture(t, { dryRun: true }); const w = await f.open();
-  assert.equal((await w.tick()).action, 'dry-run'); assert.equal((await w.tick()).reason, 'duplicate');
+  assert.equal((await w.tick()).action, 'dry-run'); assert.equal((await w.tick()).action, 'dry-run');
   assert.equal(f.launches.length, 0);
+  assert.deepEqual((await f.logs()).map(row => row.action), ['dry-run', 'dry-run']);
+  await assert.rejects(fs.stat(w.cycleFile), { code: 'ENOENT' });
+});
+
+test('a CLI dry run leaves nothing behind: the next live check still wakes the coordinator for the same lane', async t => {
+  const f = await fixture(t);
+  assert.equal((await runResumeWatchdog(['--config', f.configFile, '--once', '--dry-run'], f.deps)).action, 'dry-run');
+  await assert.rejects(fs.stat(path.join(f.root, 'control', 'state.json')), { code: 'ENOENT' });
+  assert.equal((await (await f.open()).tick()).action, 'launched');
+  assert.equal(f.launches.length, 1);
 });
 
 test('loop exits on disable and releases its lock', async t => {
@@ -773,12 +802,20 @@ test('lane status: a cancelled plan does not make a busy OMP look idle; a killed
   assert.equal(crashed.status, 'gone'); assert.equal(crashed.needsAttention, true);
 });
 
+// Lane status asks the store whether a waiting task has expired: save an unexpired plan and give the store stand-in the real method with the two members it reads besides receipt().
+async function waitingPlan(f, id) {
+  const file = (kind, name) => path.join(f.state, kind, name + '.json');
+  await fs.mkdir(path.join(f.state, 'plans'), { recursive: true });
+  await writeJson(file('plans', id), { expiresAt: f.now() + 60000 });
+  return { file, now: f.now, expiredUnstarted: Store.prototype.expiredUnstarted };
+}
+
 test('lane status: a malformed end is shown as its own finished state, needs attention, and does not hold the queue', async t => {
   const f = await fixture(t), lane = '11111111-1111-4111-8111-111111111111', plan = '22222222-2222-4222-8222-222222222222', queued = '33333333-3333-4333-8333-333333333333';
   const receipt = { version: 1, id: plan, sessionId: lane, state: 'malformed', reason: 'malformed_end', nextStep: 0, updatedAt: f.now(), outcomes: [], taskSuccess: 'unverified', automaticReplay: false };
   const loaded = { lockFile: path.join(f.state, 'absent.lock'), store: {
     config: { root: f.state, sessionId: lane }, ids: async () => [plan, queued],
-    receipt: async id => id === plan ? receipt : null,
+    receipt: async id => id === plan ? receipt : null, ...await waitingPlan(f, queued),
   } };
   const time = f.now();
   const row = (seq, event, extra = {}) => JSON.stringify({ version: 1, seq, time: time + seq, pid: process.pid, sessionId: lane, event, ...extra }) + '\n';
@@ -797,7 +834,7 @@ test('receipt ordering and diagnostic refresh do not manufacture new events; a p
   const queued = '44444444-4444-4444-8444-444444444444';
   const loaded = { lockFile: path.join(f.state, 'absent.lock'), store: {
     config: { root: f.state, sessionId: lane }, ids: async () => [...ids, queued],
-    receipt: async id => receipts.find(row => row.id === id) ?? null,
+    receipt: async id => receipts.find(row => row.id === id) ?? null, ...await waitingPlan(f, queued),
   } };
   const status = async () => (await lanesStatus([{ name: 'alpha', loaded }])).lanes[0];
   const finished = await status();

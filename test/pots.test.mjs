@@ -7,7 +7,8 @@ import crypto from 'node:crypto';
 import { execFile, spawn } from 'node:child_process';
 import { autoSetup } from '../src/autosetup.mjs';
 import { main } from '../src/cli.mjs';
-import { installationId, registerInstallation, uninstallDefaults, HelperFailure, REVIEW, reviewText } from '../src/uninstall.mjs';
+import { installationId, registerInstallation, uninstall, uninstallDefaults, HelperFailure, REVIEW, reviewText } from '../src/uninstall.mjs';
+import { appendCreditLog } from '../src/credit.mjs';
 import { REPOSITORY, RELEASE_FILES } from '../src/update.mjs';
 import { zip } from '../src/zip.mjs';
 import { createCredential } from '../src/controller.mjs';
@@ -35,7 +36,9 @@ async function world(t, count = 2) {
     locate: async () => process.execPath, ompRun: async (exe, args) => args[1] === 'path' ? { code: 0, stdout: agent + '\n', stderr: '' } : { code: 1, stdout: '', stderr: '' }, detect: async () => 'omp/18.8.6', startCheck: async () => {}, which: async () => null, openSessions: async () => 0,
     ownNode: undefined, modelRoles: undefined,
     permissions, tasks: undefined, selfTest: undefined, reinstall: async () => ({ ok: true, text: '' }), registerUninstall: (root, options) => registerInstallation(root, { ...options, registry }),
-    uninstallDeps: { ...uninstallDefaults, platform: 'win32', registry, processes: async () => [], permissions, integration: { read: async () => null, remove: async () => {} }, audit: async () => [], tasks: { query: async () => null, remove: async () => 'absent' } },
+    uninstallDeps: { ...uninstallDefaults, platform: 'win32', registry, processes: async () => [], permissions, integration: { file: path.join(base, '.claude.json') }, audit: async () => [], tasks: { query: async () => null, remove: async () => 'absent' } },
+    // No test reads the real terminal: a test that expects the question answers it itself.
+    interactive: () => false, ask: async question => { throw new Error('unexpected question: ' + question); },
     stdout: text => out.push(text), stderr: text => err.push(text), appProcesses: async () => [], claudeDataDirs: async () => [] };
   const w = { base, apps, deps, out, err, rows };
   w.install = async (flags = []) => { out.length = err.length = 0; return main(['install', ...flags], deps); };
@@ -157,9 +160,9 @@ test('pots upgrade with a corrupt download or a version that does not start chan
 test('pots uninstall removes the install and the pots command and says nothing was touched in the projects', async t => {
   const w = await world(t), shim = path.join(w.apps, 'pots.cmd'), root = path.dirname(path.dirname(w.managed));
   assert.ok(await fs.stat(shim));
-  const result = await w.pots(['uninstall']);
+  const result = await w.pots(['uninstall', '--remove-settings']);
   assert.equal(result.code, 0, result.out + result.err);
-  assert.match(result.out, /^Pi on the Side was removed, including the pots command\. Your projects and OMP sessions were not touched\..*Nothing else to do\.$/);
+  assert.equal(result.out, 'Pi on the Side was removed, including the pots command. Your projects and OMP sessions were not touched. Your settings were removed. An API key that you saved with pots credit setup stays in Windows Credential Manager (under OMP-Anthropic-API), because other programs may use it. If you pasted the Pi on the Side text into ChatGPT custom instructions, please delete it there.');
   await assert.rejects(fs.stat(shim), { code: 'ENOENT' }); await assert.rejects(fs.stat(root), { code: 'ENOENT' });
   assert.equal(w.rows.size, 0, 'the Installed-apps entry is gone');
   for (const name of ['project-0', 'project-1']) assert.ok(await fs.stat(path.join(w.base, name)), 'projects are untouched');
@@ -169,16 +172,16 @@ test('pots uninstall also removes a leftover Installed apps entry whose folder i
   const entry = (w, name, command) => { const root = path.join(w.base, name); w.rows.set(installationId(root), { root, command: command ?? `"node.exe" "${path.join(root, 'uninstall.mjs')}" "${root}" --all --ui` }); return installationId(root); };
   const w = await world(t, 1), orphan = entry(w, 'Gone Install'), foreign = entry(w, 'Other Gone Install', 'someone-elses-uninstaller'), other = entry(w, 'Other Install');
   await fs.mkdir(path.join(w.base, 'Other Install'));
-  const result = await w.pots(['uninstall']);
+  const result = await w.pots(['uninstall', '--remove-settings']);
   assert.equal(result.code, 0, result.out + result.err);
   assert.deepEqual([...w.rows.keys()].sort(), [foreign, other].sort(), 'only the leftover entry went, not an entry of another command or of a folder that still exists');
   const again = await world(t, 1), againRoot = path.dirname(path.dirname(again.managed)), gone = path.join(again.base, 'Gone Install'); entry(again, 'Gone Install');
   // --all alone only shows what it would remove: nothing is removed until --confirm-offline is added.
   const shown = await again.pots(['uninstall', '--all']);
   assert.equal(shown.code, 0, shown.out + shown.err);
-  assert.ok(shown.out.startsWith('Nothing was removed.') && shown.out.includes(againRoot) && shown.out.includes(gone) && shown.out.includes('pots uninstall --all --confirm-offline'), shown.out);
+  assert.ok(shown.out.startsWith('Nothing was removed.') && shown.out.includes(againRoot) && shown.out.includes(gone) && shown.out.includes('pots uninstall --all --confirm-offline, which asks whether to keep your settings.'), shown.out);
   assert.equal(again.rows.size, 2); assert.ok(await fs.stat(againRoot)); assert.ok(await fs.stat(path.join(again.apps, 'pots.cmd')));
-  const all = await again.pots(['uninstall', '--all', '--confirm-offline']);
+  const all = await again.pots(['uninstall', '--all', '--confirm-offline', '--remove-settings']);
   assert.equal(all.code, 0, all.out + all.err);
   assert.equal(again.rows.size, 0);
   await assert.rejects(fs.stat(againRoot), { code: 'ENOENT' });
@@ -186,14 +189,14 @@ test('pots uninstall also removes a leftover Installed apps entry whose folder i
   assert.equal((await again.pots(['uninstall', '--confirm-offline'])).code, 1);
 });
 
-test('pots uninstall says what was removed, where its files went and what was not, when a later entry cannot be removed', async t => {
+test('pots uninstall says what was removed, where its settings were saved and what was not, when a later entry cannot be removed', async t => {
   const w = await world(t, 1), root = path.dirname(path.dirname(w.managed)), gone = path.join(w.base, 'Gone Install'), id = installationId(gone);
   w.rows.set(id, { root: gone, command: `"node.exe" "${path.join(gone, 'uninstall.mjs')}" "${gone}" --all --ui` });
   const registry = { ...w.deps.uninstallDeps.registry, remove: async key => { if (key === id) throw new Error('refused'); return w.rows.delete(key); } };
-  const result = await w.pots(['uninstall'], { uninstallDeps: { ...w.deps.uninstallDeps, registry } });
+  const result = await w.pots(['uninstall', '--keep-settings'], { uninstallDeps: { ...w.deps.uninstallDeps, registry } });
   assert.equal(result.code, 1);
-  assert.ok(result.out.startsWith('Pi on the Side was only partly removed. Removed: ' + root + ' (its files are in '), result.out);
-  assert.ok(result.out.includes('Pi on the Side Recovery') && result.out.includes('Not removed: ' + gone), result.out);
+  assert.ok(result.out.startsWith(`Pi on the Side was only partly removed. Removed: ${root} (its settings are saved in ${path.join(w.base, 'Pi on the Side saved settings')})`), result.out);
+  assert.ok(result.out.includes('Not removed: ' + gone), result.out);
   assert.ok(!result.out.includes('was not removed') && !result.out.includes('run pots uninstall again') && result.out.includes('Settings > Apps > Installed apps'), result.out);
   await assert.rejects(fs.stat(path.join(w.apps, 'pots.cmd')), { code: 'ENOENT' });
   assert.ok(w.rows.has(id), 'the entry that could not be removed is still listed');
@@ -204,7 +207,7 @@ test('pots uninstall leaves a leftover entry alone when its folder came back bef
   w.rows.set(id, { root: gone, command: `"node.exe" "${path.join(gone, 'uninstall.mjs')}" "${gone}" --all --ui` });
   // This install is moved away first; then the other folder reappears.
   const recover = async (...args) => { const moved = await w.deps.uninstallDeps.recover(...args); await fs.mkdir(gone); return moved; };
-  const result = await w.pots(['uninstall'], { uninstallDeps: { ...w.deps.uninstallDeps, recover } });
+  const result = await w.pots(['uninstall', '--remove-settings'], { uninstallDeps: { ...w.deps.uninstallDeps, recover } });
   assert.equal(result.code, 0, result.out + result.err);
   assert.ok(result.out.includes(`The folder ${gone} came back while this ran, so it was left alone.`), result.out);
   assert.ok(await fs.stat(gone)); assert.ok(w.rows.has(id), 'the entry of the folder that came back is kept');
@@ -233,14 +236,14 @@ test('bare pots shows the command forms on stderr and still exits 1', async () =
 test('uninstall does not claim the pots command was removed when it was kept because the person edited it, and names the file', async t => {
   const w = await world(t, 1), shim = path.join(w.apps, 'pots.cmd');
   await fs.writeFile(shim, '@echo my own pots\r\n');
-  const result = await w.pots(['uninstall']);
+  const result = await w.pots(['uninstall', '--remove-settings']);
   assert.equal(result.code, 0, result.out + result.err);
   assert.ok(!result.out.includes('including the pots command'), result.out);
   assert.ok(result.out.includes(shim) && /^Pi on the Side was removed\. /.test(result.out) && /Next: .*Delete them yourself/.test(result.out), result.out);
   assert.equal(await fs.readFile(shim, 'utf8'), '@echo my own pots\r\n', 'the file the person edited is left alone');
 });
 
-test('uninstall keeps your own assistant settings file and says to remove only the Pi on the Side entry, never to delete the file', async t => {
+test('uninstall stops for your own assistant settings file that holds a changed entry: nothing is removed, and it says to delete only that entry, never the file', async t => {
   const w = await world(t, 1), root = path.dirname(path.dirname(w.managed));
   const settings = path.join(w.base, 'claude_desktop_config.json');
   const original = JSON.stringify({ mcpServers: { 'omp-session-bridge': { command: 'node.exe', args: [path.join(w.base, 'Other Install', 'bridge.mjs')] }, 'my-other-tool': { command: 'tool.exe' } } });
@@ -248,12 +251,12 @@ test('uninstall keeps your own assistant settings file and says to remove only t
   const recordFile = path.join(root, 'uninstall-record.json'), record = JSON.parse(await fs.readFile(recordFile, 'utf8'));
   record.assistants = [...(record.assistants ?? []).filter(row => row.kind !== 'claude-desktop'), { kind: 'claude-desktop', file: settings }];
   await fs.writeFile(recordFile, JSON.stringify(record));
-  const result = await w.pots(['uninstall']);
-  assert.equal(result.code, 0, result.out + result.err);
-  assert.ok(/^Pi on the Side was removed/.test(result.out) && result.out.includes(settings), result.out);
-  assert.match(result.out, /remove only that entry/); assert.match(result.out, /Do not delete the file/);
-  assert.doesNotMatch(result.out, /Delete them yourself/); assert.doesNotMatch(result.out, /Nothing else to do/);
+  const result = await w.pots(['uninstall', '--remove-settings']);
+  assert.equal(result.code, 1, result.out + result.err);
+  assert.ok(result.out.startsWith('Pi on the Side was not removed. ') && result.out.includes(settings), result.out);
+  assert.match(result.out, /delete that entry yourself \(keep the rest of the file\), then run pots uninstall again\.$/);
   assert.equal(await fs.readFile(settings, 'utf8'), original, 'the settings file is left exactly as it was');
+  assert.ok(await fs.stat(recordFile)); assert.ok(await fs.stat(path.join(w.apps, 'pots.cmd')));
 });
 
 test('uninstall does not claim the pots command was removed when Setup never recorded one, and leaves that file alone', async t => {
@@ -261,7 +264,7 @@ test('uninstall does not claim the pots command was removed when Setup never rec
   const recordFile = path.join(root, 'uninstall-record.json'), record = JSON.parse(await fs.readFile(recordFile, 'utf8'));
   record.assistants = (record.assistants ?? []).filter(row => row.kind !== 'pots-command');
   await fs.writeFile(recordFile, JSON.stringify(record));
-  const result = await w.pots(['uninstall']);
+  const result = await w.pots(['uninstall', '--remove-settings']);
   assert.equal(result.code, 0, result.out + result.err);
   assert.match(result.out, /^Pi on the Side was removed\. Your projects/);
   assert.ok(await fs.stat(shim), 'a pots command Setup did not record is left alone');
@@ -270,7 +273,7 @@ test('uninstall does not claim the pots command was removed when Setup never rec
 test('uninstall does not claim the pots command was removed when the person had already deleted it', async t => {
   const w = await world(t, 1), shim = path.join(w.apps, 'pots.cmd');
   await fs.rm(shim);
-  const result = await w.pots(['uninstall']);
+  const result = await w.pots(['uninstall', '--remove-settings']);
   assert.equal(result.code, 0, result.out + result.err);
   assert.match(result.out, /^Pi on the Side was removed\. Your projects/);
 });
@@ -279,13 +282,13 @@ test('pots uninstall that is refused for a link or a folder that is not private 
   const w = await world(t, 1), root = path.dirname(path.dirname(w.managed)), still = async file => fs.stat(file).then(() => true, () => false);
   let removed = 0;
   const refused = { ...w.deps.uninstallDeps, tasks: { remove: async () => { removed++; } }, permissions: { ...w.deps.permissions, verifyTree: async () => { throw new Error(REVIEW); } } };
-  const result = await w.pots(['uninstall'], { uninstallDeps: refused });
+  const result = await w.pots(['uninstall', '--remove-settings'], { uninstallDeps: refused });
   assert.equal(result.code, 1);
   assert.match(result.out, /^Pi on the Side was not removed\. A file or folder in the install folder is not private to you, or it is a link.* Next: .*run pots uninstall again/, result.out);
   assert.equal(removed, 0, 'the wake-ups were not switched off'); assert.equal(await still(root), true);
-  // --purge looks at an earlier recovery folder first: when that one is refused the person reads the same plain text, never the bare sentence.
+  // Removing looks at an earlier recovery folder first: when that one is refused the person reads the same plain text, never the bare sentence.
   await fs.mkdir(path.join(path.dirname(root), 'Pi on the Side Recovery'));
-  const purge = await w.pots(['uninstall', root, '--purge'], { uninstallDeps: { ...w.deps.uninstallDeps, permissions: { ...w.deps.permissions, verify: async file => { if (file.endsWith('Pi on the Side Recovery')) throw new Error(REVIEW); } } } });
+  const purge = await w.pots(['uninstall', root, '--confirm-offline', '--remove-settings'], { uninstallDeps: { ...w.deps.uninstallDeps, permissions: { ...w.deps.permissions, verify: async file => { if (file.endsWith('Pi on the Side Recovery')) throw new Error(REVIEW); } } } });
   assert.equal(purge.code, 1); assert.equal(purge.err, reviewText('pots uninstall'));
   // pots install says it in its own words and names its own command.
   const shown = [];
@@ -297,24 +300,25 @@ test('a stopped pots uninstall says what really happened: a Windows helper that 
   const w = await world(t, 1), root = path.dirname(path.dirname(w.managed)), base = w.deps.uninstallDeps;
   // The permission check timing out is not "something is using the files": the sentence names it and --details shows the cause.
   const slow = new HelperFailure('Windows did not finish within 60 seconds when Setup tried to check the private permissions of every file in a Setup folder.', 'check the private permissions of every file in a Setup folder: no answer within 60000 ms', 'timeout');
-  const timedOut = await w.pots(['uninstall', '--details'], { uninstallDeps: { ...base, permissions: { ...w.deps.permissions, verifyTree: async () => { throw slow; } } } });
+  const timedOut = await w.pots(['uninstall', '--details', '--remove-settings'], { uninstallDeps: { ...base, permissions: { ...w.deps.permissions, verifyTree: async () => { throw slow; } } } });
   assert.equal(timedOut.code, 1);
   assert.ok(!timedOut.out.includes('something is using'), timedOut.out);
   assert.match(timedOut.out, /^Pi on the Side was not removed\. Windows did not finish within 60 seconds.* Next: run pots uninstall again/);
   assert.match(timedOut.out, /\nDetails: removal-failed; check the private permissions.*no answer within 60000 ms/);
   // A file that really is in use still says so.
-  const busy = await w.pots(['uninstall'], { uninstallDeps: { ...base, recover: async () => { throw Object.assign(new Error('in use'), { code: 'EBUSY' }); } } });
+  const busy = await w.pots(['uninstall', '--remove-settings'], { uninstallDeps: { ...base, recover: async () => { throw Object.assign(new Error('in use'), { code: 'EBUSY' }); } } });
   assert.match(busy.out, /^Pi on the Side was not removed\. Some files could not be removed because something is using them: your assistant apps .* or OMP .* Nothing was removed and the pots command still works\. Next: quit your assistant apps and OMP completely, then run pots uninstall again\.$/);
   // The lock of a Setup run that is going is never something to delete.
   const lock = path.join(root, 'setup.lock'); await fs.writeFile(lock, JSON.stringify({ pid: process.pid, up: os.uptime() }));
-  const live = await w.pots(['uninstall']);
+  const live = await w.pots(['uninstall', '--remove-settings']);
   assert.match(live.out, /^Pi on the Side was not removed\. Setup or the assistant connection is working on this install right now\. Next: wait a minute/);
   assert.ok(!live.out.includes('delete only that file'), live.out);
   await fs.rm(lock);
   // Windows keeps the Installed apps entry: the files are moved back, nothing else was removed, and that is told in one sentence.
-  const kept = await w.pots(['uninstall'], { uninstallDeps: { ...base, tasks: { query: async () => null, remove: async () => {} }, registry: { ...base.registry, remove: async () => { throw new Error('blocked'); } } } });
+  const kept = await w.pots(['uninstall', '--remove-settings'], { uninstallDeps: { ...base, tasks: { query: async () => null, remove: async () => {} }, registry: { ...base.registry, remove: async () => { throw new Error('blocked'); } } } });
   assert.equal(kept.code, 1);
-  assert.match(kept.out, /^Pi on the Side was not removed\. Windows would not remove the Pi on the Side entry under Installed apps\. Next: run pots uninstall again\.$/);
+  assert.match(kept.out, /^Pi on the Side was not removed\. Windows would not remove the Pi on the Side entry under Installed apps\. Nothing was removed and everything is as it was\. Next: run pots uninstall again\.$/);
+  assert.ok(await fs.stat(path.join(root, 'uninstall-record.json')));
 });
 
 test('a pots uninstall that cannot finish (a program is running in the install folder) changes nothing: pots still works, the wake-up task stays, one next step, and the next run finishes', async t => {
@@ -325,7 +329,7 @@ test('a pots uninstall that cannot finish (a program is running in the install f
   const gone = new Promise(resolve => holder.once('exit', resolve));
   await new Promise((resolve, reject) => { holder.once('spawn', resolve); holder.once('error', reject); });
   let stuck;
-  try { stuck = await w.pots(['uninstall'], { uninstallDeps }); } finally { holder.kill(); await gone; }
+  try { stuck = await w.pots(['uninstall', '--remove-settings'], { uninstallDeps }); } finally { holder.kill(); await gone; }
   assert.equal(stuck.code, 1);
   assert.match(stuck.out, /^Pi on the Side was not removed\. Some files could not be removed because something is using them: .*Next: quit your assistant apps and OMP completely, then run pots uninstall again\.$/);
   assert.doesNotMatch(stuck.out, /already removed|wake-ups are off/);
@@ -333,9 +337,145 @@ test('a pots uninstall that cannot finish (a program is running in the install f
   assert.ok(await fs.stat(path.join(root, 'uninstall-record.json')), 'the install folder is untouched');
   const run = await new Promise(resolve => execFile(process.env.ComSpec ?? 'cmd.exe', ['/d', '/c', shim, '--version'], { windowsHide: true }, (error, stdout, stderr) => resolve({ code: error?.code ?? 0, stdout, stderr })));
   assert.equal(run.code, 0, run.stderr); assert.match(run.stdout, /^Pi on the Side \d+\.\d+\.\d+/, 'the pots command still runs');
-  const done = await w.pots(['uninstall'], { uninstallDeps });
+  const done = await w.pots(['uninstall', '--remove-settings'], { uninstallDeps });
   assert.equal(done.code, 0, done.out); assert.match(done.out, /^Pi on the Side was removed, including the pots command\./);
   await assert.rejects(fs.stat(shim), { code: 'ENOENT' }); await assert.rejects(fs.stat(root), { code: 'ENOENT' }); assert.equal(tasks.size, 0);
+});
+
+test('keeping the settings saves only them; an install that cannot ask changes nothing; the reinstall puts them back and removes the folder; answering no keeps it', async t => {
+  const w = await world(t, 2), root = path.dirname(path.dirname(w.managed)), saved = path.join(w.base, 'Pi on the Side saved settings');
+  const cwd = path.join(w.base, 'project-mine'), session = path.join(w.base, 'agent', 'sessions', 'mine.jsonl');
+  await fs.mkdir(cwd); await fs.writeFile(session, JSON.stringify({ type: 'session', version: 3, id: crypto.randomUUID(), cwd }) + '\n');
+  // Choices of the person's own: a connection name, no wake-ups, Claude only.
+  assert.equal((await w.pots(['setup-auto', '--session', session, '--name', 'my-lane'])).code, 0);
+  assert.equal((await w.pots(['install', '--no-coordinator-wakeups'])).code, 0);
+  assert.equal((await w.pots(['setup-auto', '--clients', 'claude'])).code, 0);
+  const connections = async () => JSON.parse(await fs.readFile(path.join(root, 'connections', 'connections.json'), 'utf8')).connections;
+  const watch = async () => path.join((await connections()).find(row => row.name === 'my-lane').root, 'control', 'lane-watch.json');
+  // Their notes, lane starter files, watcher settings and the credit-first switch.
+  const files = { 'coordinator-resume/handoff.md': 'Goal: finish the report.\n', 'lane-starter/settings.json': '{"version":1}\n', 'lane-starter/rules.md': 'Ask before deleting.\n' };
+  await fs.mkdir(path.join(root, 'lane-starter'), { recursive: true });
+  for (const [name, text] of Object.entries(files)) await fs.writeFile(path.join(root, name), text);
+  await fs.writeFile(await watch(), JSON.stringify({ version: 1, pollMs: 3000, idleMs: 6000 }) + '\n');
+  assert.equal((await w.pots(['credit', 'on'], { creditPs: async () => 'KEY', creditOmp: async () => 1 })).code, 0);
+  assert.equal(await appendCreditLog(root, 'my-lane', 'credit available'), true);
+
+  const listing = async dir => (await tree(dir)).map(name => name.split(path.sep).join('/'));
+  const kept = await w.pots(['uninstall', '--keep-settings']);
+  assert.equal(kept.code, 0, kept.out + kept.err);
+  assert.ok(kept.out.includes(`Your settings and handoff notes were saved in ${saved}, and pots install will ask whether to use them.`), kept.out);
+  assert.deepEqual(await listing(saved), ['coordinator-resume/handoff.md', 'lane-starter/credit.json', 'lane-starter/rules.md', 'lane-starter/settings.json', 'lane-watch.json', 'saved-settings.json'], 'no credential and no log');
+  await assert.rejects(fs.stat(root), { code: 'ENOENT' }); await assert.rejects(fs.stat(path.join(w.base, 'Pi on the Side Recovery')), { code: 'ENOENT' });
+
+  // Nobody to ask and no option: nothing changes, and both options are named.
+  assert.equal(await w.install(), 1);
+  assert.ok(w.out.join('\n').startsWith(`Settings saved by an earlier uninstall are in ${saved}, so nothing was changed: ask the person, then run the same install again with --use-saved-settings or --skip-saved-settings`), w.out.join('\n'));
+  await assert.rejects(fs.stat(root), { code: 'ENOENT' });
+
+  // In a terminal it asks once; Enter means yes.
+  const asked = [], restored = await w.pots(['install'], { managed: undefined, interactive: () => true, ask: async question => { asked.push(question); return ''; } });
+  assert.equal(restored.code, 0, restored.out + restored.err);
+  assert.deepEqual(asked, [`Settings saved by an earlier uninstall are in ${saved}. Use them for this install? [Y/n]`]);
+  assert.ok(restored.out.includes('Your saved settings were used, and their folder was removed.'), restored.out);
+  await assert.rejects(fs.stat(saved), { code: 'ENOENT' });
+  assert.ok(await fs.stat(path.join(root, 'coordinator-resume', 'control', 'wakeups-off')), 'wake-ups are off again');
+  assert.deepEqual(await fs.readdir(path.join(root, 'coordinator-instructions')), ['claude-skill.md'], 'Claude only again');
+  assert.ok((await connections()).some(row => row.name === 'my-lane'), 'the connection name is back');
+  for (const [name, text] of Object.entries(files)) assert.equal(await fs.readFile(path.join(root, name), 'utf8'), text, name);
+  assert.equal(JSON.parse(await fs.readFile(path.join(root, 'lane-starter', 'credit.json'), 'utf8')).creditFirst, true);
+  const settings = JSON.parse(await fs.readFile(await watch(), 'utf8'));
+  assert.deepEqual([settings.pollMs, settings.idleMs], [3000, 6000]);
+
+  // Answering no keeps the folder; a repeat install does not ask again.
+  assert.equal((await w.pots(['uninstall', '--keep-settings'])).code, 0);
+  const skipped = await w.pots(['install'], { managed: undefined, interactive: () => true, ask: async () => 'n' });
+  assert.equal(skipped.code, 0, skipped.out + skipped.err);
+  assert.ok(skipped.out.includes(`Your saved settings were not used; they are still in ${saved}.`), skipped.out);
+  assert.equal((await w.pots(['install'], { interactive: () => true })).code, 0);
+  // A second Keep never writes over the first folder; the one-line install answers with the environment variable, and the newest is used.
+  const first = await listing(saved);
+  assert.equal((await w.pots(['uninstall', '--keep-settings'])).code, 0);
+  assert.deepEqual(await listing(saved), first);
+  assert.ok((await fs.stat(saved + ' (2)')).isDirectory());
+  const byVariable = await w.pots(['install'], { managed: undefined, env: { ...w.deps.env, POTS_SAVED_SETTINGS: 'use' } });
+  assert.equal(byVariable.code, 0, byVariable.out + byVariable.err);
+  await assert.rejects(fs.stat(saved + ' (2)'), { code: 'ENOENT' });
+  assert.ok(await fs.stat(saved));
+});
+
+test('a reinstall that fails keeps the saved settings, and the next try puts them back and removes the folder', async t => {
+  const w = await world(t, 1), saved = path.join(w.base, 'Pi on the Side saved settings');
+  assert.equal((await w.pots(['uninstall', '--keep-settings'])).code, 0);
+  const failed = await w.pots(['install', '--use-saved-settings'], { managed: undefined, registerUninstall: async () => { throw new Error('synthetic registry refusal'); } });
+  assert.equal(failed.code, 1);
+  assert.ok(await fs.stat(path.join(saved, 'saved-settings.json')), 'the saved settings are kept');
+  const retried = await w.pots(['install', '--use-saved-settings'], { managed: undefined });
+  assert.equal(retried.code, 0, retried.out + retried.err);
+  assert.ok(retried.out.includes('Your saved settings were used, and their folder was removed.'), retried.out);
+  await assert.rejects(fs.stat(saved), { code: 'ENOENT' });
+});
+
+test('removing the settings also deletes what earlier uninstalls saved, but nothing the person added', async t => {
+  const w = await world(t, 1), root = path.dirname(path.dirname(w.managed)), saved = path.join(w.base, 'Pi on the Side saved settings');
+  const reinstall = async () => assert.equal(await w.install(['--skip-saved-settings']), 0, w.err.join('\n'));
+  assert.equal((await w.pots(['uninstall', '--keep-settings'])).code, 0);
+  await reinstall();
+  assert.equal((await w.pots(['uninstall', '--keep-settings'])).code, 0);
+  await fs.writeFile(path.join(saved + ' (2)', 'mine.txt'), 'mine');
+  await reinstall();
+  // What 1.0.22 left: a private copy of the whole install, and a handoff copy.
+  assert.equal((await uninstall(root, { confirmOffline: true }, w.deps.uninstallDeps)).status, 'uninstalled');
+  await reinstall();
+  await fs.writeFile(path.join(w.base, 'Pi on the Side handoff.md'), 'an earlier copy');
+  const own = path.join(w.base, 'Pi on the Side saved settings (7)'); await fs.mkdir(own); await fs.writeFile(path.join(own, 'mine.txt'), 'mine');
+
+  const removed = await w.pots(['uninstall', '--remove-settings']);
+  assert.equal(removed.code, 0, removed.out + removed.err);
+  assert.ok(removed.out.includes(`These could not be deleted, so delete them yourself: ${saved} (2).`), removed.out);
+  assert.deepEqual(await fs.readdir(saved + ' (2)'), ['mine.txt'], 'a file the person added to a saved folder stays');
+  assert.deepEqual(await fs.readdir(own), ['mine.txt'], 'a folder Setup did not make stays');
+  for (const gone of [saved, path.join(w.base, 'Pi on the Side handoff.md'), path.join(w.base, 'Pi on the Side Recovery')]) await assert.rejects(fs.stat(gone), { code: 'ENOENT' });
+});
+
+test('without --keep-settings or --remove-settings nothing is removed when nobody can be asked; in a terminal the question is asked once, and Enter changes nothing', async t => {
+  const w = await world(t, 1), root = path.dirname(path.dirname(w.managed)), shim = path.join(w.apps, 'pots.cmd');
+  const intact = async () => { assert.ok(await fs.stat(path.join(root, 'uninstall-record.json'))); assert.ok(await fs.stat(shim)); assert.equal(w.rows.size, 1); };
+  for (const args of [['uninstall'], ['uninstall', root, '--confirm-offline']]) {
+    const silent = await w.pots(args);
+    assert.equal(silent.code, 1, args.join(' '));
+    assert.ok(silent.out.startsWith('Nothing was changed: ask the person, then run the same command again with --keep-settings to keep the settings') && silent.out.includes('or with --remove-settings to delete them too'), silent.out);
+    await intact();
+    const asked = [], enter = await w.pots(args, { interactive: () => true, ask: async question => { asked.push(question); return ''; } });
+    assert.equal(enter.code, 0);
+    assert.equal(enter.out, 'Nothing was changed. Next: run the same command again when you are ready.');
+    assert.equal(asked.length, 1);
+    assert.match(asked[0], /^Do you want to keep your Pi on the Side settings for a later reinstall\?.* Type keep or remove, or press Enter to change nothing:$/);
+    await intact();
+  }
+  assert.equal((await w.pots(['uninstall', '--keep-settings', '--remove-settings'])).code, 1, 'both answers at once are refused');
+  await intact();
+  // The installed uninstall.mjs run directly, with no terminal, changes nothing either. The preload stops it from starting any program (registry, task scheduler).
+  const guard = 'data:text/javascript,' + encodeURIComponent("import cp from 'node:child_process';import {syncBuiltinESMExports} from 'node:module';cp.execFile=()=>process.exit(99);syncBuiltinESMExports();");
+  const env = { ...process.env, USERPROFILE: w.base, HOME: w.base, APPDATA: w.base, LOCALAPPDATA: w.base };
+  const direct = await new Promise(resolve => execFile(process.execPath, ['--import', guard, path.join(root, 'uninstall.mjs'), root, '--confirm-offline'], { env, windowsHide: true }, (error, stdout, stderr) => resolve({ code: error?.code ?? 0, stdout, stderr })));
+  assert.equal(direct.code, 1, direct.stdout + direct.stderr);
+  assert.match(direct.stdout, /^Nothing was changed: ask the person, then run the same command again with --keep-settings/);
+  await intact();
+});
+
+test('a handoff file the person keeps outside the install folder stays: the question and the result give its path and never say it was removed', async t => {
+  const w = await world(t, 1), handoff = path.join(w.base, 'my notes', 'handoff.md');
+  await fs.mkdir(path.dirname(handoff));
+  assert.equal((await w.pots(['setup-auto', '--resume-cli', 'none', '--resume-cloud', 'chatgpt', '--handoff-file', handoff])).code, 0);
+  await fs.writeFile(handoff, 'goal\n');
+  const silent = await w.pots(['uninstall']);
+  assert.ok(silent.out.includes(`(your handoff file ${handoff} is outside the install folder, so it stays there either way)`), silent.out);
+  const asked = [], removed = await w.pots(['uninstall'], { interactive: () => true, ask: async question => { asked.push(question); return 'remove'; } });
+  assert.equal(removed.code, 0, removed.out + removed.err);
+  assert.ok(asked[0].includes(`Your handoff file ${handoff} is outside the install folder, so it stays there with either answer.`), asked[0]);
+  assert.ok(removed.out.includes(`Your handoff file ${handoff} is outside the install folder, so it stays there.`), removed.out);
+  assert.doesNotMatch(asked[0] + removed.out, /handoff notes/);
+  assert.equal(await fs.readFile(handoff, 'utf8'), 'goal\n');
 });
 
 test('the pots command can delete itself while it runs: no "batch file cannot be found" line, and the exit code is the program\'s', async t => {
@@ -519,14 +659,14 @@ test('pots uninstall blocked by a leftover OMP lock names the file and what to d
   const w = await world(t, 1), root = path.dirname(path.dirname(w.managed)), id = (await fs.readdir(path.join(root, 'sessions')))[0];
   const lock = path.join(root, 'sessions', id, `supervisor-${id}.lock`);
   await fs.writeFile(lock, JSON.stringify({ version: 1, pid: process.pid, startedAt: Date.now(), sessionId: id }));
-  const result = await w.pots(['uninstall']);
+  const result = await w.pots(['uninstall', '--remove-settings']);
   assert.equal(result.code, 1);
   assert.ok(result.out.includes(lock), result.out);
   assert.match(result.out, /delete only that file, then run pots uninstall again/);
   assert.ok(!/restart the PC|\(blocked\)/i.test(result.out));
   assert.ok(await fs.stat(root), 'nothing was removed');
   await fs.unlink(lock);
-  assert.equal((await w.pots(['uninstall'])).code, 0);
+  assert.equal((await w.pots(['uninstall', '--remove-settings'])).code, 0);
 });
 
 // The wake-up path, seen by the person: what pots status, pots doctor and pots upgrade say. Fake scheduled tasks only.
@@ -595,11 +735,11 @@ test('pots install exits with 1 and says why when the wake-up self-test fails; w
 test('pots uninstall that is blocked says what happened and the one next step in plain words; the code is only under --details', async t => {
   const w = await world(t, 1), root = path.dirname(path.dirname(w.managed));
   await fs.writeFile(path.join(root, 'my-notes.txt'), 'mine');
-  const blocked = await w.pots(['uninstall']);
+  const blocked = await w.pots(['uninstall', '--remove-settings']);
   assert.equal(blocked.code, 1);
   assert.match(blocked.out, /^Pi on the Side was not removed\. The install folder has a file that Pi on the Side did not make.* Next: move your own files out of the install folder/);
   assert.ok(!/unverified-files|\(blocked\)/.test(blocked.out), blocked.out);
-  assert.match((await w.pots(['uninstall', '--details'])).out, /\nDetails: unverified-files \(my-notes\.txt\)$/);
+  assert.match((await w.pots(['uninstall', '--details', '--remove-settings'])).out, /\nDetails: unverified-files \(my-notes\.txt\)$/);
   assert.equal(await fs.readFile(path.join(root, 'my-notes.txt'), 'utf8'), 'mine');
 });
 
@@ -634,7 +774,13 @@ test('pots status says in plain words that a queued task never started, and name
   assert.ok(!/was not started/.test((await w.pots(['status'])).out));
   await store.save({ version: 1, id, sessionId: store.config.sessionId, state: 'expired', reason: 'expired_before_submission', nextStep: 0, updatedAt: Date.now(), outcomes: [], taskSuccess: 'unverified', automaticReplay: false });
   const out = (await w.pots(['status'])).out;
-  assert.ok(out.includes('A queued task was not started because the lane stayed busy until its time limit ran out. Queue it again when the lane is free. (' + id + ')'), out);
+  assert.ok(out.includes('A queued task was not started because its time limit ran out before the lane could take it. Queue it again when the lane is free. (' + id + ')'), out);
+  // A task no lane has looked at since its time ran out has no receipt and is named too; a cancelled one is not.
+  const late = crypto.randomUUID(), dropped = crypto.randomUUID();
+  for (const other of [late, dropped]) await fs.writeFile(store.file('plans', other), JSON.stringify({ version: 1, id: other, sessionId: store.config.sessionId, expiresAt: Date.now() - 1000, steps: [{ prompt: 'x', continueAfterEnd: false }] }));
+  await store.abort(dropped);
+  const again = (await w.pots(['status'])).out;
+  assert.ok(again.includes(late) && !again.includes(dropped), again);
 });
 
 test('pots lane send queues into a lane by name, and pots queue also works when OMP_BRIDGE_CONTROLLER names some other credential', async t => {

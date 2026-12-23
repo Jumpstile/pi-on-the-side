@@ -12,6 +12,8 @@ import path from 'node:path';
 // OMP detaches message_end from agent_end. responseId is the native
 // message identity when present; local fingerprints are bounded-work, bounded-memory replay evidence.
 const MAX_IDENTITY_DEPTH = 128, MAX_IDENTITY_CHARACTERS = 65536, MAX_IDENTITY_NODES = 8192;
+// A reply that writes a large file in one go is past that budget. As END evidence it is still fingerprinted, under this one.
+const MAX_EVIDENCE_CHARACTERS = 1 << 22;
 type IdentityBudget = { characters: number; nodes: number };
 const identityBudget = (): IdentityBudget => ({ characters: MAX_IDENTITY_CHARACTERS, nodes: MAX_IDENTITY_NODES });
 const consumeIdentityNode = (budget: IdentityBudget) => {
@@ -107,13 +109,13 @@ function nativeResponseKey(message: any): string | null | undefined {
   return hash.digest('hex');
 }
 
-function messageKey(message: any): string | undefined {
+function messageKey(message: any, budget = identityBudget()): string | undefined {
   if (message?.role !== 'assistant' ||
       !Number.isSafeInteger(message.timestamp) || message.timestamp <= 0 ||
       typeof message.provider !== 'string' || !message.provider || typeof message.model !== 'string' || !message.model ||
       typeof message.stopReason !== 'string' || !message.stopReason || !Array.isArray(message.content)) return;
   try {
-    const hash = createHash('sha256'), active = new WeakSet<object>(), budget = identityBudget();
+    const hash = createHash('sha256'), active = new WeakSet<object>();
     hash.update('[');
     if (!hashJsonValue(hash, message.timestamp, 0, active, budget)) return;
     hash.update(',');
@@ -574,7 +576,7 @@ export function createBridge(detect: () => Promise<string | null>, testHooks?: {
   const snapshot = (phase: string) => {
     if (!bound) return Promise.resolve();
     const flag = (read: () => boolean) => { try { const value = read(); return typeof value === 'boolean' ? value : null; } catch { return null; } };
-    const record = { version: 1, bridgeVersion: '1.0.22', pid: process.pid, parentPid: process.ppid,
+    const record = { version: 1, bridgeVersion: '1.0.23', pid: process.pid, parentPid: process.ppid,
       processUptimeMs: processUptimeMs(), observedAt: Date.now(), phase, timerPresent: timer !== undefined, tickCount, lastTickAt,
       lastTickFinishedAt, idle: flag(() => sessionContext.isIdle()),
       pendingMessages: flag(() => sessionContext.hasPendingMessages()),
@@ -1233,11 +1235,12 @@ export function createBridge(detect: () => Promise<string | null>, testHooks?: {
         const message = currentAssistantMessages[index];
         nativeKey = nativeResponseKey(message); key = messageKey(message);
         if (typeof nativeKey === 'string') nativeKeys.add(nativeKey);
-        if (nativeKey === null || key === undefined) evidenceValid = false;
+        const print = key ?? messageKey(message, {characters: MAX_EVIDENCE_CHARACTERS, nodes: MAX_IDENTITY_NODES});
+        if (nativeKey === null || print === undefined) evidenceValid = false;
         // IDs alone cannot prove an unchanged predecessor. Include the bounded
         // UTF16-preserving content/identity fingerprint even when IDs survive.
         assistantEvidenceHash.update(nativeKey === null ? 'n;' : typeof nativeKey === 'string' ? `s${nativeKey};` : 'u;');
-        assistantEvidenceHash.update(key === undefined ? 'u;' : `${key};`);
+        assistantEvidenceHash.update(print === undefined ? 'u;' : `${print};`);
         if (index + 1 === predecessor?.assistantCount && evidenceValid)
           prefixEvidence = assistantEvidenceHash.copy().digest('hex');
       }
@@ -1258,13 +1261,15 @@ export function createBridge(detect: () => Promise<string | null>, testHooks?: {
         lastUserText === expected.text && userMultiplicity === 1);
       const endpointStamp = expected && nativeAdmission?.valid &&
         key !== undefined && typeof nativeKey === 'string' ? nativeAssistantStamp(last) : undefined;
+      let compactionRefusal: string | undefined; // For the trace only: a fixed code, never text.
       const elision = !ownsCurrent && expected?.marker && currentSubmissionHash === expected.textHash && userTexts.length === 0 &&
         runOpen && !ambiguous && !saturated && evidenceValid && currentRunToken?.valid === true &&
         currentRunExpected?.owner === active && currentRunExpected?.sessionId === expected.sessionId &&
         currentRunExpected?.planId === expected.planId && currentRunExpected?.step === expected.step &&
         currentRunExpected?.text === expected.text && nativeAdmission?.binding.planId === expected.planId &&
         nativeAdmission?.binding.step === expected.step
-        ? nativeCompactionEnd(nativeAdmission, endpointStamp, predecessor?.endpointStamp, willContinue) : undefined;
+        ? nativeCompactionEnd(nativeAdmission, endpointStamp, predecessor?.endpointStamp, willContinue,
+          (code: string) => { compactionRefusal = code; }) : undefined;
       const owns = ownsCurrent || Boolean(elision);
       const priorSubmissionHash = eventMarker ? knownSubmissionMarkers.get(eventMarker) : undefined;
       const exactPriorSubmission = Boolean(eventMarker && eventMarker !== expected?.marker &&
@@ -1363,6 +1368,7 @@ export function createBridge(detect: () => Promise<string | null>, testHooks?: {
           messageEndObserved:observed !== undefined,tokenRejection:'submission_marker_unconfirmed',
           submissionMarkerPresent:Boolean(expected.marker),submissionMarkerMatches:currentSubmissionHash === expected.textHash,
           submissionUserMatches:lastUserText === expected.text,submissionUserUnique:userMultiplicity === 1,
+          userCount:userTexts.length,messageKeyAvailable:key !== undefined,failure:compactionRefusal,
           continuation:typeof willContinue === 'boolean' ? String(willContinue) : 'unreadable',lineage:'unavailable'});
         resetRunState();
         void owned!.ended(undefined, willContinue,

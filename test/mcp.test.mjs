@@ -594,10 +594,11 @@ test('plans of another session or of unknown shape are never shown as queued, ca
   for (const reply of [await f.call('bridge_receipt', { id: PLAN }), await f.call('bridge_cancel', { id: PLAN })])
     assert.equal(toolError(reply), 'file too large');
   assert.deepEqual(ok(await f.call('bridge_status')).plans.map(row => row.state), ['unreadable']);
-  // This session's exact shape is an ordinary queued plan, including after expiry.
-  for (const expiresAt of [NOW + 1000, NOW - 1000]) {
+  // This session's exact shape is an ordinary plan: queued until its time runs out, then shown as expired.
+  for (const [expiresAt, state, reason] of [[NOW + 1000, 'queued'], [NOW - 1000, 'expired', 'expired_before_submission']]) {
     await fs.writeFile(file, JSON.stringify({ ...valid, expiresAt }) + '\n');
-    assert.equal(ok(await f.call('bridge_receipt', { id: PLAN })).state, 'queued');
+    const shown = ok(await f.call('bridge_receipt', { id: PLAN }));
+    assert.deepEqual([shown.state, shown.reason], [state, reason]);
   }
 });
 

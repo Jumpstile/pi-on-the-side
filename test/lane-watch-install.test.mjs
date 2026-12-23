@@ -119,11 +119,11 @@ test('uninstaller: removes the watcher with the install (runtime copy and per-la
   // Negative control: a look-alike file that is not one of ours must still block removal.
   const stray = path.join(control, 'lane-watch-extra.json');
   await fs.writeFile(stray, '{}');
-  const blocked = await uninstall(first.installRoot, { confirmOffline: true, purge: true, confirmPurge: true }, f.removal);
+  const blocked = await uninstall(first.installRoot, { confirmOffline: true, settings: 'remove' }, f.removal);
   assert.equal(blocked.status, 'blocked'); assert.equal(await exists(first.installRoot), true);
   await fs.unlink(stray);
 
-  const removed = await uninstall(first.installRoot, { confirmOffline: true, purge: true, confirmPurge: true }, f.removal);
+  const removed = await uninstall(first.installRoot, { confirmOffline: true, settings: 'remove' }, f.removal);
   assert.equal(removed.status, 'uninstalled');
   assert.equal(await exists(first.installRoot), false);
   assert.equal(await exists(first.runtimeFolder), false);
@@ -161,7 +161,7 @@ test('uninstaller: command receipts left by model switches are owned data and do
   await store.updateCommandReceipt(id, 'unsupported', 'refused', { requested: 'fixture/synthetic' });
   const control = path.join(first.sessions[0].stateFolder, 'control');
   assert.ok(await exists(path.join(control, `command-${id}.json`)) && await exists(path.join(control, `command-${id}.receipt.json`)));
-  const removed = await uninstall(first.installRoot, { confirmOffline: true, purge: true, confirmPurge: true }, f.removal);
+  const removed = await uninstall(first.installRoot, { confirmOffline: true, settings: 'remove' }, f.removal);
   assert.equal(removed.status, 'uninstalled');
   assert.equal(await exists(first.installRoot), false);
 });

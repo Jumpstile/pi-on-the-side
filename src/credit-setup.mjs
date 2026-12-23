@@ -13,11 +13,6 @@ import { appendCreditLog, CHECK, creditFile, creditLogFile, CREDIT_PROFILE as PR
 // It never enters this program: not as text, an argument, the environment, a file or a log. Only a word such as KEY or HTTP 200 comes back.
 const SETUP = 'try{[void][Windows.Security.Credentials.PasswordVault,Windows.Security.Credentials,ContentType=WindowsRuntime];$v=New-Object Windows.Security.Credentials.PasswordVault}';
 const PROBE = `$ErrorActionPreference='Stop';${SETUP}catch{'NOVAULT';exit 0};try{[void]$v.Retrieve('${RESOURCE}','${ACCOUNT}');'KEY'}catch{'NOKEY'}`;
-// Asks for the key with the console hidden and saves it. Exit codes: 3 nothing typed, 5 store cannot be opened, 4 store refused.
-export const SAVE = `$ErrorActionPreference='Stop';${SETUP}catch{exit 5};$s=Read-Host -Prompt 'API key' -AsSecureString;if($s.Length -eq 0){exit 3};` +
-  `$m=[Runtime.InteropServices.Marshal]::SecureStringToBSTR($s);try{$p=[Runtime.InteropServices.Marshal]::PtrToStringBSTR($m)}finally{[Runtime.InteropServices.Marshal]::ZeroFreeBSTR($m)};` +
-  `try{try{$v.Remove($v.Retrieve('${RESOURCE}','${ACCOUNT}'))}catch{};$v.Add((New-Object Windows.Security.Credentials.PasswordCredential('${RESOURCE}','${ACCOUNT}',$p)))}catch{exit 4}`;
-
 const M = {
   usage: 'Usage: pots credit setup | status | on | off',
   notWindows: 'Credit-first needs the Windows credential store, so it is not available on this system. Nothing was changed.',
@@ -39,19 +34,21 @@ const M = {
   saved: 'The key is saved in the Windows credential store.',
   nothingTyped: 'No key was entered, so nothing was saved and nothing was changed.',
   notSaved: 'Windows did not save the key, so nothing was changed. Next: run this in a normal PowerShell window signed in to your own Windows account, then try again.',
+  oldKept: 'Windows did not save the new key, but your old saved key is still there, so nothing was lost. Next: run this in a normal PowerShell window signed in to your own Windows account, then try again.',
+  oldLost: 'Windows did not save the new key, and it could not put your old saved key back, so no key is saved now. Next: run this in a normal PowerShell window signed in to your own Windows account, run pots credit setup again and paste a key.',
   testing: 'Testing the key with one very small request (a few words). It uses a very small part of your credit.',
   noModel: 'OMP lists no Anthropic model, so the key was not tested and nothing else was changed. Next: run omp, type /login, then run pots credit setup again.',
   works: 'The key works and your credit is available.',
   empty: 'The key is valid, but the account has no credit available right now. Lanes would use your normal login. Next: add credit in the Console, or turn credit-first on anyway with pots credit on (each new lane checks the credit again).',
-  rejected: 'Anthropic did not accept the key (it may be copied wrong or switched off). The key is saved, but credit-first was not turned on. Next: make a new key and run pots credit setup again, and answer n to Keep it.',
+  rejected: on => `Anthropic did not accept the key (it may be copied wrong or switched off). The key is saved, ${on ? 'and credit-first is still ON, but new lanes use your normal login while Anthropic does not accept the key' : 'but credit-first was not turned on'}. Next: make a new key and run pots credit setup again, and answer n to Keep it.${on ? ' To turn credit-first off instead, run pots credit off.' : ''}`,
   unreachable: 'Pi on the Side could not reach Anthropic (no internet, or the connection is blocked). The key is saved; nothing else was changed. Next: run pots credit setup again when you are online.',
   unexpected: (status, log) => `Anthropic answered with an unexpected status (${status}). Nothing else was changed.${log ? ` A short note was added to ${log}.` : ''}`,
   readBack: 'Pi on the Side could not read the key back from the credential store. Nothing else was changed.',
   q3: 'Next: lanes that use the credit run in an OMP profile named api that has no saved login. This matters: a saved login in that profile could be used instead of your key, and then the credit would never be used. Your normal profile is not touched. Check it now? [Y/n]',
   profileReady: 'Profile api is ready: it has no saved login.',
-  profileLogin: 'Profile api already holds a login, so it might be used instead of your key. Credit-first was not turned on. Next: start omp --profile api, log out of every account there (the /logout command), close it, then run pots credit setup again.',
-  profileUnknown: 'Pi on the Side could not check the api profile, so credit-first was not turned on. Next: run omp --profile api usage in a terminal to see why.',
-  skipped: 'Skipped. Credit-first stays off until the profile is checked.',
+  profileLogin: on => `Profile api already holds a login, so it might be used instead of your key. ${on ? 'Credit-first is still ON' : 'Credit-first was not turned on'}. Next: start omp --profile api, log out of every account there (the /logout command), close it, then run pots credit setup again.${on ? ' To turn credit-first off instead, run pots credit off.' : ''}`,
+  profileUnknown: on => `Pi on the Side could not check the api profile, ${on ? 'and credit-first is still ON' : 'so credit-first was not turned on'}. Next: run omp --profile api usage in a terminal to see why.${on ? ' To turn credit-first off, run pots credit off.' : ''}`,
+  skipped: on => on ? 'Skipped. Credit-first is still ON, but the profile was not checked.' : 'Skipped. Credit-first stays off until the profile is checked.',
   q4: dflt => `Turn on credit-first for new lanes? When the credit is empty, new lanes use your normal login. [${dflt ? 'Y/n' : 'y/N'}]`,
   on: 'Credit-first is ON. New lanes check your credit first. For one lane only, add --no-credit-first. Turn it off with pots credit off.',
   alreadyOn: 'Credit-first is already ON.',
@@ -60,12 +57,21 @@ const M = {
   notOn: why => `Credit-first was not turned on: ${why}. Next: run pots credit setup.`
 };
 
+// Asks for the key with the console hidden and saves it. It reports no numbers: every outcome is the matching sentence from M (nothingTyped, novault, notSaved, saved, oldKept, oldLost), written as one line on standard error so the key prompt on the console is left alone. The sentences hold no quote characters, so they sit safely inside the PowerShell strings.
+export const SAVE = `$ErrorActionPreference='Stop';function Save-Key{${SETUP}catch{return '${M.novault}'};$s=Read-Host -Prompt 'API key' -AsSecureString;if($s.Length -eq 0){return '${M.nothingTyped}'};` +
+  `$m=[Runtime.InteropServices.Marshal]::SecureStringToBSTR($s);try{$p=[Runtime.InteropServices.Marshal]::PtrToStringBSTR($m)}finally{[Runtime.InteropServices.Marshal]::ZeroFreeBSTR($m)};` +
+  `$o=$null;try{$o=$v.Retrieve('${RESOURCE}','${ACCOUNT}')}catch{};if($null -ne $o){try{$o.RetrievePassword();$q=$o.Password}catch{return '${M.notSaved}'};if([string]::IsNullOrEmpty($q)){return '${M.notSaved}'}};` +
+  `try{if($null -ne $o){try{$v.Remove($o)}catch{return '${M.notSaved}'}};$v.Add((New-Object Windows.Security.Credentials.PasswordCredential('${RESOURCE}','${ACCOUNT}',$p)));return '${M.saved}'}catch{if($null -ne $o){try{$v.Add((New-Object Windows.Security.Credentials.PasswordCredential('${RESOURCE}','${ACCOUNT}',$q)));return '${M.oldKept}'}catch{};return '${M.oldLost}'};return '${M.notSaved}'}};` +
+  `[Console]::Error.WriteLine(@(Save-Key)[-1])`;
+
 const ask = async question => { const rl = readline.createInterface({ input: process.stdin, output: process.stdout }); try { return (await rl.question(question + ' ')).trim().toLowerCase(); } finally { rl.close(); } };
+// Resolves with the one line the script wrote (a sentence from M, or '' when it wrote nothing). Keyboard and prompt stay on the console; only standard error is read here.
 const saveKey = env => new Promise(resolve => {
-  const system = env.SystemRoot || env.SYSTEMROOT; if (!system) return resolve(5);
+  const system = env.SystemRoot || env.SYSTEMROOT; if (!system) return resolve(M.novault);
   const exe = path.join(system, 'System32/WindowsPowerShell/v1.0/powershell.exe');
-  try { const child = spawn(exe, ['-NoProfile', '-Command', SAVE], { env: { ...withoutControllerSecret(env), PSModulePath: path.join(path.dirname(exe), 'Modules') }, stdio: 'inherit', shell: false });
-    child.once('error', () => resolve(5)); child.once('exit', code => resolve(code ?? 4)); } catch { resolve(5); }
+  try { const child = spawn(exe, ['-NoProfile', '-Command', SAVE], { env: { ...withoutControllerSecret(env), PSModulePath: path.join(path.dirname(exe), 'Modules') }, stdio: ['inherit', 'inherit', 'pipe'], shell: false });
+    let said = ''; child.stderr.setEncoding('utf8'); child.stderr.on('data', chunk => { said += chunk; });
+    child.once('error', () => resolve(M.novault)); child.once('close', () => resolve(said.split(/\r?\n/).map(line => line.trim()).filter(Boolean).pop() ?? '')); } catch { resolve(M.novault); }
 });
 // Exit code of an omp call with no profile and no Anthropic key in its environment; its output is thrown away (it can name an account). Rejects only when omp is not there.
 const ompExit = (exe, args, env) => new Promise((resolve, reject) => {
@@ -131,10 +137,8 @@ export async function creditCommand(args, deps, rootOf) {
   if (await keyState() === 'KEY' && await yes(M.keep, true)) say(M.keeping);
   else {
     say(M.paste);
-    const code = await (deps.creditSecret ?? saveKey)(deps.env);
-    if (code === 3) return fail(M.nothingTyped);
-    if (code === 5) return fail(M.novault);
-    if (code !== 0) return fail(M.notSaved);
+    const said = await (deps.creditSecret ?? saveKey)(deps.env);
+    if (said !== M.saved) return fail([M.nothingTyped, M.novault, M.oldKept, M.oldLost].includes(said) ? said : M.notSaved);
     say(M.saved);
   }
 
@@ -152,14 +156,14 @@ export async function creditCommand(args, deps, rootOf) {
   if (kind === 'NOKEY') return fail(M.readBack);
   if (kind === 'OK') { say(M.works); credit = true; }
   else if (kind === 'EMPTY') { say(M.empty); credit = false; }
-  else if (kind === 'REJECTED') return fail(M.rejected);
+  else if (kind === 'REJECTED') return fail(M.rejected(setting.on));
   else if (kind !== 'OTHER') return fail(M.unreachable);
   else return fail(M.unexpected(status, await appendCreditLog(root, 'setup', `credit check error (HTTP ${status}: ${redact(body)})`, new Date(deps.now())) ? logFile : ''));
 
-  if (!await yes(M.q3, true)) { say(M.skipped); say(await state()); return 0; }
+  if (!await yes(M.q3, true)) { say(M.skipped(setting.on)); say(await state()); return 0; }
   const profile = await profileState(exe);
-  if (profile === 'login') return fail(M.profileLogin);
-  if (profile !== 'ready') return fail(M.profileUnknown);
+  if (profile === 'login') return fail(M.profileLogin(setting.on));
+  if (profile !== 'ready') return fail(M.profileUnknown(setting.on));
   say(M.profileReady);
 
   if (setting.on) say(M.alreadyOn);

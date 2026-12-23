@@ -51,7 +51,8 @@ export async function waitForTicket(store, id, { waitMs = 60000, pollMs = 250, u
 
 // The typing check, run on one lane (a scratch lane the owner chose). Typing is switched on for the lane only while this runs, every
 // step goes through the real typed route with all its guards, and each must be confirmed by OMP itself. It never runs on its own and is
-// never retried. Returns { ok: true } or { ok: false, text } (plain words, with the next step); typing goes back to how it was found.
+// never retried (a failed model step only sends one command to switch the lane back). Returns { ok: true } or { ok: false, text } (plain
+// words, with the next step); typing goes back to how it was found.
 // The switch-on record carries an end time, so if this process is killed in the middle the lane stops typing by itself.
 const STAYS_OFF = ' Next: look at the lane window, then run the check again.';
 export async function proveTyping({ store, env, otherModel, version, queueTask, pollMs = 500, waitMs = {} }) {
@@ -76,6 +77,16 @@ export async function proveTyping({ store, env, otherModel, version, queueTask, 
     if (row?.status !== 'done' || (confirmed && row.confirmed !== true)) return null;
     const receipt = await store.commandReceipt(id);
     return receipt?.route === 'typed' ? receipt : null;
+  };
+  // True only when OMP reports the lane's own model running again.
+  const switchedBack = async () => {
+    if ((await typed(await send('/switch ' + current), wait.model))?.actual === current) return true;
+    // Not confirmed (a switch to the model already running is refused too): go by what the lane reports from now on.
+    for (const asked = Date.now(), end = asked + wait.window; ; await sleep(pollMs)) {
+      const row = await readDiagnostic(store).catch(() => null);
+      if (row?.observedAt > asked) return row.model === current;
+      if (Date.now() >= end) return false;
+    }
   };
   const until = Date.now() + 2 * Object.values(wait).reduce((sum, ms) => sum + ms, 0);
   const before = await withWriter(store, async () => {
@@ -110,7 +121,10 @@ export async function proveTyping({ store, env, otherModel, version, queueTask, 
       const receipt = await typed(await send('/switch ' + model), wait.model);
       const actual = receipt?.actual;
       if (!actual || actual === previous || actual.split('/')[0] !== current.split('/')[0] || (model === current && actual !== current)) {
-        return problem('OMP did not confirm a change to a different model from the same provider and back.' + STAYS_OFF);
+        const where = await switchedBack().catch(() => false)
+          ? ` The lane is on its own model, ${current}.` + STAYS_OFF
+          : ` Pi on the Side also could not confirm a switch back to ${current}, so the lane may still be on another model. Next: in the lane window, type /switch ${current}, then run the check again.`;
+        return problem('OMP did not confirm a change to a different model from the same provider and back.' + where);
       }
       previous = actual;
     }

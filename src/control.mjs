@@ -232,6 +232,7 @@ export class Store {
   }
   // A full queue frees room by retiring the plans of tasks that already ended, oldest first. Only the plan file goes: the
   // receipt stays, so the ID is still reserved and the record of how the task ended is kept. Unfinished plans are never touched.
+  // A task that ran out of time before it started has ended too: when the others are not enough, its receipt is written first, as the lane would write it.
   async retire(ids, count) {
     const ended = [];
     for (const id of ids) {
@@ -239,9 +240,27 @@ export class Store {
       if (row && TERMINAL.has(row.state)) ended.push({ id, at: row.updatedAt ?? 0 });
     }
     const oldest = ended.sort((a, b) => a.at - b.at).slice(0, count);
+    for (const id of ids) {
+      if (oldest.length === count) break;
+      try {
+        if (await this.expiredUnstarted(id) === null || (await readJson(this.file('plans', id))).sessionId !== this.config.sessionId) continue;
+        const cancelled = await this.cancelled(id);
+        await writeJson(this.file('receipts', id), { version: 1, id, sessionId: this.config.sessionId, state: cancelled ? 'aborted' : 'expired',
+          reason: cancelled ? 'cancelled_before_submission' : 'expired_before_submission', nextStep: 0, updatedAt: this.now(), outcomes: [], taskSuccess: 'unverified', automaticReplay: false }, true);
+        oldest.push({ id });
+      } catch { /* not proven ended, or the lane recorded it first: the plan stays */ }
+    }
     if (oldest.length < count) return false;
     for (const { id } of oldest) if (!await unlinkRetry(this.file('plans', id))) return false;
     return true;
+  }
+  // A task with no receipt never reached OMP: the lane saves one before it sends anything. Past its time it never will be sent, so it counts as expired,
+  // not as queued; nothing is written. Returns the time it ran out, else null.
+  async expiredUnstarted(id) {
+    const saved = await readJson(this.file('plans', id)).catch(() => null);
+    if (!Number.isSafeInteger(saved?.expiresAt) || saved.expiresAt > this.now()) return null;
+    // The receipt is looked for after the time was seen to be up. A task is sent only after its receipt is saved and while time is left, so a sent one has a receipt by now.
+    return await this.receipt(id) ? null : saved.expiresAt;
   }
   async ids() {
     await this.ready();
@@ -249,13 +268,20 @@ export class Store {
     if (ids.length > MAX_PLANS) fail('queue capacity exceeded');
     return ids.sort();
   }
+  // The supervisor replaces a receipt atomically; a read that lands on the swap ("file changed") is simply read again.
   async receipt(id) {
     await this.ready();
-    try {
-      const row = await readJson(this.file('receipts', id));
-      if (row.id !== id || row.sessionId !== this.config.sessionId) fail('receipt identity mismatch');
-      return readable(row);
-    } catch (e) { if (e.code === 'ENOENT') return null; throw e; }
+    for (let attempt = 0; ; attempt++) {
+      try {
+        const row = await readJson(this.file('receipts', id));
+        if (row.id !== id || row.sessionId !== this.config.sessionId) fail('receipt identity mismatch');
+        return readable(row);
+      } catch (e) {
+        if (e.code === 'ENOENT') return null;
+        if (e.message === 'file changed' && attempt < 4) continue;
+        throw e;
+      }
+    }
   }
   async save(row) {
     if (row.sessionId !== this.config.sessionId || !UUID.test(row.id)) fail('receipt identity mismatch');
@@ -638,7 +664,9 @@ export class Supervisor {
     for (const id of await readRetry(() => this.store.ids())) {
       const prior = await readRetry(() => this.store.receipt(id));
       if (prior) continue; // A durable receipt reserves the ID forever.
-      const value = await readRetry(() => readJson(this.store.file('plans', id)));
+      // A full queue may have recorded and retired this plan since the receipt was read.
+      const value = await readRetry(() => readJson(this.store.file('plans', id))).catch(error => { if (error.code === 'ENOENT') return undefined; throw error; });
+      if (value === undefined) continue;
       const object = value !== null && typeof value === 'object';
       if (object && value.sessionId !== this.store.config.sessionId) continue; // Foreign session: never touch.
       const row = { version: 1, id, sessionId: this.store.config.sessionId, state: 'reserved', nextStep: 0,
@@ -1240,7 +1268,11 @@ export async function askPublish(root, html) {
 export async function askWait(root, id, signal, delayMs = 500) {
   while (!signal.aborted) {
     try { const row = await readOrNull(askFile(root, 'answer')); if (row?.id === id) return row.answer; } catch { /* retried */ }
-    await new Promise(resolve => { const timer = setTimeout(resolve, delayMs); signal.addEventListener('abort', () => { clearTimeout(timer); resolve(); }, { once: true }); });
+    await new Promise(resolve => {
+      const onAbort = () => { clearTimeout(timer); resolve(); };
+      const timer = setTimeout(() => { signal.removeEventListener('abort', onAbort); resolve(); }, delayMs);
+      signal.addEventListener('abort', onAbort, { once: true });
+    });
   }
 }
 // Lane side: the receipt is written first, so a reader never sees the question gone without its outcome.

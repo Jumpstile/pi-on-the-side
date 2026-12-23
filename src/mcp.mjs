@@ -18,7 +18,7 @@ import { readNewWatchLines, WATCH_ERRORS } from './lane-watch.mjs';
 // here listens on a network or starts OMP. Any assistant on this PC may
 // write; a process inside an OMP lane is refused at the write boundary (withWriter).
 const PROTOCOL_VERSION = '2025-06-18';
-const SERVER_INFO = Object.freeze({ name: 'omp-session-bridge', version: '1.0.22' });
+const SERVER_INFO = Object.freeze({ name: 'omp-session-bridge', version: '1.0.23' });
 const MAX_FRAME = 64 * 1024;
 const MAX_PENDING = 16;
 const MAX_RETAINED = MAX_PENDING * MAX_FRAME;
@@ -42,7 +42,7 @@ export const TOOLS = Object.freeze([
     inputSchema: closed({ lanes: { type: 'array', minItems: 1, maxItems: 64, items: { type: 'string', pattern: NAME.source }, description: 'Exact lane names.' } }, ['lanes']),
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false } },
   { name: 'bridge_lane_watch_lines', title: 'Read new lane watcher lines',
-    description: 'Print only the lane watcher lines (IDLE, BUSY, RESULT, GONE, ERROR, EXPIRED) that were not shown before, for every registered lane, then mark them as shown. At most 100 lines come back per call: when "more" is true, more lines can be fetched, so call again right away until it is gone. A lane named in "unreadable" never keeps "more" on, because calling again cannot help it. An ERROR line means the watcher could not read its files: check that lane locally. An EXPIRED line means a queued task was not started because its time ran out: tell the user to queue it again. An empty list means nothing changed: stop without further calls. Reads local files only; no model, network or task text. It does not review, replay or change any receipt.',
+    description: 'Print the lane watcher lines (IDLE, BUSY, STOPPED, QUESTION, NOTRESPONDING, RECOVER, OWNERNEEDED, RESULT, GONE, ERROR, EXPIRED, ADVISOR) that were not shown before, for every registered lane, then mark them as shown. At most 100 lines come back per call: when "more" is true, more lines can be fetched, so call again right away until it is gone. A lane named in "unreadable" never keeps "more" on, because calling again cannot help it. STOPPED, QUESTION and NOTRESPONDING lines are lanes that need a person: call bridge_lanes_status and tell the user; do not retry, requeue or close the lane yourself. A RECOVER line means the watcher is about to recover the lane by itself; an OWNERNEEDED line means it gave up, so tell the user. An ADVISOR line is about advisor notes or a change of advisor model. An ERROR line means the watcher could not read its files or an automatic recovery did not work: check that lane locally. An EXPIRED line means a queued task was not started because its time ran out: tell the user to queue it again. An empty list means nothing changed: stop without further calls. Reads local files only; no model, network or task text. It does not review, replay or change any receipt.',
     inputSchema: closed(), annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false } },
   { name: 'bridge_coordinator_heartbeat', title: 'Mark coordinator active',
     description: 'Refresh the current directing coordinator marker for this lane. Refresh each active lane every cycle and at least every 120 seconds while processing; suppresses watchdog launches for 180 seconds. Does not change task authority or review receipts.',
@@ -189,12 +189,15 @@ const ownPlan = (value, id, sessionId) => {
 // Without a receipt, only a recognized own-session plan may be reported or cancelled.
 async function recognized(store, id) {
   const row = await store.receipt(id);
-  if (!row && !ownPlan(await readJson(planFile(store, id)), id, store.config.sessionId)) fail('plan not recognized');
-  return row;
+  if (row) return { row };
+  const saved = await readJson(planFile(store, id));
+  if (!ownPlan(saved, id, store.config.sessionId)) fail('plan not recognized');
+  return { saved };
 }
 async function view(store, id) {
-  const row = await recognized(store, id);
-  const base = row ? safeReceipt(row) : { id, state: 'queued', taskSuccess: 'unverified', automaticReplay: false };
+  const { row } = await recognized(store, id);
+  // Without a receipt the task is queued, or expired once its time is up (see Store.expiredUnstarted).
+  const base = row ? safeReceipt(row) : { id, ...(await store.expiredUnstarted(id) !== null ? { state: 'expired', reason: 'expired_before_submission' } : { state: 'queued' }), taskSuccess: 'unverified', automaticReplay: false };
   return { ...base, cancelRequested: await store.cancelled(id) };
 }
 

@@ -111,7 +111,8 @@ test('a lane that was not restored and whose turn ended on a usage limit frees i
   await h.status(); assert.match(h.notes.at(-1), /the bridge freed them by itself at .* after OMP stayed idle/);
   const rows = [{ name: 'alpha', loaded: { store: h.store, lockFile: path.join(h.root, `supervisor-${sessionId}.lock`), launch: { sessionFile: h.sessionFile }, settings: { root: h.root } } }];
   const [brief] = await laneBriefs(rows, ['alpha']);
-  assert.match(brief.released, /^queued tasks were held after a turn the bridge could not match; it freed them itself at /);
+  assert.match(brief.released ?? '', /^queued tasks were held after a turn the bridge could not match; it freed them itself at /,
+    JSON.stringify({ brief, events: await readLaneEvents(h.root, sessionId) }));
 });
 
 test('a hold is not let go while OMP runs a turn or has pending messages, however long the lane waits; the quiet time starts over', async t => {

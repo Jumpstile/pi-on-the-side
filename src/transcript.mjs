@@ -827,6 +827,9 @@ function canonical(value, depth = 0) {
     .map(k => JSON.stringify(k) + ':' + canonical(value[k], depth + 1)).join(',') + '}';
 }
 const digest = value => hash(canonical(value));
+// OMP names a session after its first reply (or on a rename) by changing the header it holds; on disk it writes only the
+// title slot, so the header row keeps the old title until OMP next rewrites the whole file. Neither side counts the title.
+const untitledDigest = ({ title, titleSource, ...header }) => digest(header);
 const userText = message => typeof message?.content === 'string' ? message.content
   : Array.isArray(message?.content) && message.content.length === 1 && message.content[0]?.type === 'text' &&
     typeof message.content[0].text === 'string' ? message.content[0].text : undefined;
@@ -861,7 +864,7 @@ function snapshot(manager) {
   if (parent !== leaf || (entries.length && (entries.at(-1).activeLeafId !== undefined ? entries.at(-1).activeLeafId : entries.at(-1).id) !== leaf)) fail('native_leaf_mismatch');
   const header = manager.getHeader();
   if (!header || header.type !== 'session' || header.version !== 3) fail('native_header_invalid');
-  return { entries, rows, ids, byId, leaf, branchIds: branch.map(e => e.id), headerDigest: digest(header),
+  return { entries, rows, ids, byId, leaf, branchIds: branch.map(e => e.id), headerDigest: untitledDigest(header),
     rowsDigest: digest(rows), branchDigest: digest(branch.map(identity)) };
 }
 
@@ -1014,9 +1017,9 @@ function compactionEnd(capture, native, stamp, previousStamp) {
   return Object.freeze({compactionId:compact.id,compactionDigest:compactionIdentity(compact),
     endpointId:endpoint.id,endpointDigest:stamp.digest,stamp,rebasesPrevious});
 }
-export function nativeCompactionEnd(capture, stamp, previousStamp, willContinue) {
+export function nativeCompactionEnd(capture, stamp, previousStamp, willContinue, onRefused) {
   try { return compactionEnd(capture, validateNative(capture, willContinue === true), stamp, previousStamp); }
-  catch { return; }
+  catch (error) { onRefused?.(capture.failure ?? error?.nativeFailure ?? 'native_snapshot_invalid'); }
 }
 function nativeAuthorityDigest(capture, native) {
   const bound = capture.compactionEnd;
@@ -1098,7 +1101,7 @@ export async function reconcileNativeAdmission(capture, options = {}) {
       if (!headerSeen) {
         if (!titleSeen && titleSlot(row, rowBytes)) { titleSeen = true; return; }
         if (row.type !== 'session' || row.version !== 3 || row.id !== capture.binding.sessionId ||
-            !same(row.cwd, capture.binding.cwd) || digest(row) !== native.headerDigest) fail();
+            !same(row.cwd, capture.binding.cwd) || untitledDigest(row) !== native.headerDigest) fail('native_header_invalid');
         headerSeen = true; return;
       }
       if (entryIndex >= native.rows.length || digest(identity(row)) !== digest(native.rows[entryIndex++])) fail();

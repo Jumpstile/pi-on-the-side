@@ -14,7 +14,7 @@ This page covers the setup helper, `pots credit setup`. How a lane uses the cred
 | Command | What it does |
 | --- | --- |
 | `pots credit setup` | The guided conversation below. Safe to run twice. |
-| `pots credit status` | Shows the setting, the key, the `api` profile and the last line of the credit log. It only reads: it makes no request to Anthropic. |
+| `pots credit status` | Shows the setting, whether a key is saved (never the key itself), the `api` profile and the last line of the credit log. It only reads: Pi on the Side sends no request to Anthropic, and asks OMP whether the `api` profile holds a saved login. |
 | `pots credit on` | Turns the setting on, but only when a key is saved and the `api` profile has no saved login. |
 | `pots credit off` | Turns the setting off. Your saved key is not touched. |
 
@@ -30,7 +30,7 @@ It needs a normal PowerShell window where you can type. It asks one plain questi
 4. **The `api` profile.** Lanes that use the credit run in an OMP profile named `api` that has no saved login. A saved login in that profile could be used instead of your key, and then the credit would never be used. Your normal profile is not touched. Setup checks that `api` holds no login and tells you how to fix it if it does.
 5. **Turn it on?** The last question. The state is printed at the end.
 
-If any step fails, the message says what went wrong and what to do next, and credit-first is not turned on.
+If any step fails, the message says what went wrong and what to do next, and credit-first is not turned on (if it was already on, it stays on, and the message says so).
 
 ## The Windows credential store
 
@@ -38,7 +38,7 @@ Pi on the Side reads and saves the key with Windows PowerShell 5.1, the `powersh
 
 ## Privacy
 
-Your key is kept in the Windows credential store, under the name `OMP-Anthropic-API` and the user `api`. Pi on the Side never prints it and never writes it to a file, a log, a command line or your shell history; it does not even pass through Pi on the Side's own program. Never paste a key into a chat, and never ask an assistant to run setup for you: type `pots credit setup` yourself in PowerShell.
+Your key is kept in the Windows credential store, under the name `OMP-Anthropic-API` and the user `api`. Pi on the Side never prints it and never writes it to a file, a log, a command line or your shell history. While you type it in `pots credit setup`, it does not pass through Pi on the Side's own program at all: Windows PowerShell asks for it, saves it and reads it back. When a lane starts on the credit, the key is set in that lane's window environment (together with the `api` profile), so the programs in that window, including OMP and anything the lane runs, can read it. That is why the lane's rules tell it never to print or save environment variables. Never paste a key into a chat, and never ask an assistant to run setup for you: type `pots credit setup` yourself in PowerShell.
 
 ## Files
 

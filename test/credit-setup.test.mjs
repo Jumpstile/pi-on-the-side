@@ -6,6 +6,16 @@ import os from 'node:os';
 import { main } from '../src/cli.mjs';
 import { SAVE } from '../src/credit-setup.mjs';
 
+// The sentences the key helper can give back, copied unchanged from M in src/credit-setup.mjs (M is not exported).
+const SAID = {
+  novault: 'Pi on the Side could not open the Windows credential store, so credit-first cannot work on this PC. Nothing was changed. Pi on the Side reads the store with Windows PowerShell 5.1 (the powershell.exe that comes with Windows). PowerShell 7 (pwsh) cannot open this store at all, but that does not matter: it makes no difference which shell you type pots in. Next: make sure the Windows PowerShell 5.1 that comes with Windows still starts (open the Start menu and search for Windows PowerShell), then run pots credit setup again.',
+  saved: 'The key is saved in the Windows credential store.',
+  nothingTyped: 'No key was entered, so nothing was saved and nothing was changed.',
+  notSaved: 'Windows did not save the key, so nothing was changed. Next: run this in a normal PowerShell window signed in to your own Windows account, then try again.',
+  oldKept: 'Windows did not save the new key, but your old saved key is still there, so nothing was lost. Next: run this in a normal PowerShell window signed in to your own Windows account, then try again.',
+  oldLost: 'Windows did not save the new key, and it could not put your old saved key back, so no key is saved now. Next: run this in a normal PowerShell window signed in to your own Windows account, run pots credit setup again and paste a key.'
+};
+
 // `pots credit ...` with fakes for the Windows PowerShell helper, the secret prompt, OMP and the questions: no real key, store, request or OMP.
 async function rig(t, over = {}) {
   const base = await fs.realpath(await fs.mkdtemp(path.join(await fs.realpath(os.tmpdir()), 'credit-setup-')));
@@ -20,7 +30,7 @@ async function rig(t, over = {}) {
       ompRun: async () => ({ code: 0, stdout: JSON.stringify(models), stderr: '' }),
       creditAsk: async () => w.answers.shift() ?? '',
       creditOmp: async (exe, a) => a[0] === 'usage' ? w.usage : w.profile,
-      creditSecret: async () => { w.saved++; w.key = 'KEY'; return 0; },
+      creditSecret: async () => { w.saved++; w.key = 'KEY'; return SAID.saved; },
       creditPs: async (step, script, options) => { if (script.includes('RetrievePassword')) { w.script = script; w.requests.push(options.env.POTS_CREDIT_MODEL); return w.check; } return w.key; }, ...over, ...extra });
     return { code, out: w.out.join('\n'), err: w.err.join('\n') };
   };
@@ -137,5 +147,39 @@ test('started from PowerShell 7, the key helper still runs as the Windows folder
     assert.equal(call.exe.replaceAll('\\', '/'), 'C:/Windows/System32/WindowsPowerShell/v1.0/powershell.exe');
     assert.equal(call.env.PSModulePath.replaceAll('\\', '/'), 'C:/Windows/System32/WindowsPowerShell/v1.0/Modules');
     assert.ok(!call.args.some(arg => /sk-ant|\bpwsh\b/.test(arg)));
+  }
+});
+
+// The key helper gives back one sentence (saveKey in src/credit-setup.mjs). Whatever it says, setup stops there: `shown` goes to standard error, the exit code is 1, no sentence says the key is saved, no test request is made and no setting is written.
+// `oldKey`: a key was already saved and the person answered n to keeping it, the only case in which the helper can say oldKept or oldLost.
+async function helperSays(t, said, { shown = said, oldKey = false } = {}) {
+  const w = await rig(t); w.answers.push('y');
+  if (oldKey) { w.key = 'KEY'; w.answers.push('n'); }
+  let asked = 0;
+  const r = await w.run(['setup'], { creditSecret: async () => { asked++; return said; } });
+  assert.equal(asked, 1, 'the key prompt was reached'); assert.equal(r.code, 1); assert.equal(r.err, shown);
+  assert.ok(!r.out.includes(SAID.saved), 'no success sentence'); assert.deepEqual(w.requests, [], 'no test request'); assert.equal(await w.has(w.file), false, 'no setting written');
+  return r;
+}
+
+test('setup: when the key helper says nothing was typed (nothingTyped), that sentence is shown and nothing is reported as saved', t => helperSays(t, SAID.nothingTyped));
+
+test('setup: when the key helper says the store cannot be opened (novault), that sentence is shown and nothing is reported as saved', t => helperSays(t, SAID.novault));
+
+test('setup: when the key helper says Windows did not save the key (notSaved), that sentence is shown and nothing is reported as saved', t => helperSays(t, SAID.notSaved));
+
+test('setup: when the key helper says the new key was not saved but the old one is still there (oldKept), that sentence is shown and nothing is reported as saved', t => helperSays(t, SAID.oldKept, { oldKey: true }));
+
+test('setup: when the key helper says the new key was not saved and the old one is lost (oldLost), that sentence is shown and nothing is reported as saved', t => helperSays(t, SAID.oldLost, { oldKey: true }));
+
+test('setup: an empty or unknown reply from the key helper is shown as notSaved (fail closed), not as it came', async t => {
+  for (const said of ['', '+ FullyQualifiedErrorId : MissingEndCurlyBrace']) await helperSays(t, said, { shown: SAID.notSaved });
+});
+
+test('setup: the key text is never printed, even when the reply of the key helper carries it', async t => {
+  const key = 'sk-ant-api03-FAKE-distinctive-key-4821';
+  for (const said of [key, `Could not save ${key}`, `${SAID.oldKept} ${key}`]) {
+    const r = await helperSays(t, said, { shown: SAID.notSaved });
+    for (const text of [r.out, r.err]) assert.ok(!text.includes(key), said);
   }
 });

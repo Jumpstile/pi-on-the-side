@@ -1,4 +1,4 @@
-import {windowsPermissions,registerInstallation,trackClaudeCode,claudeIntegration,trackAssistants,windowsRegistry,uninstallDefaults,REVIEW,HELPER_FILES} from './uninstall.mjs';
+import {windowsPermissions,registerInstallation,trackClaudeCode,completeClaudeCode,claudeIntegration,trackAssistants,windowsRegistry,uninstallDefaults,removeSaved,REVIEW,HELPER_FILES} from './uninstall.mjs';
 export {windowsPermissions} from './uninstall.mjs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
@@ -8,14 +8,14 @@ import { execFile } from 'node:child_process';
 import { acquireLock, plain, readJson, same, unlinkRetry, writeJson, Store } from './control.mjs';
 import { sessionIdentity } from './transcript.mjs';
 import { CHECKOUT, diagnostic, discardUnstarted, exists, loadSetup, nodeSupported, requireHost, restoreConfig, setup, MESSAGES, MARKER, isManagedRoot, defaultRootBase, defaultRootStates } from './setup.mjs';
-import { createCredential, acquireController, CONTROLLER_ERRORS } from './controller.mjs';
+import { createCredential, acquireController, CONTROLLER_ERRORS, CREDENTIAL_UNREADABLE } from './controller.mjs';
 import { detectHost } from './host.mjs';
 import { windowsProcesses } from './live.mjs';
-import { NAME, MAX_CONNECTIONS, CONNECTION_ERRORS, readConnections, registerConnection, closeConnection, loadConnection, dropUnavailableConnections } from './connections.mjs';
+import { NAME, MAX_CONNECTIONS, CONNECTION_ERRORS, REGISTRY_BUSY, readConnections, registerConnection, closeConnection, loadConnection, dropUnavailableConnections, removedSessions } from './connections.mjs';
 import { compareVersions, isOurLauncher, prepareManagedRuntime, startCheck, UPGRADE_ERRORS, MESSAGES as UPDATE_MESSAGES } from './update.mjs';
 import { configureAssistants, claudeCommand, windowsTasks } from './clients.mjs';
 import { resumeOptions, installCoordinatorResume, autoResumeOptions, applyResumeTask, logProblem, selfTest, wakeupsOffFile, wakeupsOnFile, WAKEUPS_ON_AGAIN, WAKEUPS_FORGOTTEN } from './coordinator-resume-setup.mjs';
-import { ensureWatchSettings, validateWatchSettings } from './lane-watch.mjs';
+import { ensureWatchSettings, validateWatchSettings, WATCH_FILES } from './lane-watch.mjs';
 import { modelRolesStatus } from './model-setup.mjs';
 import { ownNode, refreshCopy } from './node-runtime.mjs';
 
@@ -72,9 +72,13 @@ const WATCH_TEXT_V1 = '\nLane watcher (zero tokens): every OMP lane started with
 // The second wording also names the ERROR line; files written with the first wording are still recognised as Setup's own.
 const WATCH_TEXT_V2 = WATCH_TEXT_V1.replace('IDLE, BUSY, RESULT and GONE lines', 'IDLE, BUSY, RESULT, GONE and ERROR lines')
   .replace('BUSY lines are informational.', 'BUSY lines are informational. An ERROR line means the watcher could not read its files: do not treat it as a result, tell the user and check that lane locally.');
-// The newest wording also names the EXPIRED line (a queued task whose time ran out): the person has to be told.
-const WATCH_TEXT = WATCH_TEXT_V2.replace('RESULT, GONE and ERROR lines', 'RESULT, GONE, ERROR and EXPIRED lines').replace('If it returns IDLE, RESULT or GONE lines', 'If it returns IDLE, RESULT, GONE or EXPIRED lines')
+// The third wording also names the EXPIRED line (a queued task whose time ran out): the person has to be told.
+const WATCH_TEXT_V3 = WATCH_TEXT_V2.replace('RESULT, GONE and ERROR lines', 'RESULT, GONE, ERROR and EXPIRED lines').replace('If it returns IDLE, RESULT or GONE lines', 'If it returns IDLE, RESULT, GONE or EXPIRED lines')
   .replace('BUSY lines are informational.', 'BUSY lines are informational. An EXPIRED line means a queued task was not started because its time ran out: tell the user and say it has to be queued again.');
+// The newest wording names every kind of line watch-lines returns.
+const WATCH_TEXT = WATCH_TEXT_V3.replace('RESULT, GONE, ERROR and EXPIRED lines', 'STOPPED, QUESTION, NOTRESPONDING, RECOVER, OWNERNEEDED, RESULT, GONE, ERROR, EXPIRED and ADVISOR lines')
+  .replace('If it returns IDLE, RESULT, GONE or EXPIRED lines', 'If it returns IDLE, STOPPED, QUESTION, NOTRESPONDING, RESULT, GONE or EXPIRED lines')
+  .replace('An ERROR line means the watcher could not read its files:', 'STOPPED, QUESTION and NOTRESPONDING lines are lanes that need a person: tell the user, and do not retry, requeue or close the lane yourself. A RECOVER line means the watcher is about to recover the lane by itself; an OWNERNEEDED line means it gave up, so tell the user. An ADVISOR line is about advisor notes or a change of advisor model; ADVISOR act=limit means notes were left unanswered, so read them before you call the lane done. An ERROR line means the watcher could not read its files or an automatic recovery did not work:');
 const WATCH_CLIENT_TEXT = {
   'claude-skill.md': '\nSchedule the shortest repeating reminder your Claude client allows, with this prompt: "Pi on the Side check: call bridge_lane_watch_lines. No lines: say nothing and stop. Lines: follow the coordinator protocol."',
   'chatgpt-custom-instructions.txt': '\nChatGPT reaches this PC only through its local desktop connection. A ChatGPT scheduled task that runs in the cloud cannot call bridge_lane_watch_lines or reach this PC; use this reminder only in a session that has the local connection open, or use the opt-in CLI resume described in the Pi on the Side docs.',
@@ -100,7 +104,7 @@ async function installCoordinatorInstructions(root, clients, wakeupsEnabled, per
   // the old interval wording (or the very first wording). Only a file that is exactly one of them is Setup's own and may be replaced
   // or removed. Any other file (the owner's, or one this does not know) is kept as it is and never blocks the upgrade.
   const everWritten = name => new Set([legacyFor(name, true), legacyFor(name, false), contentFor(name, false),
-    ...[true, false].flatMap(prior => [WATCH_TEXT, WATCH_TEXT_V2, WATCH_TEXT_V1, ''].flatMap(watch => [true, false].flatMap(oldInterval => [0, 1, 2].map(stage => contentFor(name, true, prior, watch, oldInterval, stage)))))]);
+    ...[true, false].flatMap(prior => [WATCH_TEXT, WATCH_TEXT_V3, WATCH_TEXT_V2, WATCH_TEXT_V1, ''].flatMap(watch => [true, false].flatMap(oldInterval => [0, 1, 2].map(stage => contentFor(name, true, prior, watch, oldInterval, stage)))))]);
   const files = [];
   if (clients === 'claude' || clients === 'both') files.push('claude-skill.md');
   if (clients === 'chatgpt' || clients === 'both') files.push('chatgpt-custom-instructions.txt');
@@ -412,6 +416,7 @@ async function planLauncher(folder, settings, script, root, state) {
   if (!ours(current)) fail(LAUNCHER_NOT_OURS);
   let wrote = false;
   return {
+    changedScript: !before.script.equals(next.script),
     async rewrite(backup) {
       await backup.file(`launcher-${path.basename(folder)}-launch-settings.json`, before.settings);
       await backup.file(`launcher-${path.basename(folder)}-Start-OMP.ps1`, before.script);
@@ -464,7 +469,7 @@ async function finish({ root, runtime, sessions, skipped, notBound, dropped, ret
     ...(dropped.length ? [`Removed ${dropped.length === 1 ? 'one connection' : `${dropped.length} connections`} whose saved OMP session was deleted or changed (${dropped.join(', ')}). Your saved sessions and projects were not touched.`] : []),
     ...(retired.length ? [`The list was full (${MAX_CONNECTIONS} lanes), so ${retired.length === 1 ? 'one finished lane was' : `${retired.length} finished lanes were`} taken off it (${retired.join(', ')}). Their saved sessions were not touched. Bring one back with: pots lane restore <lane-name>`] : []),
     ...(skipped.length ? [`${skipped.length === 1 ? 'One saved project was' : `${skipped.length} saved projects were`} skipped (${[...new Set(skipped.map(row => row.reason))].join('; ')}).`] : []),
-    ...(notBound ? [`${notBound} saved ${notBound === 1 ? 'project was' : 'projects were'} not connected, because ${MAX_CONNECTIONS} is the most Pi on the Side connects at once. Projects connected earlier keep their places, and the rest are taken newest first. To free a place, run pots lane close <lane-name> for a lane you no longer need, then pots install again.`] : []),
+    ...(notBound ? [`${notBound} saved ${notBound === 1 ? 'project was' : 'projects were'} not connected, because ${MAX_CONNECTIONS} is the most Pi on the Side connects at once. Projects connected earlier keep their places, and the rest are taken newest first, with lanes you took off the list last. To free a place, run pots lane close <lane-name> for a lane you no longer need, then pots install again.`] : []),
     wakeNote ? wakeNote
       : resume.task ? 'Wake-ups: a scheduled task keeps a small watchdog running. When a lane finishes and no assistant is active, it starts Claude Code or Codex on its own.'
       : coordinatorWakeups ? (resumeChosen ? `Wake-ups: no command-line program (Claude Code or Codex) is selected for wake-ups (${resume.options.cloudClients === 'none' ? 'you chose --resume-cli none and no cloud client' : 'cloud-only'}), so nothing can start an assistant on its own. To use one, see docs/coordinator-resume.md (setup-auto with --resume-cli).`
@@ -477,7 +482,7 @@ async function finish({ root, runtime, sessions, skipped, notBound, dropped, ret
     ...(backup.folder ? [`Copies of everything Setup replaced are in ${backup.folder}.`] : []),
     ...needsYou.map(item => `${item.message} ${item.fix}`)];
   return { installRoot: root, installed: runtime.created, upgraded: runtime.upgraded, upgrade, credentialCreated, host, command, wakeNote,
-    sessions, skipped, connectionsFolder, credentialFile, runtimeFolder: runtime.target,
+    sessions, skipped, notBound, connectionsFolder, credentialFile, runtimeFolder: runtime.target,
     cliLauncher: runtime.launcher, mcpLauncher: runtime.launcher,
     mcpArguments: ['mcp'], updateChannel: 'published stable and prerelease',
     clients, coordinatorWakeups, coordinatorInstructionFiles: instructionFiles,
@@ -517,7 +522,7 @@ const projectName = cwd => { const generated = path.basename(cwd).toLowerCase().
 // Used by Setup for every saved session it finds and by the assistant adapter for a session saved later. An existing
 // session keeps the choices it already has; a new one gets `options` or the defaults. `undo` collects the steps that put
 // a changed config back if a later step fails.
-async function bindSession({ root, credentialFile, connectionsFolder, executable, detect, options = {}, node, cli, undo }, selected) {
+async function bindSession({ root, credentialFile, connectionsFolder, executable, detect, options = {}, names, node, cli, undo }, selected) {
   const state = path.join(root, 'sessions', selected.sessionId), stateConfig = path.join(state, 'config.json');
   // A project folder this run creates stays complete if a later step fails (retry reuses it); only an existing one's config is put back.
   await discardUnstarted(state);
@@ -537,14 +542,15 @@ async function bindSession({ root, credentialFile, connectionsFolder, executable
   if (bound.sessionId !== selected.sessionId || !same(bound.cwd, selected.cwd) || !same(bound.sessionFile, selected.file)) fail('automatic setup records differ; inspect locally');
   const loaded = await loadSetup(state), controller = await acquireController(new Store(loaded.settings), credentialFile);
   const prior = registry.connections.find(row => row.binding.sessionId === selected.sessionId);
-  const name = options.name || prior?.name || `${projectName(selected.cwd)}-${hash(selected.sessionId).slice(0, 8)}`;
+  const kept = names?.[selected.sessionId];
+  const name = options.name || prior?.name || (NAME.test(kept ?? '') && !registry.connections.some(row => row.name === kept) ? kept : `${projectName(selected.cwd)}-${hash(selected.sessionId).slice(0, 8)}`);
   if (prior) { if (prior.name !== name || !same(prior.root, state)) fail('existing connection differs; no binding replaced'); await loadConnection(prior); }
   const added = prior ? undefined : await registerConnection(connectionsFolder, name, state);
   const launcherFolder = path.join(root, 'launchers', name), launchSettings = { node, cli, state };
   let launcherPlan;
   try { launcherPlan = await planLauncher(launcherFolder, launchSettings, LAUNCH_SCRIPT, root, state); }
   // A lane whose launcher cannot be planned must not stay on the list as a row nobody can start: take only its row off again.
-  catch (e) { if (added) await closeConnection(connectionsFolder, name).catch(() => {}); throw e; }
+  catch (e) { if (added) await closeConnection(connectionsFolder, name, { remember: false }).catch(() => {}); throw e; }
   const quote = value => "'" + value.replaceAll("'", "''") + "'";
   return { bound, launcherFolder, launcherPlan, retired: added?.retiredFinishedLanes ?? [],
     row: { name, project: selected.cwd, sessionId: selected.sessionId, stateFolder: state, created: bound.created, controller, launcher: path.join(launcherFolder, 'Start-OMP.ps1'),
@@ -564,21 +570,32 @@ async function recordedOmp(root) {
 const WHY = { ENOENT: 'its saved file or folder is gone', EEXIST: 'a file with the same name is already there', EACCES: 'Windows would not let Setup open it', EPERM: 'Windows would not let Setup open it',
   EBUSY: 'another program is using it', ENOTDIR: 'its folder is no longer a folder', EISDIR: 'a folder is where a file should be', ENOTEMPTY: 'its folder is not empty', EMFILE: 'Windows has too many files open', EROFS: 'its folder is read-only', ENOSPC: 'the disk is full', 'unexpected error': 'Setup could not read it' };
 const plainReason = text => WHY[text] ?? text;
+// The skip reasons that can pass by themselves. Any other one gives the same result on the next run, so nobody is asked to run again for it.
+const MAY_PASS = new Set([WHY.EBUSY, WHY.EMFILE, WHY.EPERM, MESSAGES.busy, MESSAGES.denied, MESSAGES.host, REGISTRY_BUSY, CREDENTIAL_UNREADABLE, 'controller write busy; offline review required if interrupted']);
 
 // At most MAX_CONNECTIONS saved sessions are connected at once (the registry limit); the newest come first.
 const newestFirst = list => [...list].sort((a, b) => b.time - a.time || a.file.localeCompare(b.file));
+// The order saved projects get a free place: newest first, but one taken off the list comes last, so the place that
+// `pots lane close` frees goes to another project and not straight back to the same one.
+async function nextInLine(connectionsFolder, list) {
+  const off = await removedSessions(connectionsFolder);
+  return newestFirst(list).sort((a, b) => off.has(a.sessionId) - off.has(b.sessionId));
+}
 
 // Installation copies an allowlisted runtime, then connects every saved OMP session it finds. It never starts OMP,
 // alters its settings or steals controller locks. An open OMP session or a running plan never blocks it: the new
 // version is only added and the pointer switched, so a running session keeps the files it already loaded.
 async function installOnce(options, deps) {
   if (options?.clients === 'muse') fail('Muse is no longer supported; choose Claude, ChatGPT, or both.');
-  const allowed = new Set(['root', 'session', 'name', 'sessionDir', 'clients', 'coordinatorWakeups', 'coordinatorResume']);
+  const allowed = new Set(['root', 'session', 'name', 'sessionDir', 'clients', 'coordinatorWakeups', 'coordinatorResume', 'saved']);
   if (!options || Object.keys(options).some(k => !allowed.has(k) ||
-      (k === 'coordinatorResume' ? false : k === 'coordinatorWakeups' ? typeof options[k] !== 'boolean' :
+      (k === 'coordinatorResume' || k === 'saved' ? false : k === 'coordinatorWakeups' ? typeof options[k] !== 'boolean' :
         typeof options[k] !== 'string' || !options[k])) ||
       (options.clients !== undefined && !['claude','chatgpt','both'].includes(options.clients)) ||
       (options.name !== undefined && !NAME.test(options.name))) fail('invalid automatic setup options');
+  // Settings kept by an earlier uninstall, which the person said to use: they are choices like any typed one, and what was typed wins. The checks below apply to both.
+  const saved = options.saved;
+  if (saved) options = { ...(['claude', 'chatgpt', 'both'].includes(saved.clients) ? { clients: saved.clients } : {}), ...(typeof saved.coordinatorWakeups === 'boolean' ? { coordinatorWakeups: saved.coordinatorWakeups } : {}), ...options };
   const clients = options.clients || 'both';
   resumeOptions(options.coordinatorResume, clients); // validates what was asked for before anything is touched
   if (!nodeSupported(deps.nodeVersion)) fail(MESSAGES.node);
@@ -633,10 +650,15 @@ async function installOnce(options, deps) {
       if (!await exists(dir)) { await fs.mkdir(dir); await permissions.protect(dir, true); }
       else { await plain(dir, true); await permissions.verify(dir, false); }
     }
+    if (saved && options.coordinatorWakeups !== false && !options.coordinatorResume) {
+      const resume = await existingResumeOptions(saved.folder, clients), handoff = at => path.join(at, 'coordinator-resume', 'handoff.md');
+      if (resume?.handoffFile && same(resume.handoffFile, handoff(saved.root))) resume.handoffFile = handoff(root);
+      if (resume) options = { ...options, coordinatorResume: resume };
+    }
     const backup = backupWriter(root, permissions, deps.now ?? Date.now);
     // All-or-nothing for what an existing install already owns: the new copy is only added and verified first, the
     // switches come last, and every owned file this run changes is put back if any later step fails.
-    const undo = []; let recordLeft = false, claudeUntracked = false, stopping = false, uncovered = false;
+    const undo = []; let recordLeft = false, stopping = false, uncovered = false;
     // Ctrl+C, a closed window or a stop request: the install stops at its next step boundary (halt), its own failure path undoes
     // everything, and then the process ends. A step that does not finish within 10 seconds is undone as it stands; the one step whose undo is
     // only known when it finishes (connecting the assistants, which can wait on a program for 30 seconds) is then named as maybe not undone.
@@ -672,10 +694,26 @@ async function installOnce(options, deps) {
     // skipped and reported, and never stops the others. Sessions already connected are always kept; new ones fill what is left.
     const registered = await exists(path.join(connectionsFolder, 'connections.json')) ? (await readConnections(connectionsFolder)).connections : [];
     const known = new Set(registered.map(row => row.binding.sessionId));
-    const fresh = newestFirst(usable.filter(row => !known.has(row.sessionId))), room = Math.max(0, MAX_CONNECTIONS - registered.length);
-    const chosen = options.session ? usable : [...usable.filter(row => known.has(row.sessionId)), ...fresh.slice(0, room)];
-    const notBound = options.session ? 0 : fresh.length - Math.min(fresh.length, room);
-    const context = { root, credentialFile, connectionsFolder, executable, detect: deps.detect, options, node: deps.nodeExecutable, cli: runtime.launcher, undo };
+    // A place belongs to one project, so a second saved copy of it takes none.
+    const fresh = await nextInLine(connectionsFolder, usable.filter(row => !known.has(row.sessionId))), waiting = [...new Set(fresh.map(row => row.sessionId))];
+    const places = new Set(waiting.splice(0, Math.max(0, MAX_CONNECTIONS - registered.length)));
+    const chosen = options.session ? usable : [...usable.filter(row => known.has(row.sessionId)), ...fresh.filter(row => places.has(row.sessionId))];
+    const notBound = options.session ? 0 : waiting.length;
+    // The saved notes and lane starter files go back first; a file this install already has is never written over.
+    let savedLeft = false;
+    if (saved) {
+      const copies = saved.files.filter(name => name === 'coordinator-resume/handoff.md' || name.startsWith('lane-starter/')), tracked = trackFiles();
+      await tracked.before(copies.map(name => path.join(root, name))); undo.push(() => tracked.restore());
+      try {
+        for (const name of copies) {
+          const directory = path.join(root, path.dirname(name)), source = path.join(saved.folder, name);
+          if (!await exists(directory)) { await fs.mkdir(directory); await permissions.protect(directory, true); } else await plain(directory, true);
+          await plain(source);
+          await fs.writeFile(path.join(root, name), await fs.readFile(source), { flag: 'wx', mode: 0o600 }).catch(error => { if (error.code !== 'EEXIST') throw error; savedLeft = true; });
+        }
+      } finally { await tracked.after(); }
+    }
+    const context = { root, credentialFile, connectionsFolder, executable, detect: deps.detect, options, names: saved?.names, node: deps.nodeExecutable, cli: runtime.launcher, undo };
     const bound = [], skipped = []; let firstError;
     for (const selected of chosen) {
       try { bound.push(await bindSession(context, selected)); }
@@ -732,7 +770,15 @@ async function installOnce(options, deps) {
     // Lane watcher step: no extra process or Startup entry. The runtime copied above contains it, and
     // `bridge start` runs it inside the launcher. Only the owner-editable defaults file is written here,
     // once; an existing (possibly edited) file is validated and kept.
-    const watchFile = await ensureWatchSettings(sessions[0].stateFolder);
+    // A file this run writes goes again if a later step fails, so a retry can still put the saved settings there.
+    const watchPath = path.join(sessions[0].stateFolder, 'control', WATCH_FILES.settings), watchTrack = trackFiles();
+    await watchTrack.before([watchPath]); undo.push(() => watchTrack.restore());
+    if (saved?.files.includes('lane-watch.json')) {
+      // A saved file that no longer passes the check is left in the saved folder, and the defaults are used.
+      try { await writeJson(watchPath, validateWatchSettings(await readJson(path.join(saved.folder, 'lane-watch.json'))), true); }
+      catch { savedLeft = true; }
+    }
+    const watchFile = await ensureWatchSettings(sessions[0].stateFolder).finally(() => watchTrack.after());
     const watchSettings = validateWatchSettings(await readJson(watchFile.file));
     await permissions.verifyTree(root);
     halt();
@@ -759,8 +805,11 @@ async function installOnce(options, deps) {
       try {
         try { await deps.registerUninstall(root, { nodeExecutable: deps.nodeExecutable, uninstallNode: systemNode, coordinatorInstructions, coordinatorResume: resume, added }); }
         catch (e) { if (!upgrading || e?.constructor !== Error || e.message !== 'uninstall refused: unverified install file') throw e; recordLeft = true; }
-        if (assistants.claudeCode && !(await trackClaudeCode(root, assistants.claudeCode.exe, claudeIntegration({ home: deps.home, env: deps.env }))).tracked) claudeUntracked = true;
-        if (assistants.owned?.length || command.sha256) await trackAssistants(root, [...(assistants.owned ?? []), ...(command.sha256 ? [{ kind: 'pots-command', file: command.file, sha256: command.sha256 }] : [])]);
+        // The settings file Claude Code really uses is recorded with its program, so uninstall edits that file even if CLAUDE_CONFIG_DIR changes later.
+        const claude = assistants.claudeCode ?? assistants.claudeLeft, claudeSettings = claudeIntegration({ home: deps.home, env: deps.env });
+        if (claude) await trackClaudeCode(root, claude.exe, claudeSettings, claude);
+        else await completeClaudeCode(root, claudeSettings);
+        if (assistants.owned?.length || command.sha256 || assistants.folders?.length) await trackAssistants(root, [...(assistants.owned ?? []), ...(command.sha256 ? [{ kind: 'pots-command', file: command.file, sha256: command.sha256 }] : [])], assistants.folders);
       } finally { await recordFile.after(); }
       await permissions.verifyTree(root);
     }
@@ -791,11 +840,22 @@ async function installOnce(options, deps) {
     if (openKept) result.summary.push(`${openKept === 1 ? 'One OMP session is' : `${openKept} OMP sessions are`} open, so ${openKept === 1 ? 'it keeps' : 'they keep'} the older choices until closed. Next: close ${openKept === 1 ? 'it' : 'them'}, then run pots install again.`);
     if (wakeProblem) { result.wakeProblem = wakeProblem; result.summary.push(wakeProblem); }
     if (olderFolder) result.olderFolder = olderFolder;
-    if (claudeUntracked) result.summary.push('Claude Code is connected, but its settings file (.claude.json) could not be read to check that entry, so pots uninstall will leave it. Next: when you uninstall, also run: claude mcp remove omp-session-bridge --scope user');
     result.summary.push(...own.notes);
     if (own.exe && priorNode && own.exe !== priorNode) result.summary.push('The Claude entry for Pi on the Side changed. Restart Claude, or switch Pi on the Side off and on in Claude, to use the new one.');
     if (recordLeft) result.summary.push('Your assistants were connected. Some old files from an earlier version could not be checked, so Setup left them as they are and the uninstall list was not updated. Details: an older install file did not match its record (uninstall refused: unverified install file).');
     result.backupFolder = backup.folder ?? null;
+    // The script Setup writes has no settings of its own, so a different one was changed by someone: say where their copy went.
+    const changed = bound.filter(item => item.launcherPlan.changedScript).length;
+    if (changed) {
+      result.launcherNote = `${changed === 1 ? 'A Start-OMP.ps1 that had been changed was replaced' : `${changed} Start-OMP.ps1 files that had been changed were replaced`}, and ${changed === 1 ? 'the old copy was' : 'the old copies were'} saved in ${backup.folder}.`;
+      result.summary.push(result.launcherNote);
+    }
+    if (saved) {
+      // Removed only now that the install worked and everything in it was put to use.
+      const gone = !savedLeft && await removeSaved(saved).then(() => true, () => false);
+      result.savedNote = gone ? 'Your saved settings were used, and their folder was removed.' : `Your saved settings were used where they could be, and the folder ${saved.folder} was kept so you can check it.`;
+      result.summary.push(result.savedNote);
+    }
     return result;
     } catch (e) {
       leftOver = await rollBack(undo);
@@ -826,7 +886,7 @@ export async function syncSessions({ connectionsFolder, credentialFile, env, hom
   if (room <= 0) return 0;
   const agentDir = env.PI_CODING_AGENT_DIR || path.join(home, '.omp/agent');
   const known = new Set(registered.map(row => row.binding.sessionId));
-  const fresh = newestFirst((await discoverSessions([path.join(absolute(agentDir), 'sessions'), path.join(absolute(agentDir), 'custom-session-files')]))
+  const fresh = await nextInLine(connectionsFolder, (await discoverSessions([path.join(absolute(agentDir), 'sessions'), path.join(absolute(agentDir), 'custom-session-files')]))
     .filter(row => !known.has(row.sessionId) && !inside(root, row.cwd)));
   if (!fresh.length) return 0;
   let executable;
@@ -918,12 +978,15 @@ export async function autoSetup(options, deps) {
 // `pots install` and its JSON output can never say different things.
 export const NOTHING_LEFT = 'Nothing else to do.';
 const USE_IT = 'Next: to let your assistant work in a project, open that project with its Pi on the Side launcher (pots install --details lists them).';
-const SKIPPED_NEXT = 'Next: run pots install again to try the skipped project. pots install --details says why it was skipped.';
 export function resultMessage(result) {
-  const todo = result.assistants.needsYou.find(row => row.action);
-  const next = todo ? `Next: ${todo.fix}` : result.skipped.length ? SKIPPED_NEXT : result.upgrade.kind === 'fresh' ? USE_IT : NOTHING_LEFT;
+  const todo = result.assistants.needsYou.find(row => row.action), skipped = result.skipped.length;
+  const retry = result.skipped.filter(row => MAY_PASS.has(row.reason)).length;
+  let next = todo ? `Next: ${todo.fix}` : retry ? `Next: run pots install again to try ${skipped === 1 ? 'the skipped project' : retry === skipped ? 'the skipped projects' : `${retry} of the skipped projects`}.`
+    : result.upgrade.kind === 'fresh' ? USE_IT : NOTHING_LEFT;
+  const many = count => count === 1 ? 'one saved project was' : `${count} saved projects were`, left = result.notBound;
+  if (!todo && (skipped || left)) next += ` pots install --details says why ${skipped ? `${many(skipped)} skipped${left ? ` and ${left} ${left === 1 ? 'was' : 'were'} not connected` : ''}` : `${many(left)} not connected`}.`;
   const off = result.coordinatorWakeups === false && result.coordinatorResume?.options?.cliClients === 'none' && !result.wakeNote;
-  return `${result.upgrade.message} ${next}${off ? ` Wake-ups are off by your choice. ${WAKEUPS_ON_AGAIN} ${WAKEUPS_FORGOTTEN}` : ''}${result.wakeNote ? ' ' + result.wakeNote : ''}${result.selfTest ? ' ' + result.selfTest.text : ''}${result.wakeProblem ? ' ' + result.wakeProblem : ''}`;
+  return `${result.upgrade.message} ${next}${result.savedNote ? ' ' + result.savedNote : ''}${result.launcherNote ? ' ' + result.launcherNote : ''}${off ? ` Wake-ups are off by your choice. ${WAKEUPS_ON_AGAIN} ${WAKEUPS_FORGOTTEN}` : ''}${result.wakeNote ? ' ' + result.wakeNote : ''}${result.selfTest ? ' ' + result.selfTest.text : ''}${result.wakeProblem ? ' ' + result.wakeProblem : ''}`;
 }
 // Technical text for the Details box, in labelled blocks. No secrets, only names and places.
 export function resultDetails(result) {

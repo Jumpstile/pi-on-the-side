@@ -159,8 +159,8 @@ test('install connects every Claude folder, upgrade ends with the app lines and 
     locate: async () => process.execPath, detect: async () => 'omp/18.8.6', startCheck: async () => {}, which: async () => null, openSessions: async () => 0, permissions, tasks: undefined, selfTest: undefined,
     ownNode: undefined, modelRoles: undefined,
     registerUninstall: (root, options) => registerInstallation(root, { ...options, registry }), claudeDataDirs: async () => [], appProcesses: async () => [],
-    uninstallDeps: { ...uninstallDefaults, platform: 'win32', registry, processes: async () => [], permissions, integration: { read: async () => null, remove: async () => {} }, audit: async () => [] },
-    stdout: text => out.push(text), stderr: text => err.push(text) };
+    uninstallDeps: { ...uninstallDefaults, platform: 'win32', registry, processes: async () => [], permissions, integration: { file: path.join(base, '.claude.json') }, audit: async () => [], tasks: { query: async () => null, remove: async () => 'absent' } },
+    interactive: () => false, stdout: text => out.push(text), stderr: text => err.push(text) };
   assert.equal(await main(['install'], deps), 0, err.join('\n'));
   const managed = path.join(base, 'OMP Session Bridge Local', 'runtime', 'current'), root = path.dirname(path.dirname(managed));
   for (const dir of [store, roaming]) assert.equal(JSON.parse(await fs.readFile(path.join(dir, 'claude_desktop_config.json'), 'utf8')).mcpServers['omp-session-bridge'].args[0], path.join(managed, 'bridge.mjs'));
@@ -179,6 +179,6 @@ test('install connects every Claude folder, upgrade ends with the app lines and 
   await fs.rm(file); await fs.rmdir(path.dirname(file)).catch(() => {});
   // Uninstall takes out the entry in every folder and nothing else.
   out.length = 0;
-  assert.equal(await main(['uninstall'], { ...deps, managed }), 0, out.join('\n') + err.join('\n'));
+  assert.equal(await main(['uninstall', '--remove-settings'], { ...deps, managed }), 0, out.join('\n') + err.join('\n'));
   for (const dir of [store, roaming]) assert.equal(await fs.readFile(path.join(dir, 'claude_desktop_config.json'), 'utf8'), json(kept));
 });

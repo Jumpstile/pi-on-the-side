@@ -45,9 +45,9 @@ async function fixture(t,host='omp/1.2.3',mode='normal',userOrder='resident-at-s
   await fs.writeFile(file,content());
   const config=path.join(base,'config.json');await writeJson(config,{sessionId,cwd,root});
   const prior=process.env.OMP_BRIDGE_CONFIG;process.env.OMP_BRIDGE_CONFIG=config;
-  const handlers=new Map(),sent=[];let timer,oldUser;
+  const handlers=new Map(),sent=[],notes=[];let timer,oldUser;
   const emit=(name,event={},context)=>handlers.get(name)?.(event,context);
-  const ctx={agent:{kind:'main'},cwd,sessionManager:manager,ui:{notify:()=>{}},isIdle:()=>true,hasPendingMessages:()=>false,
+  const ctx={agent:{kind:'main'},cwd,sessionManager:manager,ui:{notify:(...args)=>notes.push(args)},isIdle:()=>true,hasPendingMessages:()=>false,
     setInterval:f=>(timer=f,1),clearTimer:()=>{timer=undefined;}};
   createBridge(async()=>host,{beforeSubmissionFence:async text=>{
     if(mode==='old off-branch same text') {
@@ -69,13 +69,18 @@ async function fixture(t,host='omp/1.2.3',mode='normal',userOrder='resident-at-s
   }});
   await handlers.get('session_start')({},ctx);
   t.after(async()=>{await emit('session_shutdown');if(prior===undefined)delete process.env.OMP_BRIDGE_CONFIG;else process.env.OMP_BRIDGE_CONFIG=prior;await fs.rm(base,{recursive:true,force:true});});
-  const until=Date.now()+60000;
+  // OMP calls the adapter's interval every 2 s; this fake timer does not. The status write is best effort and on Windows can lose
+  // to this very poll. So once a wake has written a snapshot but no finished one follows, tick as OMP would. A startup that
+  // never wakes writes no snapshot and still fails.
+  const until=Date.now()+60000;let nextTick=Date.now()+2000,seen='none';
   for(;;) {
     try {
-      const row=JSON.parse(await fs.readFile(path.join(root,'control','dispatch-diagnostic.json'),'utf8'));
+      seen=(await fs.readFile(path.join(root,'control','dispatch-diagnostic.json'),'utf8')).trim();
+      const row=JSON.parse(seen);
       if(row.tickCount>=1&&Number.isSafeInteger(row.lastTickFinishedAt))break;
+      if(Date.now()>=nextTick){console.log('startup wake has no finished snapshot yet, ticking the timer; last snapshot: '+seen);nextTick+=2000;timer?.();}
     } catch {}
-    if(Date.now()>=until)assert.fail('startup wake did not settle');
+    if(Date.now()>=until)assert.fail('startup wake did not settle; last snapshot: '+seen+'; adapter notes: '+JSON.stringify(notes));
     await new Promise(r=>setTimeout(r,10));
   }
   const store=new Store({sessionId,cwd,root});

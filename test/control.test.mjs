@@ -14,6 +14,16 @@ const sessionId = '00000000-0000-4000-8000-000000000001';
 const now = 1800000000000;
 function value(steps = 1) { return { version: 1, id: crypto.randomUUID(), sessionId, expiresAt: now + 60000,
   steps: Array.from({ length: steps }, () => ({ prompt: 'Inspect the synthetic fixture only.', continueAfterEnd: true })) }; }
+test('a queue full of tasks that ran out of time before they started still takes a new one, and keeps a record of the one it cleared', async t => {
+  const s = await setup(t), old = [];
+  for (let i = 0; i < 128; i++) { const p = value(); await s.store.enqueue(p); old.push(p.id); }
+  await assert.rejects(s.store.enqueue(value()), /queue capacity reached/);
+  const later = new Store(s.store.config, () => now + 60000), next = { ...value(), expiresAt: now + 120000 };
+  await later.enqueue(next);
+  const kept = await later.ids(), gone = old.filter(id => !kept.includes(id));
+  assert.equal(gone.length, 1); assert.ok(kept.includes(next.id));
+  assert.equal((await later.receipt(gone[0])).reason, 'expired_before_submission');
+});
 async function setup(t, overrides = {}) {
   const base = await fs.mkdtemp(path.join(os.tmpdir(), 'omp-bridge-test-'));
   // node:test runs t.after hooks FIFO; keep one LIFO stack so every supervisor

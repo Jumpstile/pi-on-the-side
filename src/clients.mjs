@@ -155,7 +155,7 @@ async function changeFile(ctx, name, file, record, bytes, action, unchanged) {
   ctx.actions.push({ ...action, file });
 }
 
-function parseJson(bytes) {
+export function parseJson(bytes) {
   const text = bytes.toString('utf8');
   if (!Buffer.from(text, 'utf8').equals(bytes)) throw new Error('not utf-8');
   const value = JSON.parse(text.charCodeAt(0) === 0xFEFF ? text.slice(1) : text);
@@ -187,13 +187,16 @@ const failedItem = (ctx, client, what, file, left = []) => {
   ctx.needsYou.push({ client, message, fix: 'Close ' + client + ' and run pots install again. Pi on the Side itself is installed and works; only this connection is missing.', action: 'connect-again' });
 };
 
-function registered(ctx, client, status, director, file) {
+// What this run is about to write that was not there before. Only this is recorded as created, so only this can ever be deleted by uninstall.
+const createdBy = (hadFile, hadServers) => ({ ...(hadFile ? {} : { createdFile: true }), ...(hadServers ? {} : { createdServers: true }) });
+
+function registered(ctx, client, status, director, file, made) {
   const message = (status === 'configured' ? client + ' is now connected to Pi on the Side as ' + role(director) + '.'
     : status === 'updated' && ctx.releasing ? client + ' is now ' + role(director) + ', because ' + ctx.releasing + ' directs now.'
     : status === 'updated' ? 'The older Pi on the Side connection in ' + client + ' was updated to this version, and it is ' + role(director) + '.'
       : client + ' was already connected to Pi on the Side as ' + role(director) + ', so nothing was changed.')
     + (client === CD && status !== 'already-configured' ? ' Claude Desktop reads its connections when it starts, so the connection shows up the next time Claude Desktop is opened.' : '');
-  if (client === CX) ctx.owned.push({ kind: 'codex', file, sha256: crypto.createHash('sha256').update(codexBlock(ctx, director)).digest('hex') });
+  if (client === CX) ctx.owned.push({ kind: 'codex', file, sha256: crypto.createHash('sha256').update(codexBlock(ctx, director)).digest('hex'), ...made });
   item(ctx, client, 'connection', status, message, file);
 }
 
@@ -224,7 +227,7 @@ async function readClaude(file) {
   const { value } = parseJson(bytes);
   if (value.mcpServers === undefined) return { existed: true, entry: undefined };
   if (!isObject(value.mcpServers)) throw new Error('mcpServers invalid');
-  return { existed: true, entry: Object.hasOwn(value.mcpServers, SERVER_NAME) ? value.mcpServers[SERVER_NAME] : undefined };
+  return { existed: true, servers: true, entry: Object.hasOwn(value.mcpServers, SERVER_NAME) ? value.mcpServers[SERVER_NAME] : undefined };
 }
 const readClaudeEntry = async file => (await readClaude(file)).entry;
 
@@ -239,16 +242,25 @@ const removeVector = ['mcp', 'remove', SERVER_NAME, '--scope', 'user'];
 async function configureClaudeCode(ctx, exe, director) {
   const file = claudeLocations(ctx.deps).json;
   const desired = { type: 'stdio', command: ctx.options.nodeExecutable, args: launchArgs(ctx), env: environment(ctx, director) };
-  let entry, existed;
-  try { await plain(exe); ({ entry, existed } = await readClaude(file)); } catch { return unreadable(ctx, CC, 'connection', file); }
+  let entry, existed, servers;
+  try {
+    await plain(exe);
+    // Nothing is written into a settings folder reached through a link: the entry could not be read back, undone or removed.
+    if (await dirState(path.dirname(file)) === 'bad') throw new Error('linked settings folder');
+    ({ entry, existed, servers } = await readClaude(file));
+  } catch { return unreadable(ctx, CC, 'connection', file); }
+  const made = { exe, ...createdBy(existed, servers) };
+  // Claude Code makes its own folders when they are missing: noted before it runs, so they go again while empty.
+  const missing = [];
+  for (const dir of [path.dirname(file), claudeLocations(ctx.deps).folder]) if (await dirState(dir) === 'absent') missing.push({ type: 'dir', dir });
   const verdict = decide(entry, desired, ctx);
   if (verdict === 'foreign') return foreignEntry(ctx, CC, file);
-  if (verdict === 'equal') { registered(ctx, CC, 'already-configured', director, file); return { exe }; }
+  if (verdict === 'equal') { registered(ctx, CC, 'already-configured', director, file); return made; }
   let action;
   try {
     await backup(ctx, 'claude-code-connection', { file, existed, previous: verdict === 'ours' ? entry : null });
-    action = { type: 'claude', exe, previous: verdict === 'ours' ? entry : null, added: desired };
-    ctx.actions.push(action);
+    action = { type: 'claude', exe, previous: verdict === 'ours' ? entry : null, added: desired, createdFile: !existed };
+    ctx.actions.push(...missing, action);
     if (verdict === 'ours') await ctx.deps.run(exe, removeVector);
     await ctx.deps.run(exe, addVector(desired));
     if (!sameValue(await readClaudeEntry(file), desired)) throw new Error('entry not kept');
@@ -256,13 +268,25 @@ async function configureClaudeCode(ctx, exe, director) {
     // The install carries on without this connection, so whatever this attempt may have changed is put back now.
     const report = { restored: 0, left: [] };
     if (action) { ctx.actions.splice(ctx.actions.indexOf(action), 1); await undoClaude(ctx, action, report).catch(() => report.left.push('Setup could not undo its change to Claude Code settings; check that file by hand.')); }
+    // Something of Setup's may still be in that file (an older entry of ours, or one that could not be taken out), so it is recorded and uninstall looks there.
+    if (verdict === 'ours' || report.left.length) ctx.claudeLeft = { ...made, left: true };
     failedItem(ctx, CC, 'connection', file, report.left); return null;
   }
   registered(ctx, CC, verdict === 'ours' ? 'updated' : 'configured', director, file);
-  return { exe };
+  return made;
 }
 
+// Puts Claude Code's entry back, then deletes a settings file this run made when nothing is left in it.
 async function undoClaude(ctx, action, report) {
+  await undoClaudeEntry(ctx, action, report);
+  if (!action.createdFile) return;
+  const file = claudeLocations(ctx.deps).json, bytes = await readBytes(file);
+  if (bytes === null) return;
+  const { mcpServers = {}, ...rest } = parseJson(bytes).value;
+  if (!Object.keys(rest).length && isObject(mcpServers) && !Object.keys(mcpServers).length) await fs.unlink(file);
+}
+
+async function undoClaudeEntry(ctx, action, report) {
   const file = claudeLocations(ctx.deps).json;
   let current = await readClaudeEntry(file);
   if (current !== undefined && sameValue(current, action.added)) {
@@ -464,7 +488,7 @@ async function configureCodex(ctx, director, folderExists) {
     await changeFile(ctx, 'codex-connection', file, { existed: bytes !== null, previous: previousBlock }, Buffer.from(next, 'utf8'),
       { type: 'toml', existed: bytes !== null, previousBlock, wrote: desired, appended });
   } catch { return failedItem(ctx, CX, 'connection', file); }
-  registered(ctx, CX, block ? 'updated' : 'configured', director, file);
+  registered(ctx, CX, block ? 'updated' : 'configured', director, file, createdBy(bytes !== null, true));
 }
 
 // ------------------------------------------------- write access moves with the director
@@ -592,7 +616,7 @@ async function configureClaudeDesktop(ctx, director, file, index = 0) {
       { type: 'desktop', existed: current.existed, previous, added: desired },
       async () => { const now = await readBytes(file); return now === null ? current.bytes === null : current.bytes !== null && now.equals(current.bytes); });
   } catch { return failedItem(ctx, CD, 'connection', file); }
-  ctx.owned.push({ kind: 'claude-desktop', file });
+  ctx.owned.push({ kind: 'claude-desktop', file, ...createdBy(current.existed, current.value.mcpServers !== undefined) });
   registered(ctx, CD, previous ? 'updated' : 'configured', director, file);
 }
 
@@ -713,17 +737,13 @@ export async function configureAssistants(options, deps) {
 
   if (wantClaude) {
     if (present.code) claudeCode = (await guard(CC, 'connection', () => configureClaudeCode(ctx, exe, true))) ?? null;
-    else item(ctx, CC, 'connection', 'not-installed', CC + ' was not found on this computer; install it, then run pots install again to connect it.');
+    else item(ctx, CC, 'connection', 'not-installed', CC + ' was not found on this computer' + (none ? '.' : '; install it, then run pots install again to connect it.'));
     if (present.code && claudeCode === null) {
       try { const { entry } = await readClaude(claudeLocations(ctx.deps).json); ccHolds = isObject(entry) && isObject(entry.env) && entry.env.OMP_BRIDGE_CONTROLLER === ctx.options.credentialFile; }
       catch { ccUnknown = true; }
     }
     // Claude Desktop is set up after Codex below, once it is known who really holds the write access; its rows are put back here so the result reads as before.
     desktopSlot = { items: ctx.items.length, owned: ctx.owned.length, needsYou: ctx.needsYou.length };
-    if (none) {
-      ctx.needsYou.push({ client: 'Claude', message: 'Neither Claude Code nor Claude Desktop was found on this computer, so no Claude assistant was connected.',
-        fix: 'Install Claude Code or Claude Desktop, then run pots install again.', action: 'connect-again' });
-    }
     const claudeFolder = await dirState(claudeLocations(ctx.deps).folder);
     if (claudeFolder !== 'absent' || present.code) await guard(CC, 'instructions', () => configureSkill(ctx));
   }
@@ -731,12 +751,14 @@ export async function configureAssistants(options, deps) {
     if (present.codex && ccUnknown) await leaveAsIs(CX);
     else if (present.codex) await guard(CX, 'connection', () => configureCodex(ctx, claudeCode === null && !ccHolds, codexFolder === 'dir'));
     else {
-      item(ctx, CX, 'connection', 'not-installed', 'The ChatGPT desktop app (Codex) was not found on this computer; install it, then run pots install again to connect it.');
-      if (none) {
-        ctx.needsYou.push({ client: CX, message: 'The ChatGPT desktop app (Codex) was not found on this computer, so it was not connected.',
-          fix: 'Install the ChatGPT desktop app, then run pots install again.', action: 'connect-again' });
-      }
+      item(ctx, CX, 'connection', 'not-installed', 'The ChatGPT desktop app (Codex) was not found on this computer' + (none ? '.' : '; install it, then run pots install again to connect it.'));
     }
+  }
+  // With no assistant at all, one line offers every one this run could connect.
+  if (none) {
+    const names = [...(wantClaude ? ['Claude Code', 'Claude Desktop'] : []), ...(wantChat ? ['Codex', 'the ChatGPT desktop app'] : [])];
+    ctx.needsYou.push({ client: 'Pi on the Side', message: `No ${wantClaude && wantChat ? '' : wantClaude ? 'Claude ' : 'ChatGPT '}assistant was found on this computer, so none was connected.`,
+      fix: `Install ${names.slice(0, -1).join(', ')} or ${names.at(-1)} (open a desktop app once after you install it), then run pots install again.`, action: 'connect-again' });
   }
   const connected = client => ctx.items.some(row => row.client === client && row.what === 'connection' && ['configured', 'updated', 'already-configured'].includes(row.status));
   // Roles follow who is really connected, so an assistant that already has write access keeps it until another one is connected.
@@ -767,11 +789,16 @@ export async function configureAssistants(options, deps) {
   }
   ctx.releasing = null;
 
+  // The folders this run made that are there now.
+  const folders = [];
+  for (const { type, dir } of ctx.actions) if (type === 'dir' && !folders.includes(dir) && await dirState(dir) === 'dir') folders.push(dir);
   let undone = false;
   return {
+    folders,
     items: ctx.items,
     needsYou: ctx.needsYou,
     claudeCode,
+    claudeLeft: ctx.claudeLeft,
     owned: ctx.owned,
     async undo() {
       if (undone) return { restored: 0, left: [] };

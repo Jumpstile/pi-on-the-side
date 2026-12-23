@@ -537,6 +537,17 @@ test('a "continue" is queued only for a running lane with nothing queued or runn
   await s.end(); await free.end();
 });
 
+test('a task whose time ran out before it started does not stop the automatic "continue"', async t => {
+  const s = await started(t), late = crypto.randomUUID();
+  await fs.writeFile(s.f.loaded.lockFile, JSON.stringify({ version: 1, pid: process.pid }));
+  // Queued, never picked up, and now past its time. Written straight to disk: the queue refuses a time that has passed.
+  await writeJson(s.f.loaded.store.file('plans', late), { version: 1, id: late, sessionId: s.f.sessionId, expiresAt: Date.now() - 1000, steps: [{ prompt: 'work', continueAfterEnd: false }] });
+  assert.deepEqual(await s.run.recover('continue'), { ok: true });
+  assert.equal((await readJson(s.f.loaded.store.file('plans', await queuedContinue(s.f, late)))).steps[0].prompt, 'continue');
+  await fs.rm(s.f.loaded.lockFile);
+  await s.end();
+});
+
 test('a restore keeps the limits the lane was started with; limits typed with the restore replace them; a damaged record refuses', async t => {
   const f = await lane(t, { running: false }), calls = [], errors = [];
   const deps = { ...quiet, stderr: text => errors.push(text), watch: async () => ({ status: 'off', setChildPid() {}, stop: async () => {} }),

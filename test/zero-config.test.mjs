@@ -8,6 +8,7 @@ import { spawn } from 'node:child_process';
 import { autoSetup, AUTO_ERRORS, resultMessage } from '../src/autosetup.mjs';
 import { RELEASE_FILES, UPGRADE_ERRORS } from '../src/update.mjs';
 import { registerInstallation, uninstall, auditExternal } from '../src/uninstall.mjs';
+import { main } from '../src/cli.mjs';
 import { zip } from '../src/zip.mjs';
 import { loadSetup } from '../src/setup.mjs';
 
@@ -38,17 +39,18 @@ async function world(t, { codex = true, claude = true, app = codex } = {}) {
   const claudeExe = path.join(base, 'tools', 'claude.exe'); await fs.mkdir(path.dirname(claudeExe)); await fs.writeFile(claudeExe, 'fake claude');
   // The assistant's own command line, modelled on what `claude mcp add/remove --scope user` does to its settings file.
   const claudeJson = path.join(home, '.claude.json'), calls = [];
-  const runClient = async (exe, args) => {
+  const claudeCli = settings => async (exe, args) => {
     calls.push(args);
-    const doc = await json(claudeJson).catch(() => ({})); doc.mcpServers ??= {};
+    const doc = await json(settings).catch(() => ({})); doc.mcpServers ??= {};
     if (args[1] === 'add') {
       const dash = args.indexOf('--'), env = {};
       args.forEach((arg, i) => { if (arg === '--env') { const [name, ...rest] = args[i + 1].split('='); env[name] = rest.join('='); } });
       doc.mcpServers[args[dash - 1]] = { type: 'stdio', command: args[dash + 1], args: args.slice(dash + 2), env };
     } else if (args[1] === 'remove') delete doc.mcpServers[args[2]];
-    await fs.writeFile(claudeJson, JSON.stringify(doc));
+    await fs.writeFile(settings, JSON.stringify(doc));
     return { stdout: '' };
   };
+  const runClient = claudeCli(claudeJson);
   const registry = new Map();
   const register = (root, options) => registerInstallation(root, { ...options, registry: { read: async id => registry.get(id) ?? null,
     write: async (id, entry) => registry.set(id, { root: entry.InstallLocation, command: entry.UninstallString }) } });
@@ -59,7 +61,7 @@ async function world(t, { codex = true, claude = true, app = codex } = {}) {
     startCheck: async () => {}, which: async name => name === 'claude.exe' ? claudeExe : null, runClient, registerUninstall: register,
     tasks: undefined, selfTest: undefined,
     permissions: { protect: async () => {}, verify: async () => {}, verifyTree: async () => {} } };
-  const w = { base, home, root, cwd, file, sessionId, deps, calls, claudeJson, registry, codexFile: path.join(home, '.codex', 'config.toml'),
+  const w = { base, home, root, cwd, file, sessionId, deps, calls, claudeJson, claudeExe, claudeCli, registry, codexFile: path.join(home, '.codex', 'config.toml'),
     skillFile: path.join(home, '.claude', 'skills', 'pi-on-the-side', 'SKILL.md'),
     run: (options = {}, over = {}) => autoSetup({ root, name: 'lane', ...options }, { ...deps, ...over }) };
   w.managed = path.join(root, 'runtime', 'current');
@@ -86,6 +88,19 @@ async function coordinatorTools(entry) {
   const reply = out.split('\n').filter(Boolean).map(line => JSON.parse(line)).find(row => row.id === 2);
   return reply?.result?.tools?.map(tool => tool.name).sort() ?? [];
 }
+// What uninstall needs of Windows, faked. It edits the settings files the record names; `integration.file` stands in only for a 1.0.22 record, which names none.
+const removalDeps = w => ({ platform: 'win32', registry: { read: async id => w.registry.get(id) ?? null, remove: async id => w.registry.delete(id),
+  write: async (id, entry) => w.registry.set(id, { root: entry.PiOwnedRoot, command: entry.UninstallString }), list: async () => [...w.registry.values()].map(row => row.root) },
+  processes: async () => [], permissions: w.deps.permissions, recover: async root => { const target = root + '-recovered'; await fs.rename(root, target); return target; },
+  integration: { file: w.claudeJson }, audit: roots => auditExternal(roots, { home: w.home, env: w.deps.env }) });
+// A PC with all three apps: Claude Code and Codex are found as programs, Claude Desktop by its folder under %APPDATA%.
+async function allApps(w) {
+  const appdata = path.join(w.base, 'appdata'), codexExe = path.join(w.base, 'tools', 'codex.exe');
+  await fs.mkdir(path.join(appdata, 'Claude'), { recursive: true }); await fs.writeFile(codexExe, 'fake codex');
+  return { desktop: path.join(appdata, 'Claude', 'claude_desktop_config.json'),
+    over: { env: { ...w.deps.env, APPDATA: appdata }, which: async name => name === 'claude.exe' ? w.claudeExe : name === 'codex.exe' ? codexExe : null } };
+}
+const settingsText = value => JSON.stringify(value, null, 2) + '\n';
 const OLDER_DROP = ['src/lane-watch.mjs', 'src/clients.mjs'];
 async function becomeOlder(w, label) {
   const files = new Map();
@@ -190,6 +205,10 @@ test('if one assistant app cannot be connected, the install still finishes, name
   assert.ok(await exists(path.join(fresh.managed, 'bridge.mjs')), 'the bridge is installed');
   assert.match(resultMessage(first), /^Installed Pi on the Side .* Next: Close Claude Code and run pots install again\./);
   assert.ok(!/previous version/.test(resultMessage(first) + first.summary.join(' ')));
+  // Claude Code wrote its settings file before the add failed: the file it made goes again.
+  const wrote = await world(t, { codex: false }), cli = wrote.claudeCli(wrote.claudeJson);
+  await wrote.run({ clients: 'claude' }, { runClient: async (exe, args) => { await cli(exe, args); if (args[1] === 'add') throw new Error('assistant command failed'); return { stdout: '' }; } });
+  assert.equal(await exists(wrote.claudeJson), false);
 });
 
 test('running pots install again with no options keeps the earlier choices: clients, wake-ups and the resume watchdog', async t => {
@@ -212,10 +231,14 @@ test('what cannot be automated is reported with its fix: OMP models, Claude Desk
   for (const item of result.assistants.needsYou) { assert.ok(item.message.length > 20 && item.fix.length > 20, JSON.stringify(item)); assert.ok(!/\bat .*:\d+/.test(item.message)); }
   assert.deepEqual(result.modelRoles, { status: 'missing', missing: ['advisor', 'slow'] });
   assert.equal(await exists(w.claudeJson), false);
-  // No assistant app installed at all: each missing app says what to install, and running pots install again connects it.
+  // No assistant at all: the printed sentence offers every one that can be connected, and running pots install again connects it.
   const none = await world(t, { codex: false, claude: false });
   const bare = await none.run({ clients: 'both' }, { which: async () => null });
-  assert.deepEqual(bare.assistants.needsYou.map(item => item.action).sort(), ['connect-again', 'connect-again']);
+  assert.deepEqual(bare.assistants.needsYou.map(item => item.action), ['connect-again']);
+  const offer = 'Install Claude Code, Claude Desktop, Codex or the ChatGPT desktop app (open a desktop app once after you install it), then run pots install again.';
+  assert.ok(resultMessage(bare).includes(`Next: ${offer}`), resultMessage(bare));
+  assert.ok(bare.summary.includes(`No assistant was found on this computer, so none was connected. ${offer}`), bare.summary.join('\n'));
+  assert.ok(!bare.summary.some(line => /install it, then run pots install again/.test(line)), bare.summary.join('\n'));
   assert.ok(bare.assistants.items.every(item => item.status === 'not-installed'));
   assert.deepEqual(bare.modelRoles, { status: 'unchecked', missing: [] });
 });
@@ -225,29 +248,19 @@ test('uninstall takes back only what the installer set up in the assistant apps 
   await fs.writeFile(w.codexFile, 'model = "x"\n\n[mcp_servers.other]\ncommand = "other"\n');
   await w.run();
   const doc = await json(w.claudeJson); doc.mcpServers.other = { type: 'stdio', command: 'other' }; await fs.writeFile(w.claudeJson, JSON.stringify(doc));
-  let removed = 0;
-  const integration = { read: async () => (await json(w.claudeJson)).mcpServers?.[NODE_SERVER] ?? null,
-    remove: async () => { removed++; const d = await json(w.claudeJson); delete d.mcpServers[NODE_SERVER]; await fs.writeFile(w.claudeJson, JSON.stringify(d)); } };
-  const deps = { platform: 'win32', registry: { read: async id => w.registry.get(id) ?? null, remove: async id => w.registry.delete(id), list: async () => [...w.registry.values()].map(row => row.root) },
-    processes: async () => [], permissions: w.deps.permissions, recover: async root => { const target = root + '-recovered'; await fs.rename(root, target); return target; }, integration, audit: async () => [] };
-  const result = await uninstall(w.root, { confirmOffline: true }, deps);
+  const result = await uninstall(w.root, { confirmOffline: true }, removalDeps(w));
   assert.equal(result.status, 'uninstalled', JSON.stringify(result));
-  assert.equal(removed, 1);
   const toml = await read(w.codexFile).then(String);
   assert.equal(toml, 'model = "x"\n\n[mcp_servers.other]\ncommand = "other"\n', 'only the installer block was removed, byte for byte');
   assert.equal(await exists(w.skillFile), false);
-  assert.deepEqual(Object.keys((await json(w.claudeJson)).mcpServers), ['other']);
+  assert.equal(await read(w.claudeJson).then(String), JSON.stringify({ mcpServers: { other: { type: 'stdio', command: 'other' } } }), 'only our entry was cut out of Claude Code\'s settings');
 });
 
 test('uninstall removes an install whose wake-ups were switched off by the person (the stored choice is not an unknown file)', async t => {
   const w = await world(t);
   await w.run({ coordinatorWakeups: false });
   assert.equal(await exists(path.join(w.root, 'coordinator-resume', 'control', 'wakeups-off')), true);
-  const integration = { read: async () => (await json(w.claudeJson)).mcpServers?.[NODE_SERVER] ?? null,
-    remove: async () => { const d = await json(w.claudeJson); delete d.mcpServers[NODE_SERVER]; await fs.writeFile(w.claudeJson, JSON.stringify(d)); } };
-  const deps = { platform: 'win32', registry: { read: async id => w.registry.get(id) ?? null, remove: async id => w.registry.delete(id), list: async () => [...w.registry.values()].map(row => row.root) },
-    processes: async () => [], permissions: w.deps.permissions, recover: async root => { const target = root + '-recovered'; await fs.rename(root, target); return target; }, integration, audit: async () => [] };
-  const result = await uninstall(w.root, { confirmOffline: true }, deps);
+  const result = await uninstall(w.root, { confirmOffline: true }, removalDeps(w));
   assert.equal(result.status, 'uninstalled', JSON.stringify(result));
 });
 
@@ -260,11 +273,7 @@ test('uninstall removes an install after wake-ups were switched off and on again
   await w.run({ coordinatorWakeups: false });
   await fs.writeFile(lock, 'open'); await w.run({ coordinatorWakeups: true }); await fs.unlink(lock); // the on-choice waits for the open session
   assert.equal(await exists(path.join(control, 'wakeups-on')), true);
-  const integration = { read: async () => (await json(w.claudeJson)).mcpServers?.[NODE_SERVER] ?? null,
-    remove: async () => { const d = await json(w.claudeJson); delete d.mcpServers[NODE_SERVER]; await fs.writeFile(w.claudeJson, JSON.stringify(d)); } };
-  const deps = { platform: 'win32', registry: { read: async id => w.registry.get(id) ?? null, remove: async id => w.registry.delete(id), list: async () => [...w.registry.values()].map(row => row.root) },
-    processes: async () => [], permissions: w.deps.permissions, recover: async root => { const target = root + '-recovered'; await fs.rename(root, target); return target; }, integration, audit: async () => [] };
-  const result = await uninstall(w.root, { confirmOffline: true }, deps);
+  const result = await uninstall(w.root, { confirmOffline: true }, removalDeps(w));
   assert.equal(result.status, 'uninstalled', JSON.stringify(result));
 });
 
@@ -273,25 +282,22 @@ test('uninstall is not blocked by the empty coordinator-resume folder an undone 
   await w.run({ coordinatorWakeups: false });
   const folder = path.join(w.root, 'coordinator-resume');
   await fs.rm(path.join(folder, 'control', 'wakeups-off')); await fs.rm(path.join(folder, 'ownership.json')); // what the undo of a failed run puts back
-  const integration = { read: async () => (await json(w.claudeJson)).mcpServers?.[NODE_SERVER] ?? null,
-    remove: async () => { const d = await json(w.claudeJson); delete d.mcpServers[NODE_SERVER]; await fs.writeFile(w.claudeJson, JSON.stringify(d)); } };
-  const deps = { platform: 'win32', registry: { read: async id => w.registry.get(id) ?? null, remove: async id => w.registry.delete(id), list: async () => [...w.registry.values()].map(row => row.root) },
-    processes: async () => [], permissions: w.deps.permissions, recover: async root => { const target = root + '-recovered'; await fs.rename(root, target); return target; }, integration, audit: async () => [] };
-  assert.equal((await uninstall(w.root, { confirmOffline: true }, deps)).status, 'uninstalled');
+  assert.equal((await uninstall(w.root, { confirmOffline: true }, removalDeps(w))).status, 'uninstalled');
 });
 
-test('uninstall leaves the Codex block alone when the user added something inside it, and says so', async t => {
+test('uninstall stops when the person added something inside the Codex block: nothing is removed and the file is named', async t => {
   const w = await world(t);
   await w.run();
   const edited = (await read(w.codexFile)).toString().replace('default_tools_approval_mode', 'USER_ADDED = "keep me"\ndefault_tools_approval_mode');
   await fs.writeFile(w.codexFile, edited);
-  const deps = { platform: 'win32', registry: { read: async id => w.registry.get(id) ?? null, remove: async id => w.registry.delete(id), list: async () => [...w.registry.values()].map(row => row.root) },
-    processes: async () => [], permissions: w.deps.permissions, recover: async root => { const target = root + '-recovered'; await fs.rename(root, target); return target; },
-    integration: { read: async () => (await json(w.claudeJson)).mcpServers?.[NODE_SERVER] ?? null, remove: async () => { const d = await json(w.claudeJson); delete d.mcpServers[NODE_SERVER]; await fs.writeFile(w.claudeJson, JSON.stringify(d)); } }, audit: async () => [] };
-  const result = await uninstall(w.root, { confirmOffline: true }, deps);
-  assert.equal(result.status, 'uninstalled', JSON.stringify(result));
+  const claude = await read(w.claudeJson), skill = await read(w.skillFile);
+  const result = await uninstall(w.root, { confirmOffline: true }, removalDeps(w));
+  assert.equal(result.status, 'blocked', JSON.stringify(result));
+  assert.equal(result.installations[0].reason, 'host-registration-changed');
+  assert.ok(result.installations[0].note.includes(w.codexFile), result.installations[0].note);
   assert.equal((await read(w.codexFile)).toString(), edited, 'the edited block is byte for byte as the user left it');
-  assert.ok(JSON.stringify(result).includes('config.toml'), 'the kept file is reported');
+  assert.deepEqual([await read(w.claudeJson), await read(w.skillFile)], [claude, skill]);
+  assert.ok(await exists(path.join(w.root, 'uninstall-record.json')));
 });
 
 test('a failure late in the run also puts back the owned files changed earlier in it: settings, coordinator text and the resume watchdog', async t => {
@@ -333,10 +339,7 @@ test('choosing fewer assistants on a later run does not make the uninstaller for
   assert.match(await read(w.codexFile).then(String), /\[mcp_servers\.omp-session-bridge\]/, 'the earlier Codex block is still there and still tracked');
   // The whole lifecycle: uninstall still removes the earlier Codex block and keeps what the user added.
   await fs.appendFile(w.codexFile, '\n[mcp_servers.other]\ncommand = "other"\n');
-  const deps = { platform: 'win32', registry: { read: async id => w.registry.get(id) ?? null, remove: async id => w.registry.delete(id), list: async () => [...w.registry.values()].map(row => row.root) },
-    processes: async () => [], permissions: w.deps.permissions, recover: async root => { const target = root + '-recovered'; await fs.rename(root, target); return target; },
-    integration: { read: async () => (await json(w.claudeJson)).mcpServers?.[NODE_SERVER] ?? null, remove: async () => { const d = await json(w.claudeJson); delete d.mcpServers[NODE_SERVER]; await fs.writeFile(w.claudeJson, JSON.stringify(d)); } }, audit: async () => [] };
-  assert.equal((await uninstall(w.root, { confirmOffline: true }, deps)).status, 'uninstalled');
+  assert.equal((await uninstall(w.root, { confirmOffline: true }, removalDeps(w))).status, 'uninstalled');
   const after = await read(w.codexFile).then(String);
   assert.ok(!after.includes('omp-session-bridge'), 'the earlier Codex block was removed');
   assert.match(after, /\[mcp_servers\.other\]/, 'the user table survived');
@@ -354,12 +357,10 @@ test('choosing another client on a later run moves the write credential, tells t
   assert.match(await read(w.codexFile).then(String), /OMP_BRIDGE_CONTROLLER/, 'the ChatGPT desktop app / Codex directs now');
   assert.ok(result.summary.some(line => /Claude Code is now an assistant that can send and cancel tasks, because ChatGPT desktop app \(Codex\) directs now/.test(line)));
   assert.ok(result.backupFolder && (await json(path.join(result.backupFolder, 'claude-code-connection.json'))).previous.env.OMP_BRIDGE_CONTROLLER === credential, 'the earlier entry was kept');
-  const deps = { platform: 'win32', registry: { read: async id => w.registry.get(id) ?? null, remove: async id => w.registry.delete(id), list: async () => [...w.registry.values()].map(row => row.root) },
-    processes: async () => [], permissions: w.deps.permissions, recover: async root => { const target = root + '-recovered'; await fs.rename(root, target); return target; },
-    integration: { read: async () => (await json(w.claudeJson)).mcpServers?.[NODE_SERVER] ?? null, remove: async () => { const d = await json(w.claudeJson); delete d.mcpServers[NODE_SERVER]; await fs.writeFile(w.claudeJson, JSON.stringify(d)); } }, audit: async () => [] };
-  assert.equal((await uninstall(w.root, { confirmOffline: true }, deps)).status, 'uninstalled');
-  assert.equal((await json(w.claudeJson)).mcpServers?.[NODE_SERVER], undefined, 'the changed Claude Code registration was still recognised as ours');
-  assert.ok(!(await read(w.codexFile).then(String)).includes('omp-session-bridge'));
+  assert.equal((await uninstall(w.root, { confirmOffline: true }, removalDeps(w))).status, 'uninstalled');
+  // Setup made both files, so they go once nothing else is in them: the changed Claude Code registration was still recognised as ours.
+  assert.equal(await exists(w.claudeJson), false);
+  assert.equal(await exists(w.codexFile), false);
 });
 
 test('a model check that could not run is reported, not treated as fine', async t => {
@@ -397,10 +398,6 @@ async function deepHash(dir) {
   }
   return sha(Buffer.from(rows.sort().join('\n')));
 }
-const removalDeps = w => ({ platform: 'win32', registry: { read: async id => w.registry.get(id) ?? null, remove: async id => w.registry.delete(id), list: async () => [...w.registry.values()].map(row => row.root) },
-  processes: async () => [], permissions: w.deps.permissions, recover: async root => { const target = root + '-recovered'; await fs.rename(root, target); return target; },
-  integration: { read: async () => (await json(w.claudeJson)).mcpServers?.[NODE_SERVER] ?? null, remove: async () => { const d = await json(w.claudeJson); delete d.mcpServers[NODE_SERVER]; await fs.writeFile(w.claudeJson, JSON.stringify(d)); } },
-  audit: roots => auditExternal(roots, { home: w.home, env: w.deps.env }) });
 const OLDER_MESSAGE = (older, chosen) => `Found a folder that Setup did not make (${older}). It was left alone. Pi on the Side is using a new folder: ${chosen}.`;
 
 test('default folder missing: Setup creates it under its plain name', async t => {
@@ -622,7 +619,7 @@ test('the ChatGPT paste step follows the ChatGPT desktop app itself: not Claude 
   assert.ok(pasteStep(appOnly), 'the app is installed but has not made its Codex folder yet: the paste step is still there');
 });
 
-test('a wake-up file the person changed and Setup no longer writes is named in the install result, and uninstall stops for it (default and purge) until the person moves it', async t => {
+test('a wake-up file the person changed and Setup no longer writes is named in the install result, and uninstall stops for it (default and remove) until the person moves it', async t => {
   const w = await world(t), handoffFile = path.join(w.base, 'handoff.md');
   await w.run({ coordinatorResume: { cliClients: 'claude', cloudClients: 'chatgpt', handoffFile } });
   const note = path.join(w.root, 'coordinator-resume', 'chatgpt-cloud-task.txt');
@@ -630,10 +627,8 @@ test('a wake-up file the person changed and Setup no longer writes is named in t
   const again = await w.run({ coordinatorResume: { cliClients: 'claude', cloudClients: 'none', handoffFile } });
   assert.equal(await fs.readFile(note, 'utf8'), 'my own account note', 'the changed file is kept');
   assert.ok(again.summary.some(line => line.includes(note) && /you changed them after Setup wrote them/.test(line) && /pots uninstall will stop and leave them where they are/.test(line)), again.summary.join('\n'));
-  const deps = { platform: 'win32', registry: { read: async id => w.registry.get(id) ?? null, remove: async id => w.registry.delete(id), list: async () => [...w.registry.values()].map(row => row.root) },
-    processes: async () => [], permissions: w.deps.permissions, recover: async root => { const target = root + '-recovered'; await fs.rename(root, target); return target; },
-    integration: { read: async () => (await json(w.claudeJson)).mcpServers?.[NODE_SERVER] ?? null, remove: async () => { const d = await json(w.claudeJson); delete d.mcpServers[NODE_SERVER]; await fs.writeFile(w.claudeJson, JSON.stringify(d)); } }, audit: async () => [] };
-  for (const options of [{ confirmOffline: true }, { confirmOffline: true, purge: true, confirmPurge: true }]) {
+  const deps = removalDeps(w);
+  for (const options of [{ confirmOffline: true }, { confirmOffline: true, settings: 'remove' }]) {
     const blocked = await uninstall(w.root, options, deps);
     assert.equal(blocked.status, 'blocked', JSON.stringify(blocked));
     assert.deepEqual([blocked.installations[0].reason, blocked.installations[0].items], ['unverified-files', ['coordinator-resume/chatgpt-cloud-task.txt']]);
@@ -644,4 +639,162 @@ test('a wake-up file the person changed and Setup no longer writes is named in t
   const result = await uninstall(w.root, { confirmOffline: true }, deps);
   assert.equal(result.status, 'uninstalled', JSON.stringify(result));
   assert.equal(await fs.readFile(mine, 'utf8'), 'my own account note', 'the file the person moved is untouched');
+});
+
+// What install writes into the assistants' settings files it takes out again, and what it made is gone once nothing else is in it.
+test('a PC with no assistant settings files gets them from install and loses them again at uninstall, also after a second install; what the person added stays', async t => {
+  const w = await world(t, { codex: false, claude: false }), apps = await allApps(w);
+  await w.run({}, apps.over); await w.run({}, apps.over);
+  const files = [w.claudeJson, apps.desktop, w.codexFile];
+  for (const file of files) assert.ok(await exists(file), file);
+  assert.equal((await uninstall(w.root, { confirmOffline: true }, removalDeps(w))).status, 'uninstalled');
+  for (const file of [...files, path.join(w.home, '.claude'), path.join(w.home, '.codex')]) assert.equal(await exists(file), false, file + ' is gone');
+  assert.ok(await exists(path.dirname(apps.desktop)), 'the Claude Desktop folder that was there before stays');
+
+  // The person added a server of their own to each file: only our part goes.
+  const kept = await world(t, { codex: false, claude: false }), more = await allApps(kept);
+  await kept.run({}, more.over);
+  const other = { command: 'other' };
+  const add = async (file, text) => { const doc = await json(file); doc.mcpServers.other = other; await fs.writeFile(file, text(doc)); };
+  await add(kept.claudeJson, JSON.stringify); await add(more.desktop, settingsText);
+  await fs.appendFile(kept.codexFile, '\n[mcp_servers.other]\ncommand = "other"\n');
+  assert.equal((await uninstall(kept.root, { confirmOffline: true }, removalDeps(kept))).status, 'uninstalled');
+  assert.equal(await fs.readFile(kept.claudeJson, 'utf8'), JSON.stringify({ mcpServers: { other } }));
+  assert.equal(await fs.readFile(more.desktop, 'utf8'), settingsText({ mcpServers: { other } }));
+  assert.equal(await fs.readFile(kept.codexFile, 'utf8'), '\n[mcp_servers.other]\ncommand = "other"\n');
+
+  // The person took our entry out by hand: the empty files install made still go.
+  const emptied = await world(t, { codex: false, claude: false }), third = await allApps(emptied);
+  await emptied.run({}, third.over);
+  await fs.writeFile(emptied.claudeJson, '{"mcpServers":{}}'); await fs.writeFile(third.desktop, settingsText({ mcpServers: {} })); await fs.writeFile(emptied.codexFile, '');
+  assert.equal((await uninstall(emptied.root, { confirmOffline: true }, removalDeps(emptied))).status, 'uninstalled');
+  for (const file of [emptied.claudeJson, third.desktop, emptied.codexFile]) assert.equal(await exists(file), false, file);
+});
+
+test('settings files that had no mcpServers before get only what Setup added taken out again: the rest is byte for byte', async t => {
+  const w = await world(t), apps = await allApps(w);
+  await fs.writeFile(w.claudeJson, '{"theme":"dark"}'); await fs.writeFile(apps.desktop, settingsText({ theme: 'dark' }));
+  await w.run({}, apps.over);
+  assert.equal((await uninstall(w.root, { confirmOffline: true }, removalDeps(w))).status, 'uninstalled');
+  assert.equal(await fs.readFile(w.claudeJson, 'utf8'), '{"theme":"dark"}');
+  assert.equal(await fs.readFile(apps.desktop, 'utf8'), settingsText({ theme: 'dark' }));
+});
+
+test('a late failure puts the deleted settings files back byte for byte and keeps no copy of the settings; a file somebody wrote meanwhile is not written over and is named', async t => {
+  const w = await world(t, { codex: false, claude: false }), apps = await allApps(w), shim = path.join(w.base, 'Microsoft', 'WindowsApps', 'pots.cmd');
+  await fs.mkdir(path.dirname(shim), { recursive: true });
+  await w.run({}, apps.over);
+  assert.ok(await exists(shim));
+  const files = [w.claudeJson, apps.desktop, w.skillFile, w.codexFile], before = await Promise.all(files.map(read));
+  // The pots command is removed last: a folder put in its place after the checks makes exactly that step fail, after every settings file is done.
+  const tasks = { query: async () => null, remove: async () => { await fs.rm(shim); await fs.mkdir(shim); return 'absent'; } };
+  const late = (await uninstall(w.root, { confirmOffline: true, settings: 'keep' }, { ...removalDeps(w), tasks })).installations[0];
+  assert.deepEqual([late.status, late.reason], ['incomplete', 'removal-failed'], late.note);
+  assert.match(late.note, /Nothing was removed and everything is as it was\./);
+  assert.deepEqual(await Promise.all(files.map(read)), before);
+  assert.ok(await exists(path.join(w.root, 'uninstall-record.json')));
+  assert.deepEqual((await fs.readdir(w.base)).filter(name => name.startsWith('Pi on the Side')), [], 'the saved copy is gone again');
+
+  // Something else writes Codex's file while the uninstall runs, and a later step fails.
+  await fs.rmdir(shim);
+  const meddling = { query: async () => null, remove: async () => { await fs.writeFile(w.codexFile, 'written by somebody else\n'); throw new Error('refused'); } };
+  const stuck = (await uninstall(w.root, { confirmOffline: true }, { ...removalDeps(w), tasks: meddling })).installations[0];
+  assert.deepEqual([stuck.status, stuck.reason], ['incomplete', 'rollback-failed']);
+  assert.ok(stuck.note.includes(`could not put back: ${w.codexFile}`), stuck.note);
+  assert.equal(await fs.readFile(w.codexFile, 'utf8'), 'written by somebody else\n');
+  assert.deepEqual(await Promise.all(files.slice(0, 3).map(read)), before.slice(0, 3));
+});
+
+test('an upgrade over a 1.0.22 record writes in the settings file and claims nothing as made: uninstall removes our entries and keeps the files', async t => {
+  // The upgrade finds Claude Code or not, and 1.0.22 recorded it or not (it did not when it could not read the file back).
+  for (const [found, recorded] of [[true, true], [false, true], [false, false]]) {
+    const w = await world(t, { codex: false, claude: false }), apps = await allApps(w);
+    await w.run({}, apps.over);
+    // The record as 1.0.22 wrote it: Claude Code's program only, no settings file and nothing marked as created.
+    const file = path.join(w.root, 'uninstall-record.json'), old = await json(file);
+    if (recorded) old.claudeCode = { exe: w.claudeExe }; else delete old.claudeCode;
+    old.assistants = old.assistants.map(({ createdFile, createdServers, ...row }) => row);
+    delete old.createdDirs;
+    await fs.writeFile(file, JSON.stringify(old));
+    const which = found ? apps.over.which : async name => name === 'claude.exe' ? null : apps.over.which(name);
+    await w.run({}, { ...apps.over, which });
+    const record = await json(file), label = `found ${found}, recorded ${recorded}`;
+    assert.deepEqual([record.claudeCode.file, record.claudeCode.command], [w.claudeJson, process.execPath], label);
+    assert.ok(!/createdFile|createdServers/.test(JSON.stringify(record)), label);
+    // integration.file points nowhere: the file written into the record is what gets edited.
+    const removed = await uninstall(w.root, { confirmOffline: true }, { ...removalDeps(w), integration: { file: path.join(w.base, 'elsewhere.json') } });
+    assert.equal(removed.status, 'uninstalled', label);
+    assert.equal(await fs.readFile(w.claudeJson, 'utf8'), '{"mcpServers":{}}', label);
+    assert.equal(await fs.readFile(apps.desktop, 'utf8'), settingsText({ mcpServers: {} }), label);
+    assert.equal(await fs.readFile(w.codexFile, 'utf8'), '', label);
+  }
+});
+
+test('another CLAUDE_CONFIG_DIR and CODEX_HOME on a second install: pots status names each assistant once, and uninstall cleans every file', async t => {
+  const w = await world(t);
+  const homes = await Promise.all(['a', 'b'].map(async name => {
+    const claude = path.join(w.base, 'claude-' + name), codex = path.join(w.base, 'codex-' + name);
+    await fs.mkdir(claude); await fs.mkdir(codex);
+    return { settings: path.join(claude, '.claude.json'), toml: path.join(codex, 'config.toml'), env: { ...w.deps.env, CLAUDE_CONFIG_DIR: claude, CODEX_HOME: codex } };
+  }));
+  for (const one of homes) await w.run({}, { env: one.env, runClient: w.claudeCli(one.settings) });
+  for (const one of homes) assert.ok(await exists(one.settings) && await exists(one.toml));
+  const said = [], out = text => said.push(text);
+  await main(['status'], { platform: 'win32', home: w.home, env: homes[1].env, managed: w.managed, openSessions: async () => 0, tasks: undefined, appProcesses: async () => [], claudeDataDirs: async () => [], stdout: out, stderr: out });
+  const listed = said.join('\n').match(/Assistants set up: ([^.]*)\./);
+  assert.deepEqual(listed?.[1].split(', ').sort(), ['Claude Code', 'Claude skill', 'Codex'], said.join('\n'));
+  // Uninstall reads neither variable: the record names the files.
+  assert.equal((await uninstall(w.root, { confirmOffline: true }, removalDeps(w))).status, 'uninstalled');
+  for (const one of homes) for (const file of [one.settings, one.toml]) assert.equal(await exists(file), false, file);
+});
+
+test('Claude Code\'s settings file is recorded also when it cannot be read back or could not be undone, and one with a byte-order mark is cleaned', async t => {
+  const recorded = async w => (await json(path.join(w.root, 'uninstall-record.json'))).claudeCode?.file;
+  const elsewhere = w => ({ ...removalDeps(w), integration: { file: path.join(w.base, 'elsewhere.json') } });
+  // The connection worked, but the file is half written by the time Setup records it.
+  const w = await world(t, { codex: false }); let good;
+  await w.run({}, { registerUninstall: async (root, options) => { await w.deps.registerUninstall(root, options); good = await fs.readFile(w.claudeJson); await fs.writeFile(w.claudeJson, '{"half'); } });
+  assert.equal(await recorded(w), w.claudeJson);
+  assert.equal((await uninstall(w.root, { confirmOffline: true }, elsewhere(w))).installations[0].reason, 'settings-unusable', 'uninstall looks there');
+  await fs.writeFile(w.claudeJson, good);
+  assert.equal((await uninstall(w.root, { confirmOffline: true }, elsewhere(w))).status, 'uninstalled');
+  assert.equal(await exists(w.claudeJson), false);
+
+  // The connection failed and could not be undone: something of ours may be in the file.
+  const left = await world(t, { codex: false }), cli = left.claudeCli(left.claudeJson); let added;
+  await left.run({}, { runClient: async (exe, args) => { if (args[1] !== 'add') return cli(exe, args); added = [exe, args]; await fs.writeFile(left.claudeJson, '{"half'); return { stdout: '' }; } });
+  assert.equal(await recorded(left), left.claudeJson);
+  // Claude Code finishes its write: our entry is there after all, and uninstall takes it out.
+  await fs.rm(left.claudeJson); await cli(...added);
+  assert.equal((await uninstall(left.root, { confirmOffline: true }, elsewhere(left))).status, 'uninstalled');
+  assert.equal(await exists(left.claudeJson), false);
+
+  const marked = await world(t, { codex: false }), text = '{"mcpServers":{"other":{"type":"stdio","command":"other"}}}';
+  await fs.writeFile(marked.claudeJson, text);
+  await marked.run({}, { registerUninstall: async (root, options) => { await marked.deps.registerUninstall(root, options); await fs.writeFile(marked.claudeJson, '\uFEFF' + await fs.readFile(marked.claudeJson, 'utf8')); } });
+  assert.equal(await recorded(marked), marked.claudeJson);
+  assert.equal((await uninstall(marked.root, { confirmOffline: true }, elsewhere(marked))).status, 'uninstalled');
+  assert.equal(await fs.readFile(marked.claudeJson, 'utf8'), '\uFEFF' + text);
+});
+
+test('a Claude settings folder reached through a link gets nothing written into it', async t => {
+  const w = await world(t, { claude: false }), target = path.join(w.base, 'elsewhere'), linked = path.join(w.base, 'linked-claude');
+  await fs.mkdir(target); await fs.symlink(target, linked, 'junction');
+  const result = await w.run({}, { env: { ...w.deps.env, CLAUDE_CONFIG_DIR: linked }, runClient: w.claudeCli(path.join(linked, '.claude.json')) });
+  assert.equal(result.assistants.items.find(item => item.client === 'Claude Code' && item.what === 'connection').status, 'needs-you');
+  assert.equal(w.calls.length, 0);
+  assert.deepEqual(await fs.readdir(target), []);
+  assert.equal((await json(path.join(w.root, 'uninstall-record.json'))).claudeCode, undefined);
+});
+
+test('folders Setup made for an assistant stay when something else is in them, and a link put in their place stays', async t => {
+  const w = await world(t, { codex: false, claude: false }), apps = await allApps(w);
+  await w.run({}, apps.over);
+  const claude = path.join(w.home, '.claude'), codex = path.join(w.home, '.codex'), elsewhere = path.join(w.base, 'elsewhere');
+  await fs.writeFile(path.join(claude, 'settings.json'), '{}');
+  // The person moved the Codex folder away and left a link where it was.
+  await fs.rm(codex, { recursive: true }); await fs.mkdir(elsewhere); await fs.symlink(elsewhere, codex, 'junction');
+  assert.equal((await uninstall(w.root, { confirmOffline: true }, removalDeps(w))).status, 'uninstalled');
+  assert.deepEqual(await fs.readdir(claude), ['settings.json']);
+  assert.ok((await fs.lstat(codex)).isSymbolicLink());
 });
