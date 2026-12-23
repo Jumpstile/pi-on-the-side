@@ -517,7 +517,20 @@ async function runtimeManifest(root,scan){const owned=new Map();
   for(const [name,digest] of rows){if(typeof name!=='string'||!softwareName(name)||!/^([0-9a-f]{64})$/.test(digest))throw Error('uninstall refused: invalid release ownership');owned.set(dir+'/'+name,digest);}
  }
  return owned;}
+// `pots lane new` and the assistant adapter write a lane's launcher without touching the uninstall list (only `pots install` records launchers), so an
+// unlisted launcher file is Setup's own when its bytes are what Setup writes for this install: the one script, or settings that name this install's program and a session folder.
+export const LAUNCH_SCRIPT="$ErrorActionPreference='Stop'\n$s=Get-Content -LiteralPath (Join-Path $PSScriptRoot 'launch-settings.json') -Raw | ConvertFrom-Json\nif((Read-Host 'Close any OMP instance using this saved session, then type START') -cne 'START'){return}\n& $s.node $s.cli start $s.state --confirm-offline\nif($LASTEXITCODE -ne 0){throw 'Bound OMP launch refused; inspect local status and offline recovery'}\n";
+const launcherFile=/^launchers\/[a-z][a-z0-9-]{0,63}\/(Start-OMP\.ps1|launch-settings\.json)$/;
+function writtenLauncher(root,p,bytes){
+ if(p.endsWith('.ps1'))return bytes.equals(Buffer.from(LAUNCH_SCRIPT));
+ try{
+  const text=bytes.toString('utf8'),v=JSON.parse(text),inside=(file,pattern)=>path.isAbsolute(file)&&pattern.test(path.relative(root,file).split(path.sep).join('/'));
+  return text===JSON.stringify(v)+'\n'&&Object.keys(v).join()==='node,cli,state'&&path.basename(v.node).toLowerCase()==='node.exe'&&
+   inside(v.cli,/^runtime\/(current|managed-[0-9a-f-]+)\/bridge\.mjs$/)&&inside(v.state,new RegExp(`^sessions/${uuid}$`));
+ }catch{return false;}
+}
 async function qualifiedSoftware(root,record,scan){const allowed=new Map(Object.entries(record.software));
+ for(const f of scan.files)if(!allowed.has(f.path)&&launcherFile.test(f.path)&&writtenLauncher(record.root,f.path,await fs.readFile(path.join(root,f.path))))allowed.set(f.path,f.sha256);
  // Updates retain immutable version folders. Verify each complete release
  // manifest rather than trusting new files simply because they sit in runtime.
  for(const [p,digest] of await runtimeManifest(root,scan))allowed.set(p,digest);
@@ -525,8 +538,6 @@ async function qualifiedSoftware(root,record,scan){const allowed=new Map(Object.
  for(const f of scan.files.filter(f=>/^runtime\/(?:managed-[0-9a-f-]+|current)\/current\.json$/.test(f.path))){const pointer=await json(path.join(root,f.path));if(typeof pointer.current!=='string'||!allowed.has(path.posix.join(path.posix.dirname(f.path),'versions',pointer.current,'release.json')))throw Error(BROKEN_RUNTIME);allowed.set(f.path,f.sha256);}
  return allowed;
 }
-// An earlier Setup wrote a lane's launch-settings.json first and Start-OMP.ps1 second; a cut-off between the two leaves the first alone. It is Setup's own only while it has the exact shape Setup writes and points inside this install folder.
-async function loneSettings(scan,root,p){const m=/^(launchers\/[a-z][a-z0-9-]{0,63})\/launch-settings\.json$/.exec(p);if(!m||scan.files.some(f=>f.path===m[1]+'/Start-OMP.ps1'))return false;try{const v=JSON.parse(await fs.readFile(path.join(root,p),'utf8'));return Boolean(v)&&typeof v==='object'&&!Array.isArray(v)&&Object.keys(v).sort().join()==='cli,node,state'&&Object.values(v).every(x=>typeof x==='string')&&[v.cli,v.state].every(x=>path.isAbsolute(x)&&path.resolve(x).toLowerCase().startsWith(root.toLowerCase()+path.sep));}catch{return false;}}
 async function previewUninstall(root,deps=uninstallDefaults){
  if(deps.platform!=='win32')throw Error('uninstall requires Windows');if(typeof root!=='string'||!path.isAbsolute(root)||root!==path.resolve(root)||root===path.parse(root).root)throw Error('uninstall refused: invalid installation root');if(await absent(root)){const id=installationId(root),entry=await deps.registry.read(id);/* The folder is gone but Windows still lists it: that one entry is removed only when it names this very folder and the uninstall command Setup wrote for it; any other entry is never touched. The folder is compared without letter case, as everywhere else. */if(entry&&!(typeof entry.root==='string'&&same(entry.root,root)&&typeof entry.command==='string'&&entry.command.toLowerCase().endsWith(` "${path.join(root,HELPER)}" "${root}" --all --ui`.toLowerCase())))return {status:'blocked',reason:'foreign-registry-entry',root};return {status:'already-absent',root,id,files:[],dirs:[],orphan:Boolean(entry)};}await rootPath(root);
  const ownerRoot=deps.recoveryOrigin??root;const marker=await json(path.join(root,'local-setup.json')),record=await readRecord(root);if(JSON.stringify(marker)!==JSON.stringify(MARKER)||record.version!==1||record.type!=='pi-on-the-side-uninstall'||typeof record.root!=='string'||!same(record.root,ownerRoot)||record.id!==installationId(ownerRoot)||!record.software||Object.entries(record.software).some(([p,h])=>!safeRelative(p)||!softwareLocation(p)||!/^([0-9a-f]{64})$/.test(h)))throw Error('uninstall refused: installation ownership missing');
@@ -535,7 +546,7 @@ async function previewUninstall(root,deps=uninstallDefaults){
  try{await planSettings(root,record,Array.isArray(record.assistants)?record.assistants:[],deps);}catch(e){if(e.changed)return {status:'blocked',reason:'host-registration-changed',root,note:`${changedText(e.file,e.label,e.differs)} Nothing was removed. ${changedNext(e)}`};}
  const scan=await inventory(root),software=await qualifiedSoftware(root,record,scan),unknown=[],busy=[];if(await nodeCopies(root)===null)unknown.push(NODE_DIR+'/');
  // A file that is not recorded as Setup's own (including a wake-up file the person changed or made) is never moved or purged: it stops the removal and is named under --details.
- for(const f of scan.files){if(f.path.endsWith('.lock')){if(!await isStaleLock(path.join(root,f.path)))busy.push(f.path);continue;}if(f.path===RECORD||f.path==='local-setup.json'||dataPattern.test(f.path))continue;if(software.get(f.path)!==f.sha256&&!(deps.leftovers&&changeable(f.path))&&!(deps.edited&&editedProgram(software,f.path))&&!await loneSettings(scan,root,f.path))unknown.push(f.path);}
+ for(const f of scan.files){if(f.path.endsWith('.lock')){if(!await isStaleLock(path.join(root,f.path)))busy.push(f.path);continue;}if(f.path===RECORD||f.path==='local-setup.json'||dataPattern.test(f.path))continue; if(software.get(f.path)!==f.sha256&&!(deps.leftovers&&changeable(f.path))&&!(deps.edited&&editedProgram(software,f.path)))unknown.push(f.path);}
  // Unknown empty directories also matter: never recursively remove them on the
  // assumption that their parents belong to the product.
  for(const dir of scan.dirs){if(!scan.files.some(f=>f.path.startsWith(dir+'/'))&&!emptyDirs.test(dir)&&!lockPattern.test(dir))unknown.push(dir+'/');}
@@ -667,10 +678,16 @@ export const personalDeps=({env=process.env,home=os.homedir()}={})=>({credential
 const changeable=p=>resumeLocation(p)||/^coordinator-instructions\/(claude-skill\.md|chatgpt-custom-instructions\.txt)$/.test(p)||/^launchers\/[a-z][a-z0-9-]{0,63}\/Start-OMP\.ps1$/.test(p);
 // Any other file Setup made (by its record or a release list) is a program file: with other contents it stops the removal until the person says to remove it.
 const editedProgram=(software,p)=>!changeable(p)&&(software.has(p)||HELPER_FILES.includes(p));
-// What the blocked preview says when every file that stops it is one Setup made.
+// How many files and folders stop a removal, and which. `max` keeps the Settings > Apps window readable; the command it then names lists every one.
+function unknownNote(root,unknown,max=Infinity){
+ const folders=unknown.filter(p=>p.endsWith('/')).length,count=[[unknown.length-folders,'file'],[folders,'folder']].filter(([n])=>n).map(([n,word])=>`${n} ${word}${n===1?'':'s'}`).join(' and ');
+ const more=unknown.length>max?`, and ${unknown.length-max} more (to see every name, run pots uninstall --all --confirm-offline --keep-settings in PowerShell; nothing is removed while they are there)`:'';
+ return `The install folder (${root}) has ${count} that Pi on the Side cannot confirm it wrote, so nothing was removed: ${unknown.slice(0,max).join(', ')}${more}. Next: move ${unknown.length===1?'it':'them'} out of the install folder, then run pots uninstall again.`;
+}
+// What the blocked preview says: when every file that stops it is one Setup made, the two ways to go on.
 function changedNote(root,software,unknown){
  const mine=unknown.filter(changeable),programs=unknown.filter(p=>editedProgram(software,p));
- if(mine.length+programs.length!==unknown.length)return {};
+ if(mine.length+programs.length!==unknown.length)return {note:unknownNote(root,unknown)};
  const next=[mine.length&&'--keep-changed-files to keep copies of the files you changed, or --remove-changed-files to delete them',programs.length&&'--remove-edited to remove the changed program files (a copy of each is saved first)'].filter(Boolean).join(', and ');
  return {note:`These files are not what Pi on the Side wrote (${unknown.join(', ')} in ${root}), so nothing was removed. Next: run pots uninstall again and answer yes when it asks, or add ${next}.`};
 }
@@ -964,10 +981,11 @@ const uiYes=async question=>await psRun("Add-Type -AssemblyName System.Windows.F
 async function uiConfirm(question){return psRun("$ErrorActionPreference='Stop';Add-Type -AssemblyName System.Windows.Forms;$n=[Environment]::NewLine;$m=$env:PI_UNINSTALL_QUESTION+$n+$n+'YES: keep the settings.'+$n+'NO: remove everything.'+$n+'CANCEL: change nothing.';$a=[Windows.Forms.MessageBox]::Show($m,'Pi on the Side uninstall',[Windows.Forms.MessageBoxButtons]::YesNoCancel,[Windows.Forms.MessageBoxIcon]::Warning,[Windows.Forms.MessageBoxDefaultButton]::Button3);if($a -eq 'Yes'){'keep'}elseif($a -eq 'No'){'remove'}else{'cancel'}",{PI_UNINSTALL_QUESTION:question},300000);}
 const uiShow=text=>psRun("Add-Type -AssemblyName System.Windows.Forms;[void][Windows.Forms.MessageBox]::Show($env:PI_UNINSTALL_RESULT,'Pi on the Side uninstall')",{PI_UNINSTALL_RESULT:text},300000);
 // The window says it in sentences; the full record goes to the console only.
-function uiSentence(result,choice){
+export function uiSentence(result,choice){
  const parts=result.installations??[],failed=parts.filter(part=>!['uninstalled','ready','already-absent'].includes(part.status)),why=failed.find(part=>part.reason!=='purge-not-finished')??failed[0]??result;
  if(result.status==='uninstalled')return `Pi on the Side was removed.\n${uninstallNotes(result,choice)}`;
- return (why.note??`Pi on the Side was not removed completely. Next: open PowerShell and run pots uninstall --details to see why.`)+(result.extras?`\n${uninstallNotes(result,choice)}`:'');
+ const note=why.reason==='unverified-files'&&why.items.length>20?unknownNote(why.root,why.items,20):why.note;
+ return (note??`Pi on the Side was not removed completely. Next: open PowerShell and run pots uninstall --details to see why.`)+(result.extras?`\n${uninstallNotes(result,choice)}`:'');
 }
 if(process.argv[1]&&path.resolve(process.argv[1])===fileURLToPath(import.meta.url)){
  try {

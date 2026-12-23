@@ -86,9 +86,9 @@ The result lists what was removed, what was kept because you chose to, and what 
 
 ### What stops an uninstall
 
-Uninstall checks its private ownership record, the installed files, locks, running programs and the entries it made in your assistants' settings before it removes anything. It stops, and `pots uninstall --details` tells you why, in cases like these:
+Uninstall checks its private ownership record, the installed files, locks, running programs and the entries it made in your assistants' settings before it removes anything. It stops, and `pots uninstall` says why (add `--details` for the reason code), in cases like these:
 
-- The install folder, or a recovery copy of it, holds a file that Setup did not make: move it out, then uninstall again. Files of Setup's that you edited, such as `Start-OMP.ps1`, are asked about instead, and files that Pi on the Side expects to change, such as your handoff notes and logs, are fine.
+- The install folder, or a recovery copy of it, holds a file that Pi on the Side cannot confirm it wrote: the message counts and names the files. Move them out, then uninstall again. Files of Setup's that you edited, such as `Start-OMP.ps1`, are asked about instead, and files that Pi on the Side expects to change, such as your handoff notes and logs, are fine.
 - A program file of Setup's, or an entry Pi on the Side added to an assistant settings file, was changed and you have not said to remove it. The message says which file and what differs. One exception: a Claude Desktop entry that you edited but that still points into this install does not stop uninstall; it is removed, and no copy is saved.
 - A changed entry points into another Pi on the Side install that Windows lists, or is written so that it cannot be taken out safely. Neither is offered for removal; the message says what to do.
 - An assistant settings file cannot be read or edited. The message names it.

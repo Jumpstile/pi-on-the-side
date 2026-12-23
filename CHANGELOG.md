@@ -2,6 +2,7 @@
 
 ## 1.0.23
 
+- Fixed: `pots uninstall` no longer refuses because of launcher files that Pi on the Side wrote but left off its uninstall list (for a project added by `pots lane new` or by your assistant), and when other files do stop it, it now names them.
 - Fixed: in a session whose history OMP had compacted, a finished task could not be matched at its end when a very long reply was the last one before OMP went on by itself.
 - Fixed: with OpenAI reasoning models, a finished task whose history OMP had compacted during the task could be shown as `last plan failed (message not confirmed in transcript)`, because OMP keeps a reply's thinking signature in memory but not in the session file.
 - Fixed: more ways a finished task in a compacted session could be refused: OMP paused with tool results after its last reply; it compacted the history during such a pause and kept the paused reply; it wrote an advisor note or the session's name while the bridge was checking; it compacted again after the final reply; the final reply was over 500,000 characters; or an older message with a pasted image or very long text was stored differently on disk.

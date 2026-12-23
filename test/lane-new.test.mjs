@@ -61,6 +61,17 @@ async function world(t) {
   return w;
 }
 
+test('pots uninstall removes an install that holds the launcher of a lane made with lane new, also after the lane is closed and its folder is gone', async t => {
+  const w = await world(t);
+  assert.equal((await w.run(['smoke', '--task', w.task, '--folder', w.lanes])).code, 0, w.err.join('\n'));
+  assert.equal(await main(['lane', 'close', 'smoke'], { ...w.deps, managed: w.managed }), 0, w.err.join('\n'));
+  await fs.rm(path.join(w.lanes, 'smoke'), { recursive: true, force: true });
+  await fs.access(path.join(w.root, 'launchers', 'smoke', 'Start-OMP.ps1'));
+  w.out.length = 0;
+  assert.equal(await main(['uninstall', '--remove-settings'], { ...w.deps, managed: w.managed, interactive: () => false }), 0, w.out.join('\n'));
+  await assert.rejects(fs.access(w.root), { code: 'ENOENT' });
+});
+
 test('--dry-run prints the plan and writes nothing: no folder, no settings file, no model call', async t => {
   const w = await world(t), before = [await w.tree(w.base), await w.registryBytes()];
   const shown = await w.run(['docs-fix', '--task', w.task, '--folder', w.lanes, '--dry-run']);

@@ -1,4 +1,4 @@
-import {windowsPermissions,registerInstallation,trackClaudeCode,completeClaudeCode,claudeIntegration,trackAssistants,windowsRegistry,uninstallDefaults,removeSaved,REVIEW,HELPER_FILES} from './uninstall.mjs';
+import {windowsPermissions,registerInstallation,trackClaudeCode,completeClaudeCode,claudeIntegration,trackAssistants,windowsRegistry,uninstallDefaults,removeSaved,REVIEW,HELPER_FILES,LAUNCH_SCRIPT} from './uninstall.mjs';
 export {windowsPermissions} from './uninstall.mjs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
@@ -515,7 +515,6 @@ async function installCommand(deps, launcher) {
   return { file, created: true, onPath, sha256: hash(Buffer.from(text)) };
 }
 
-const LAUNCH_SCRIPT = "$ErrorActionPreference='Stop'\n$s=Get-Content -LiteralPath (Join-Path $PSScriptRoot 'launch-settings.json') -Raw | ConvertFrom-Json\nif((Read-Host 'Close any OMP instance using this saved session, then type START') -cne 'START'){return}\n& $s.node $s.cli start $s.state --confirm-offline\nif($LASTEXITCODE -ne 0){throw 'Bound OMP launch refused; inspect local status and offline recovery'}\n";
 const projectName = cwd => { const generated = path.basename(cwd).toLowerCase().replace(/[^a-z0-9-]/g, '-').replace(/^-+|-+$/g, '').slice(0, 20) || 'session'; return /^[a-z]/.test(generated) ? generated : 's-' + generated.slice(0, 18); };
 
 // Binds ONE saved session: its own state folder (plans, queue, receipts, controller record), a registry entry and a launcher.

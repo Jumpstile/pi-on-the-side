@@ -780,7 +780,7 @@ test('pots uninstall that is blocked says what happened and the one next step in
   await fs.writeFile(path.join(root, 'my-notes.txt'), 'mine');
   const blocked = await w.pots(['uninstall', '--remove-settings']);
   assert.equal(blocked.code, 1);
-  assert.match(blocked.out, /^Pi on the Side was not removed\. The install folder has a file that Pi on the Side did not make.* Next: move your own files out of the install folder/);
+  assert.match(blocked.out, /^Pi on the Side was not removed\. The install folder \(.+\) has 1 file that Pi on the Side cannot confirm it wrote, so nothing was removed: my-notes\.txt\. Next: move it out of the install folder, then run pots uninstall again\.$/);
   assert.ok(!/unverified-files|\(blocked\)/.test(blocked.out), blocked.out);
   assert.match((await w.pots(['uninstall', '--details', '--remove-settings'])).out, /\nDetails: unverified-files \(my-notes\.txt\)$/);
   assert.equal(await fs.readFile(path.join(root, 'my-notes.txt'), 'utf8'), 'mine');

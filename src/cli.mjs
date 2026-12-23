@@ -287,10 +287,9 @@ async function doctor(deps) {
   if (!result.pass) await logProblem(root, result.text, deps.now);
   return result.pass && !problem ? 0 : 1;
 }
-// One plain sentence and one next step for every reason uninstall can stop. The raw reason and the items only appear with --details.
+// One plain sentence and one next step for every reason uninstall can stop. The raw reason only appears with --details. Files that stop it are named by the result's own note.
 const WHY = {
   'host-registration-changed': 'A Pi on the Side entry in one of your assistant settings files was changed after Setup made it, so it was left alone and nothing was removed. Next: delete the "omp-session-bridge" entry from that file yourself (keep the rest of the file), then run pots uninstall again.',
-  'unverified-files': 'The install folder has a file that Pi on the Side did not make, so nothing was removed. Next: move your own files out of the install folder (pots uninstall --details lists them), then run pots uninstall again.',
   'unresolved-external-copies': 'Another copy of Pi on the Side was found outside the install folder. Next: remove that copy the way you installed it, then run pots uninstall again.',
   'unverified-recovery-containers': 'The recovery folder next to the install holds something Pi on the Side did not make. Next: look at it (pots uninstall --details names it), keep what you need, then run pots uninstall again.',
   'registry-remains': 'Windows still lists Pi on the Side under Installed apps. Next: run pots uninstall again; if it comes back, remove the entry in Settings > Apps.',

@@ -6,7 +6,7 @@ import os from 'node:os';
 import crypto from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
-import { installationId, registerInstallation, uninstall, uninstallDefaults, claudeIntegration, uiPreview, uninstallNotes, askExtras, REVIEW } from '../src/uninstall.mjs';
+import { installationId, registerInstallation, uninstall, uninstallDefaults, claudeIntegration, uiPreview, uiSentence, uninstallNotes, askExtras, REVIEW, LAUNCH_SCRIPT } from '../src/uninstall.mjs';
 import { UPGRADE_ERRORS } from '../src/update.mjs';
 import { removedLine } from '../src/advisor-roster.mjs';
 import { main } from '../src/cli.mjs';
@@ -987,8 +987,66 @@ test('pots uninstall --all blocked by one install says why, not what another ins
   await fs.writeFile(path.join(g.root, 'owner-note.txt'), 'mine');
   const result = await cli(f, ['uninstall', '--all', '--confirm-offline', '--remove-settings']);
   assert.equal(result.code, 1);
-  assert.match(result.out, /a file that Pi on the Side did not make/);
+  assert.match(result.out, /has 1 file that Pi on the Side cannot confirm it wrote, so nothing was removed: owner-note\.txt\./);
   assert.doesNotMatch(result.out, /The files are in/);
+});
+
+// The two launcher files of a lane that no `pots install` listed (`pots lane new`, the assistant adapter).
+const laneFiles = async (f, lane, { cli = 'current', script = LAUNCH_SCRIPT, settings = own => JSON.stringify(own) + '\n' } = {}) => {
+  const folder = path.join(f.root, 'launchers', lane);
+  await fs.mkdir(folder, { recursive: true });
+  await fs.writeFile(path.join(folder, 'Start-OMP.ps1'), script);
+  await fs.writeFile(path.join(folder, 'launch-settings.json'), settings({ node: path.join(f.base, 'system', 'node.exe'), cli: path.join(f.root, 'runtime', cli, 'bridge.mjs'), state: path.join(f.root, 'sessions', sessionId) }));
+};
+
+test('launcher files Setup wrote but never listed are removed without being called changed, and an install lists them', async t => {
+  const f = await fixture(t), asked = [];
+  await laneFiles(f, 'lane-new'); await laneFiles(f, 'lane-old', { cli: 'managed-0a1b-2c' });
+  assert.deepEqual(await askExtras([f.root], {}, f.deps, async question => { asked.push(question); return true; }), {});
+  assert.deepEqual(asked, []);
+  assert.equal((await uninstall(f.root, { settings: 'remove', confirmOffline: true }, f.deps)).status, 'uninstalled');
+  assert.equal(await exists(f.root), false);
+  const g = await fixture(t), node = path.join(g.base, 'node.exe');
+  await laneFiles(g, 'lane-new'); await fs.writeFile(node, 'synthetic node executable');
+  await registerInstallation(g.root, { nodeExecutable: node, registry: g.deps.registry });
+  const listed = Object.keys(JSON.parse(await fs.readFile(path.join(g.root, 'uninstall-record.json'), 'utf8')).software);
+  assert.ok(listed.includes('launchers/lane-new/Start-OMP.ps1') && listed.includes('launchers/lane-new/launch-settings.json'), listed.join());
+});
+
+test('a launcher file a person changed, or a listed one that changed, still stops uninstall and is counted and named', async t => {
+  const changes = [
+    { script: LAUNCH_SCRIPT + 'Write-Host mine\n' },
+    { settings: own => JSON.stringify(own) + ' \n' },
+    { settings: own => JSON.stringify({ ...own, node: path.join(path.dirname(own.node), 'other.exe') }) + '\n' },
+    { settings: own => JSON.stringify({ ...own, cli: path.join(os.tmpdir(), 'runtime', 'current', 'bridge.mjs') }) + '\n' },
+    { settings: own => JSON.stringify({ ...own, state: path.join(own.state, 'elsewhere') }) + '\n' },
+    { settings: own => JSON.stringify({ ...own, note: 'mine' }) + '\n' },
+  ];
+  for (const change of changes) {
+    const f = await fixture(t), name = 'launchers/lane/' + (change.script ? 'Start-OMP.ps1' : 'launch-settings.json');
+    await laneFiles(f, 'lane', change);
+    const result = await uninstall(f.root, { settings: 'remove', confirmOffline: true }, f.deps), part = result.installations[0];
+    assert.deepEqual([result.status, part.items], ['blocked', [name]]);
+    // A changed script is one the person can have removed for them; a settings file of another shape is not theirs to guess about.
+    assert.ok(part.note.includes(change.script ? `These files are not what Pi on the Side wrote (${name} in ${f.root})`
+      : `has 1 file that Pi on the Side cannot confirm it wrote, so nothing was removed: ${name}.`), part.note);
+    assert.equal(await exists(path.join(f.root, name)), true);
+  }
+  const f = await fixture(t);
+  await laneFiles(f, 'lane');
+  await writeRecord(f, { software: { ...f.record.software, 'launchers/lane/launch-settings.json': hash('what Setup listed') } });
+  assert.deepEqual((await uninstall(f.root, {}, f.deps)).installations[0].items, ['launchers/lane/launch-settings.json']);
+});
+
+test('the Settings > Apps window counts everything that stops it, names the first twenty and says how to see the rest', async t => {
+  const f = await fixture(t);
+  for (let i = 10; i < 33; i++) await fs.writeFile(path.join(f.root, `note-${i}.txt`), 'mine');
+  await fs.mkdir(path.join(f.root, 'holiday photos'));
+  const blocked = await uninstall(f.root, {}, f.deps), text = uiSentence(blocked), names = /note-\d+\.txt|holiday photos\//g;
+  assert.match(text, /has 23 files and 1 folder that Pi on the Side cannot confirm it wrote/);
+  assert.equal(text.match(names).length, 20);
+  assert.match(text, /, and 4 more \(to see every name, run pots uninstall --all --confirm-offline --keep-settings in PowerShell/);
+  assert.equal(blocked.installations[0].note.match(names).length, 24);
 });
 
 test('a file that cannot be removed is named for what it is', async t => {
