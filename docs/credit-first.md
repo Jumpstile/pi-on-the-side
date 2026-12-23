@@ -40,6 +40,10 @@ Pi on the Side reads and saves the key with Windows PowerShell 5.1, the `powersh
 
 Your key is kept in the Windows credential store, under the name `OMP-Anthropic-API` and the user `api`. Pi on the Side never prints it and never writes it to a file, a log, a command line or your shell history. While you type it in `pots credit setup`, it does not pass through Pi on the Side's own program at all: Windows PowerShell asks for it, saves it and reads it back. When a lane starts on the credit, the key is set in that lane's window environment (together with the `api` profile), so the programs in that window, including OMP and anything the lane runs, can read it. That is why the lane's rules tell it never to print or save environment variables. Never paste a key into a chat, and never ask an assistant to run setup for you: type `pots credit setup` yourself in PowerShell.
 
+## Uninstall
+
+`pots uninstall` asks before it deletes your saved key. If OMP made the `api` profile's folder while `pots credit setup` ran there, uninstall also offers to delete that folder, unless it already holds sessions.
+
 ## Files
 
 - `<install folder>\lane-starter\credit.json`: the setting (see above).

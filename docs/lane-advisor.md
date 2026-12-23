@@ -1,12 +1,12 @@
 # Lane state and the advisor model
 
-This page explains one thing: how `pots lane state` shows which model your lane's advisor really used, and whether its notes were answered. It is for anyone who starts lanes and wants to know whether the advisor they set up is the one that is working. To start a lane with an advisor, see [Starting a lane](lane-starter.md).
+This page explains one thing: how `pots lane state` shows which models your lane's advisor really used, and whether its notes were answered. It is for anyone who starts lanes and wants to know whether the advisor they set up is the one that is working. To start a lane with an advisor, see [Starting a lane](lane-starter.md).
 
 ## What it is
 
 An OMP lane can have an advisor. The advisor is a second model that watches each turn and writes notes into the lane's session. OMP saves what the advisor says in a file next to the lane's session. Each advisor answer records the model that gave it.
 
-`pots lane state` reads the newest of those answers and adds the model to the end of the lane's line. For a lane started with `pots lane new` it also says whether the notes that came after the lane finished were answered. It does not call any model, and it changes nothing. From the advisor's answer it reads only the role, the provider, the model and the time, plus whether the answer failed and its error text, which it uses only to recognize a usage limit.
+`pots lane state` reads those answers and adds every model that answered in the whole lane, from its first task on, to the end of the lane's line, each once, in the order first used. It looks at all the advisor's records of the session, so an advisor that answered first and another that answered later both show. For a lane started with `pots lane new` it also says whether the notes that came after the lane finished were answered. It does not call any model, and it changes nothing. From the advisor's answer it reads only the role, the provider, the model and the time, plus whether the answer failed and its error text, which it uses only to recognize a usage limit.
 
 Why this helps: the model in your settings and the model that answers can differ. One real cause: the model you chose hit its provider's usage limit, so OMP used the model in its own fallback list. Another: a named advisor in OMP's `WATCHDOG.yml` file with its own `model:` line wins over the `advisor` role in `config.yml`. (This comes from reading how OMP 19.4.9 is built and from the saved advisor records on one PC. It is not yet confirmed by a test run, so check it on your own setup.) The line from `pots lane state` shows what really happened.
 
@@ -62,12 +62,15 @@ The advisor words, exactly:
 | You see | It means |
 | --- | --- |
 | `advisor off` | The lane was started with the advisor off. |
-| `advisor off was chosen, but OMP's advisor still answered (<model>)` | The lane was started with the advisor off, but OMP did not stay off: the session holds a note or a record from the advisor written after your task was sent. Pi on the Side only asks OMP to turn it off; it cannot make it. The short call that creates the session is not counted. |
+| `advisor off was chosen, but OMP's advisor still answered (<model>)` | The lane was started with the advisor off, but OMP did not stay off: the session holds a note or a record from the advisor for your work. Pi on the Side only asks OMP to turn it off; it cannot make it. The short call that creates the session is not counted. |
 | `advisor: no notes yet` | The lane was started with `pots lane new` and the advisor has not written anything yet. |
 | `advisor <model>` | This model answered. You chose it, or chose nothing. |
+| `advisor <model> and <model>` | More than one model answered in the lane, in the order first used. A later task or follow-up does not drop one that answered earlier. A model whose attempts only failed is not named. |
 | `advisor <model> (you chose <other>; OMP used another model)` | A different model answered than the one you chose. Pi on the Side does not say why. The line ends with `Next: run pots doctor --fix-advisor to see why.` |
+| `advisor <model> and <other> (you chose <other>; OMP also used another model)` | The model you chose answered, and so did another one. This can be normal, so there is no `Next:` advice. |
 | `advisor <model> (you chose <other>; its usage limit was reached, so OMP used another model)` | The model you chose answered with a usage-limit error in OMP's advisor record, and OMP used another model. Nothing in OMP's settings needs fixing. The line ends with `Next: wait for the limit to reset, or start a new lane with another advisor (pots lane new --advisor <model>).` |
-| `advisor "<name>"` | Only the advisor's display name is known, taken from its note, because the advisor's own record could not be read. |
+| `(the list may be incomplete)` | A record of the advisor is longer than 16 MB and could not be read in full, or one record could not be read. More models may have answered than are named. With `advisor off was chosen`, the same words stand inside its brackets. |
+| `advisor "<name>"` | Only the advisor's display name is known, taken from its note, because no model could be read from the advisor's own records. |
 | `, waiting for its notes` | The lane finished less than 3 minutes ago and no note came after it yet. |
 | `, no note after the finish` | The lane finished more than 3 minutes ago and no note came. |
 | `, 1 note(s) not answered yet` | The lane finished and the advisor added notes after it. ` - follow-ups used 1 of 2` is added once a follow-up was sent. |
@@ -115,7 +118,7 @@ To make the change:
 
 What it does, and nothing more:
 
-- It saves a copy of the file next to it, named `WATCHDOG.yml.pots-backup-<date and time>`. That copy is never deleted by Pi on the Side, also not by `pots uninstall`.
+- It saves a copy of the file next to it, named `WATCHDOG.yml.pots-backup-<date and time>`. Pi on the Side never deletes that copy on its own; `pots uninstall` asks first, and offers to put the removed line back.
 - It removes the whole `model:` line, including a comment written on that same line. The advisor keeps its name, its notes record and every other setting. Line endings and every other comment stay as they are.
 - It reads the file again just before it replaces it. If anyone changed the file since it was first read, it changes nothing and leaves both your version and the saved copy alone; run the command again. A very small gap remains between that last look and the replacement, so this is not a promise that saving the file at that exact moment is safe: do not edit `WATCHDOG.yml` while the command runs.
 - It reads the file back to check the change.
@@ -131,11 +134,11 @@ The preview (with or without `--dry-run`) is allowed inside a lane, because it w
 ## When something is off or missing
 
 - **Advisor off:** the line says `advisor off` for a lane started with `--no-advisor`, unless the session shows that OMP's advisor answered anyway; then it says so (see the table above). For any other lane, the `advisor ...` part is left out when there is no advisor record.
-- **Advisor on another model:** the line shows the model that answered and says `OMP used another model` when you chose a different one. A fallback shows up as the fallback model. When OMP's advisor record shows that the model you chose failed with a usage limit, the line says so (`its usage limit was reached`). For any other reason it does not say why. See "The advisor is not the model I chose" below.
-- **Advisor changed while the lane runs:** the lane's watch log gets one `ADVISOR act=changed from=... to=...` line (with `why=usage_limit` when the advisor record shows the old model ended with its usage limit), written when the lane's watcher first sees the new model answer (it looks every 30 seconds). It works for every lane that runs under Pi on the Side's own `start` or `pots lane restore`, also when no advisor was chosen, so `pots lane state` alone cannot say why the advisor changed. See [Lane watch](lane-watch.md).
+- **Advisor on another model:** the line shows the models that answered and says `OMP used another model` (or `OMP also used another model`, when yours answered too) when one differs from the one you chose. A fallback shows up as the fallback model. When OMP's advisor record shows that the model you chose failed with a usage limit, the line says so (`its usage limit was reached`). For any other reason it does not say why. See "The advisor is not the model I chose" below.
+- **Advisor changed while the lane runs:** the lane's watch log gets one `ADVISOR act=changed from=... to=...` line (with `why=usage_limit` when the advisor record shows the old model ended with its usage limit; it follows only the newest record), written when the lane's watcher first sees the new model answer (it looks every 30 seconds). It works for every lane that runs under Pi on the Side's own `start` or `pots lane restore`, also when no advisor was chosen, so `pots lane state` alone cannot say why the advisor changed. See [Lane watch](lane-watch.md).
 - **No network:** `pots lane state` works without a network. It only reads files on your PC. It never talks to a model.
-- **Lane not idle:** the line still shows. The state part says what the lane is doing (for example `busy`). The advisor part shows the last answer saved so far, and no follow-up is sent while the lane is working.
-- **Record cannot be read:** if the advisor file is damaged, locked, or too odd to read, the model part falls back to the advisor's name from its note, or is left out. The lane's other facts still show.
+- **Lane not idle:** the line still shows. The state part says what the lane is doing (for example `busy`). The advisor part shows the answers saved so far, and no follow-up is sent while the lane is working.
+- **Record cannot be read:** if an advisor file is damaged, locked, or too odd to read, the line names the models from the other files and says the list may be incomplete. With no model at all, it falls back to the advisor's name from its note, or is left out. The lane's other facts still show.
 - **Lane has no saved session:** there is no advisor part.
 - **OMP's list of models cannot be read:** this concerns starting a lane, not this command; see [Starting a lane](lane-starter.md#pi-on-the-side-could-not-read-omps-model-list).
 - **The task was not sent:** this also concerns starting a lane; see [Starting a lane](lane-starter.md#troubleshooting).

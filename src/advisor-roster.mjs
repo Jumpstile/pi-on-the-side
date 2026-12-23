@@ -4,7 +4,7 @@ import crypto from 'node:crypto';
 
 // OMP's advisor list (WATCHDOG.yml in OMP's agent folder). An enabled entry with its own `model:` line always uses that model, so OMP's
 // advisor setting (and `pots lane new --advisor`) is ignored. This file only checks that, and, on request, removes that one line.
-// It opens one file: the roster. It never opens config.yml, models.yml, any auth file or any other file in OMP's folder.
+// It opens the roster and the copies it saved of it. It never opens config.yml, models.yml, any auth file or any other file in OMP's folder.
 export const ROSTER_NAMES = Object.freeze(['WATCHDOG.yml', 'WATCHDOG.yaml']);
 export const ROSTER_MAX_BYTES = 65536;
 const USAGE_DOC = 'docs/lane-advisor.md, "The advisor is not the model I chose"';
@@ -327,6 +327,54 @@ export async function applyFix(deps, result) {
   const { role } = result, name = clean(entry.name);
   const tail = !role.ok ? "This advisor now uses OMP's advisor setting." : role.role === null ? "This advisor now uses OMP's advisor setting, which is not set, so OMP picks its default." : `This advisor now uses OMP's advisor setting (${clean(role.role)}).`;
   return { code: 0, text: M.DONE(name, file, backup, tail) };
+}
+
+// ---- For pots uninstall --------------------------------------------------------------------------------------------------------
+// The line `pots doctor --fix-advisor` removed, worked out again from the newest copy it saved, and the list with that line back in.
+// Later edits stay: only that one line is added. null when there is nothing to put back (no copy, the advisor is gone or names a model
+// again, or the list cannot be read or checked).
+export async function removedLine(folder, fs = fsPromises) {
+  const read = await readRoster({ fs }, folder);
+  if (read.state !== 'parse') return null;
+  const { file, text, bytes } = read, prefix = `${path.basename(file)}.pots-backup-`;
+  const copy = (await fs.readdir(folder)).filter(name => name.startsWith(prefix)).sort().at(-1);
+  if (!copy) return null;
+  const before = await fs.readFile(path.join(folder, copy), 'utf8'), old = parseRoster(before), now = parseRoster(text);
+  if (!old.ok || !now.ok) return null;
+  const pinned = old.entries.filter(item => item.enabled && item.model !== null);
+  if (pinned.length !== 1 || pinned[0].modelLine === pinned[0].itemLine) return null;
+  const [gone] = pinned, at = now.entries.findIndex(item => item.name === gone.name);
+  if (at < 0 || now.entries.filter(item => item.name === gone.name).length !== 1 || now.entries[at].model !== null) return null;
+  const rest = before.match(/[^\n]*\n|[^\n]+$/g), [removed] = rest.splice(gone.modelLine, 1), line = removed.trim();
+  let next = before;
+  if (rest.join('') !== text) {
+    // The list was edited since: the line goes back right after that advisor's name line. (The end of an entry may be inside a block of text.)
+    const lines = text.match(/[^\n]*\n|[^\n]+$/g);
+    const start = now.entries[at].itemLine, column = lines[start].indexOf('-') + 2;
+    let name = start;
+    while (!lines[name].slice(column).startsWith('name:')) name++;
+    const last = name === lines.length - 1 && !text.endsWith('\n');
+    if (last) lines[name] += now.eol;
+    lines.splice(name + 1, 0, ' '.repeat(column) + line + (last ? '' : now.eol));
+    next = lines.join('');
+  }
+  const after = parseRoster(next);
+  if (!after.ok || after.entries.length !== now.entries.length || !after.entries.every((item, i) => item.name === now.entries[i].name && item.enabled === now.entries[i].enabled && item.model === (i === at ? gone.model : now.entries[i].model))) return null;
+  return { file, name: clean(gone.name), line: clean(line, 200), bytes, next: Buffer.from(next, 'utf8') };
+}
+
+// Writes the planned list in one step, only while the file still holds what the plan was made from. True when the read-back proves it.
+export async function putLineBack(plan, fs = fsPromises) {
+  const temp = `${plan.file}.${crypto.randomUUID()}.tmp`;
+  try {
+    await fs.writeFile(temp, plan.next, { flag: 'wx', mode: 0o600 });
+    if (!await stillSame(fs, plan.file, plan.bytes)) throw new Error('changed');
+    await fs.rename(temp, plan.file);
+    return (await fs.readFile(plan.file)).equals(plan.next);
+  } catch {
+    await fs.rm(temp, { force: true }).catch(() => {});
+    return false;
+  }
 }
 
 // ---- For pots lane new ---------------------------------------------------------------------------------------------------------

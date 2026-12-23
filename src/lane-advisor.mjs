@@ -4,9 +4,9 @@ import { plain, readJson, writeJson } from './control.mjs';
 import { scanSessionTail } from './lane-status.mjs';
 
 // The advisor side of a lane started with `pots lane new` (see docs/lane-starter.md):
-// what the saved session says about the finish line and the advisor's notes, which advisor model really answered,
+// what the saved session says about the finish line and the advisor's notes, which advisor models really answered,
 // and the one pure decision "should the lane be asked to answer the notes now?".
-// Only timestamps, counts and the model name are ever read from OMP's records. Note text and credential ids never leave this file.
+// Only timestamps, counts and the model names are ever read from OMP's records. Note text and credential ids never leave this file.
 export const ADVISOR_FINISH_LINE = 'LANE-FINISHED';
 export const ADVISOR_GRACE_MS = 30000;
 export const ADVISOR_FIRST_NOTE_MS = 180000;
@@ -19,6 +19,8 @@ export const FOLLOW_UP_PREFIX = 'Pi on the Side follow-up:';
 const MODEL_PART = /^[A-Za-z0-9_.:+@-]{1,120}$/;
 const ADVISOR_RECORD = /^__advisor\.[A-Za-z0-9._-]{1,64}\.jsonl$/;
 const ADVISOR_RECORD_MAX = 1024 * 1024;
+// How much of each record `pots lane state` reads for its list of models; a longer record makes the list "may be incomplete".
+const ADVISOR_LIST_MAX = 16 * 1024 * 1024;
 
 // The lane's own record from `pots lane new`, or null for a lane that was not started that way (or whose record cannot be read).
 // They live next to the install's lane starter settings, not inside the state folder (a state folder holds only the files Pi on the Side's setup knows).
@@ -83,41 +85,75 @@ export const advisorNext = advisor => !advisor.includes('OMP used another model'
   : advisor.includes(USAGE_LIMIT_WORDS) ? ' Next: wait for the limit to reset, or start a new lane with another advisor (pots lane new --advisor <model>).'
   : ' Next: run pots doctor --fix-advisor to see why.';
 
-// The advisor model that really answered, as provider/model, from the newest __advisor.<name>.jsonl in the folder next to the session file.
-// Only role, provider, model, stop reason and the error text are read from a line (it also holds a credential id, which is never read). A display name from the newest note is the fallback.
-// With view.taskAt, answers written before the task was sent are left out: the one-word call that creates the session is not the lane's advisor work. A line without a readable time still counts.
-export async function readAdvisorModel(sessionFile, view, chosen) {
-  if (typeof sessionFile !== 'string' || !sessionFile.endsWith('.jsonl')) return null;
+// The advisor's records, __advisor.<name>.jsonl in the folder next to the session file, newest first. Throws when there is no such plain folder.
+async function advisorRecords(sessionFile) {
+  if (typeof sessionFile !== 'string' || !sessionFile.endsWith('.jsonl')) return [];
+  const folder = sessionFile.slice(0, -6);
+  await plain(folder, true);
+  const files = [];
+  for (const name of await fs.readdir(folder)) if (ADVISOR_RECORD.test(name)) files.push({ file: path.join(folder, name), time: (await fs.stat(path.join(folder, name))).mtimeMs });
+  return files.sort((a, b) => b.time - a.time).map(row => row.file);
+}
+
+// One attempt of an advisor model from a record line, or null. Only the time, role, provider, model, stop reason and error text are read (a line also holds a credential id, which is never read).
+function attemptOf(line) {
+  let row; try { row = JSON.parse(line); } catch { return null; }
+  const message = row?.message;
+  if (message?.role !== 'assistant' || !MODEL_PART.test(message.provider) || !MODEL_PART.test(message.model)) return null;
+  return { at: Date.parse(row.timestamp), name: `${message.provider}/${message.model}`, answered: message.stopReason !== 'error' && message.stopReason !== 'aborted',
+    limited: message.stopReason === 'error' && USAGE_LIMIT.test(String(message.errorMessage)) };
+}
+
+// For the lane watcher: the model of the newest attempt in the newest record, and the models there whose newest attempt hit a usage limit. Null when there is none.
+// When the newest is not the chosen one, keep reading older rows (the window grows) until the chosen model's newest attempt shows or the cap is reached.
+export async function readAdvisorModel(sessionFile, chosen) {
   try {
-    const folder = sessionFile.slice(0, -6);
-    await plain(folder, true);
-    const files = [];
-    for (const name of await fs.readdir(folder)) if (ADVISOR_RECORD.test(name)) files.push({ file: path.join(folder, name), time: (await fs.stat(path.join(folder, name))).mtimeMs });
-    files.sort((a, b) => b.time - a.time);
-    // Newest model first. When it is not the chosen one, keep reading older rows (the window grows) until the chosen model's newest attempt shows or the cap is reached.
+    const [newest] = await advisorRecords(sessionFile);
     let partial;
-    const used = await scanSessionTail(files[0]?.file, lines => {
+    const used = await scanSessionTail(newest, lines => {
       let model; const limited = [], seen = new Set();
       for (let i = lines.length - 1; i >= 0; i--) {
-        let row; try { row = JSON.parse(lines[i]); } catch { continue; }
-        const message = row?.message;
-        if (Date.parse(row?.timestamp) < view?.taskAt) continue;
-        if (message?.role !== 'assistant' || !MODEL_PART.test(message.provider) || !MODEL_PART.test(message.model)) continue;
-        const name = `${message.provider}/${message.model}`;
-        model ??= name;
+        const attempt = attemptOf(lines[i]);
+        if (!attempt) continue;
+        model ??= attempt.name;
         // Only the newest attempt of a model decides why it was left.
-        if (seen.has(name)) continue;
-        seen.add(name);
-        if (message.stopReason === 'error' && USAGE_LIMIT.test(String(message.errorMessage))) limited.push(name);
+        if (seen.has(attempt.name)) continue;
+        seen.add(attempt.name);
+        if (attempt.limited) limited.push(attempt.name);
       }
       if (!model) return undefined;
       partial = { model, ...(limited.length ? { limited } : {}) };
       return !chosen || model === chosen || seen.has(chosen) ? partial : undefined;
     }, ADVISOR_RECORD_MAX);
-    if (used ?? partial) return used ?? partial;
-  } catch { /* no record: fall back to the note */ }
-  const display = (view ?? await readAdvisorView(sessionFile))?.display;
-  return display ? { display } : null;
+    return used ?? partial ?? null;
+  } catch { return null; }
+}
+
+// For `pots lane state`: every advisor model that answered, from all the records, each once in the order first used; and the models whose newest attempt hit a usage limit.
+// It covers the whole lane, not only its newest task. Attempts before `since` are left out: that is when `pots lane new` wrote the lane's record, after the one-word call that
+// creates the session, which is not the lane's advisor work. Without a time (a lane started another way) everything counts, as does a line without a readable time.
+// incomplete: a record could not be read, or is too long to be read in full, so the list may miss a model.
+export async function readAdvisorsUsed(sessionFile, since) {
+  const attempts = []; let incomplete = false;
+  for (const file of await advisorRecords(sessionFile).catch(() => [])) {
+    try {
+      let rows = [], reached = false;
+      await scanSessionTail(file, lines => {
+        rows = lines.map(line => attemptOf(line)).filter(Boolean);
+        reached = rows.some(row => row.at < since);
+        return reached || undefined;
+      }, ADVISOR_LIST_MAX);
+      if (!reached && (await fs.stat(file)).size > ADVISOR_LIST_MAX) incomplete = true;
+      for (const row of rows) if (!(row.at < since)) attempts.push(row);
+    } catch { incomplete = true; }
+  }
+  attempts.sort((a, b) => (a.at || Infinity) - (b.at || Infinity));
+  const models = new Set(), newest = new Map();
+  for (const attempt of attempts) {
+    newest.set(attempt.name, attempt);
+    if (attempt.answered) models.add(attempt.name);
+  }
+  return { models: [...models], limited: [...newest.values()].filter(row => row.limited).map(row => row.name), incomplete };
 }
 
 const iso = ms => new Date(ms).toISOString();
@@ -151,17 +187,21 @@ export const advisorStateFor = (state, view) => ({ ...state, taskAt: view?.taskA
 const plural = count => `${count} note(s)`;
 // The words `pots lane state` adds for the advisor. undefined when there is nothing to say (a lane without a starter record and without an advisor record).
 export async function advisorBrief({ root, sessionFile, now = Date.now() }) {
-  const record = await readStarterRecord(root);
+  const record = await readStarterRecord(root), since = Date.parse(record?.createdAt);
   if (record?.advisor.mode === 'off') {
     // The lane asked OMP to run without the advisor, but that is OMP's to honor: a note or an advisor record in the session shows it did not.
-    const ran = await readAdvisorModel(sessionFile, await readAdvisorView(sessionFile, record.finishLine));
-    return ran ? `advisor off was chosen, but OMP's advisor still answered (${ran.model ?? `"${ran.display}"`})` : 'advisor off';
+    const view = await readAdvisorView(sessionFile, record.finishLine), { models, incomplete } = await readAdvisorsUsed(sessionFile, since);
+    const ran = models.length ? models.join(' and ') : view?.display ? `"${view.display}"` : '';
+    return ran ? `advisor off was chosen, but OMP's advisor still answered (${ran}${incomplete ? '; the list may be incomplete' : ''})` : 'advisor off';
   }
-  const view = await readAdvisorView(sessionFile, record?.finishLine), found = await readAdvisorModel(sessionFile, view, record?.advisor.chosen);
+  const view = await readAdvisorView(sessionFile, record?.finishLine), { models, limited, incomplete } = await readAdvisorsUsed(sessionFile, since);
+  // The display name of the newest note stands in when no record names a model.
+  const found = models.length ? models.join(' and ') : view?.display ? `"${view.display}"` : '';
   if (!record && !found) return undefined;
   const chosen = record?.advisor.chosen;
-  const who = !found ? 'advisor: no notes yet' : found.display ? `advisor "${found.display}"`
-    : chosen && chosen !== found.model ? `advisor ${found.model} (you chose ${chosen}; ${found.limited?.includes(chosen) ? `${USAGE_LIMIT_WORDS}, so ` : ''}OMP used another model)` : `advisor ${found.model}`;
+  const other = chosen && models.some(model => model !== chosen)
+    ? ` (you chose ${chosen}; ${limited.includes(chosen) ? `${USAGE_LIMIT_WORDS}, so OMP used` : models.includes(chosen) ? 'OMP also used' : 'OMP used'} another model)` : '';
+  const who = found ? `advisor ${found}${other}${incomplete ? ' (the list may be incomplete)' : ''}` : 'advisor: no notes yet';
   if (!record || !view?.lastAssistant?.finished) return who;
   const state = await readAdvisorState(root), sent = sentFor(state, view);
   if (view.notesAfter) return `${who}, ${plural(view.notesAfter)} not answered yet${sent ? ` - follow-ups used ${sent} of ${record.followUps}` : ''}`;

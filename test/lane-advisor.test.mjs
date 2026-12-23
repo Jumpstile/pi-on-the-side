@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { ADVISOR_FIRST_NOTE_MS, ADVISOR_GRACE_MS, advisorBrief, advisorStep, endsFinished, readAdvisorModel, readAdvisorView, readStarterRecord } from '../src/lane-advisor.mjs';
+import { ADVISOR_FIRST_NOTE_MS, ADVISOR_GRACE_MS, advisorBrief, advisorStep, endsFinished, readAdvisorsUsed, readAdvisorView, readStarterRecord } from '../src/lane-advisor.mjs';
 
 const T0 = Date.parse('2026-12-09T12:00:00.000Z'), at = ms => new Date(T0 + ms).toISOString();
 const assistant = (ms, text) => ({ type: 'message', timestamp: at(ms), message: { role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text }] } });
@@ -75,12 +75,10 @@ test('the session view counts only notes after the newest reply, finds the curre
   await fs.writeFile(path.join(folder, '__advisor.one.jsonl'), advisorLine('advisor-b') + '\n' + JSON.stringify({ type: 'message', message: { role: 'user' } }) + '\n');
   const view = await readAdvisorView(session);
   assert.deepEqual({ ...view }, { lastAssistant: { at: T0 + 1000, finished: true }, notesAfter: 2, newestNoteAt: T0 + 3000, notesTotal: 3, userAfter: false, taskAt: T0, display: 'Test advisor' });
-  const model = await readAdvisorModel(session, view);
-  assert.deepEqual(model, { model: 'test/advisor-b' });
-  assert.ok(!JSON.stringify([view, model]).includes('SECRET-CREDENTIAL-ID') && !JSON.stringify(view).includes('secret note text'), 'neither a credential id nor note text is returned');
-  // No advisor record: the display name of the newest note stands in.
+  const used = await readAdvisorsUsed(session);
+  assert.deepEqual(used, { models: ['test/advisor-b'], limited: [], incomplete: false });
+  assert.ok(!JSON.stringify([view, used]).includes('SECRET-CREDENTIAL-ID') && !JSON.stringify(view).includes('secret note text'), 'neither a credential id nor note text is returned');
   await fs.rm(folder, { recursive: true });
-  assert.deepEqual(await readAdvisorModel(session, view), { display: 'Test advisor' });
   // A follow-up the bridge queued is not a new task.
   await fs.appendFile(session, jsonl([user(4000, '[OMP bridge 22222222-2222-2222-2222-222222222222 step 0]\nPi on the Side follow-up: x')]));
   const again = await readAdvisorView(session);
@@ -122,6 +120,62 @@ test('the usage-limit failure of the chosen advisor is found even when the fallb
   assert.match(await advisorBrief({ root: state, sessionFile: session }), /^advisor test\/advisor-b \(you chose test\/advisor-a; its usage limit was reached, so OMP used another model\)/);
 });
 
+// A lane with a chosen advisor, made at T0 - 2000 with its first task at T0, and advisor records made of [milliseconds, model, more] rows.
+async function advised(t) {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'lane-advisor-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const state = path.join(dir, 'sessions', 'state'), start = path.join(dir, 'lane-starter', 'lanes', 'state'), session = path.join(dir, 's1.jsonl'), folder = path.join(dir, 's1');
+  await fs.mkdir(start, { recursive: true }); await fs.mkdir(path.join(state, 'control'), { recursive: true }); await fs.mkdir(folder);
+  await fs.writeFile(path.join(start, 'record.json'), JSON.stringify({ ...record, createdAt: at(-2000) }));
+  await fs.writeFile(session, jsonl([user(-5000, 'Reply with exactly the word ready.'), assistant(-4000, 'ready'), user(0, 'task'), assistant(1000, 'working')]));
+  const answer = ([ms, model, extra]) => ({ type: 'message', timestamp: at(ms), message: { role: 'assistant', provider: 'test', model, stopReason: 'stop', ...extra } });
+  return {
+    write: (name, rows, extra = '') => fs.writeFile(path.join(folder, `__advisor.${name}.jsonl`), extra + jsonl(rows.map(answer))),
+    brief: () => advisorBrief({ root: state, sessionFile: session }),
+    send: (ms, text) => fs.appendFile(session, jsonl([user(ms, text)])),
+  };
+}
+const limitHit = { stopReason: 'error', errorMessage: 'The usage limit has been reached (code=usage_limit_reached)' };
+
+test('every advisor model that answered is listed once, in the order first used, across two records', async t => {
+  const lane = await advised(t);
+  await lane.write('one', [[100, 'advisor-a'], [400, 'advisor-a']]);
+  await lane.write('two', [[-3000, 'advisor-create'], [200, 'advisor-b'], [300, 'advisor-b']]); // the newest file, but first used second
+  assert.equal(await lane.brief(), 'advisor test/advisor-a and test/advisor-b (you chose test/advisor-a; OMP also used another model)');
+});
+
+test('a second send or a follow-up does not hide an advisor that answered for an earlier task', async t => {
+  const lane = await advised(t);
+  await lane.write('one', [[100, 'advisor-a'], [6000, 'advisor-b']]);
+  await lane.send(5000, 'second task');
+  assert.equal(await lane.brief(), 'advisor test/advisor-a and test/advisor-b (you chose test/advisor-a; OMP also used another model)');
+  await lane.send(9000, 'third task, not answered by the advisor yet');
+  assert.equal(await lane.brief(), 'advisor test/advisor-a and test/advisor-b (you chose test/advisor-a; OMP also used another model)');
+});
+
+test('two models in one record are both listed, and one model alone reads as before', async t => {
+  const lane = await advised(t);
+  await lane.write('one', [[100, 'advisor-b'], [200, 'advisor-c'], [300, 'advisor-b']]);
+  assert.equal(await lane.brief(), 'advisor test/advisor-b and test/advisor-c (you chose test/advisor-a; OMP used another model)');
+  await lane.write('one', [[100, 'advisor-a'], [200, 'advisor-a']]);
+  assert.equal(await lane.brief(), 'advisor test/advisor-a');
+});
+
+test('a model whose attempts only failed is not listed as used', async t => {
+  const lane = await advised(t);
+  await lane.write('one', [[100, 'advisor-a', limitHit], [200, 'advisor-b'], [300, 'advisor-c', { stopReason: 'error', errorMessage: 'Overloaded' }]]);
+  assert.equal(await lane.brief(), 'advisor test/advisor-b (you chose test/advisor-a; its usage limit was reached, so OMP used another model)');
+  await lane.write('one', [[100, 'advisor-a', limitHit]]);
+  assert.equal(await lane.brief(), 'advisor: no notes yet');
+});
+
+test('a record too long to read in full is never shown as a complete list', async t => {
+  const lane = await advised(t);
+  const padding = JSON.stringify({ type: 'message', message: { role: 'user', content: 'x'.repeat(1024 * 1024) } }) + '\n';
+  await lane.write('one', [[100, 'advisor-a']], padding.repeat(17));
+  assert.equal(await lane.brief(), 'advisor test/advisor-a (the list may be incomplete)');
+});
+
 test('an advisor answer from the call that created the session is not counted; one written after the task is', async t => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'lane-advisor-'));
   t.after(() => fs.rm(dir, { recursive: true, force: true }));
@@ -130,11 +184,11 @@ test('an advisor answer from the call that created the session is not counted; o
   await fs.writeFile(session, jsonl([user(-5000, 'Reply with exactly the word ready.'), assistant(-4000, 'ready'), user(0, 'task'), assistant(1000, 'done\nLANE-FINISHED')]));
   const answer = ms => ({ type: 'message', timestamp: at(ms), message: { role: 'assistant', provider: 'test', model: 'advisor-b' } });
   await fs.writeFile(path.join(folder, '__advisor.x.jsonl'), jsonl([answer(-3000)]));
-  await fs.writeFile(path.join(start, 'record.json'), JSON.stringify({ ...record, advisor: { mode: 'off', chosen: '' } }));
+  await fs.writeFile(path.join(start, 'record.json'), JSON.stringify({ ...record, createdAt: at(-2000), advisor: { mode: 'off', chosen: '' } }));
   assert.equal(await advisorBrief({ root: state, sessionFile: session }), 'advisor off', 'only the creation call was answered: the advisor is off for the lane');
   await fs.writeFile(path.join(folder, '__advisor.x.jsonl'), jsonl([answer(-3000), answer(500)]));
   assert.equal(await advisorBrief({ root: state, sessionFile: session }), "advisor off was chosen, but OMP's advisor still answered (test/advisor-b)", 'an answer after the task is still reported');
   await fs.writeFile(path.join(folder, '__advisor.x.jsonl'), jsonl([answer(-3000)]));
-  await fs.writeFile(path.join(start, 'record.json'), JSON.stringify(record));
+  await fs.writeFile(path.join(start, 'record.json'), JSON.stringify({ ...record, createdAt: at(-2000) }));
   assert.match(await advisorBrief({ root: state, sessionFile: session }), /^advisor: no notes yet/, 'with the advisor on, the creation call does not show as the advisor model either');
 });

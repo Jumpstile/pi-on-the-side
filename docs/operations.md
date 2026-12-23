@@ -10,7 +10,7 @@ The internal lock prevents a second bridge supervisor sharing its state root/ses
 
 ## Status and troubleshooting
 
-`pots lane state <name>` also shows the advisor: the model that really answered and, for a lane started with `pots lane new`, whether its notes were answered. The words are in [Lane state and the advisor model](lane-advisor.md#reading-the-advisor-part).
+`pots lane state <name>` also shows the advisor: every model that really answered and, for a lane started with `pots lane new`, whether its notes were answered. The words are in [Lane state and the advisor model](lane-advisor.md#reading-the-advisor-part).
 
 The commands that write (`pots lane send`, `pots queue`, `pots cancel`, `pots abort`, `pots lane retry`, `pots lane command`) need no credential and no setup (`OMP_BRIDGE_CONTROLLER` is ignored). A command run inside a lane's own OMP is refused with a plain message, because a lane may not send work to any lane. A write lock left stuck by a crash clears itself after 60 seconds. When a lane cannot be found or read, `pots` says "There is no lane called X. Next: run pots lane list to see the lane names." and changes nothing; only the assistant tools with named connections answer "There is no lane called X. Lanes now: ...", and a single setup answers `unknown connection`. `pots` still removes `OMP_BRIDGE_CONTROLLER` from the environment it starts a lane's OMP with.
 
@@ -70,27 +70,46 @@ With either answer, the program, its logs, queue, receipts, lane list and contro
 
 To give the answer in the command, add `--keep-settings` or `--remove-settings`. When nobody can be asked (an assistant or a script runs the command) and you gave neither, nothing changes and the message says what to add. If the Installed apps window fails or is not answered within five minutes, nothing is removed and wake-ups are switched back on.
 
+Uninstall asks a few more questions, only when there is something to ask about. Enter means no. In a terminal they follow the first question; when a flag already answered the first one, nothing more is asked and everything here is kept unless its own flag says otherwise.
+
+| Question | Kept unless you say yes | Answer in the command |
+| --- | --- | --- |
+| Remove these too? (a changed program file, or a changed entry in an assistant's settings file; asked first, and the question says what differs) | Both stay, and uninstall stops | `--remove-edited` (a copy of each is saved first) |
+| Delete the wake-up task whose description was changed? | The task, which is named in the result | `--remove-edited` (a copy is saved first) |
+| Delete the saved API key? Other tools on this PC may use it. | `OMP-Anthropic-API` in Windows Credential Manager | `--remove-api-key` |
+| Delete these, which may be yours? | Files Pi on the Side made that you changed, your edited `Start-OMP.ps1`, empty settings files and assistant folders an older version may have made, `WATCHDOG.yml.pots-backup-*` copies, and the OMP `api` profile folder if `pots credit setup` made it (not offered once it holds sessions) | `--remove-changed-files` or `--keep-changed-files` |
+| Put back the model line `pots doctor --fix-advisor` removed? Changes made to the file since stay. | Your advisor list as it is | `--restore-advisor-line` |
+
+Changed files that were inside the install folder cannot stay there, so copies go into `Pi on the Side kept files` next to it (a number is added when the name is taken). When that question is not asked (nobody can be asked, or a flag answered the first question) and a file inside the install folder was changed, nothing is removed until you add `--keep-changed-files` or `--remove-changed-files`.
+
+The result lists what was removed, what was kept because you chose to, and what is left for you to do.
+
 ### What stops an uninstall
 
 Uninstall checks its private ownership record, the installed files, locks, running programs and the entries it made in your assistants' settings before it removes anything. It stops, and `pots uninstall --details` tells you why, in cases like these:
 
-- The install folder, or a recovery copy of it, holds a file that Setup did not make, or one you changed. Files that Pi on the Side expects to change, such as your handoff notes and logs, are fine. Move the file out, then uninstall again.
-- An entry Pi on the Side added to an assistant settings file was changed, or the file cannot be read or edited. The message names the file.
+- The install folder, or a recovery copy of it, holds a file that Setup did not make: move it out, then uninstall again. Files of Setup's that you edited, such as `Start-OMP.ps1`, are asked about instead, and files that Pi on the Side expects to change, such as your handoff notes and logs, are fine.
+- A program file of Setup's, or an entry Pi on the Side added to an assistant settings file, was changed and you have not said to remove it. The message says which file and what differs.
+- A changed entry points into another Pi on the Side install that Windows lists, or is written so that it cannot be taken out safely. Neither is offered for removal; the message says what to do.
+- An assistant settings file cannot be read or edited. The message names it.
 - Something from Pi on the Side is still running or locked.
 
-If a step fails partway, uninstall puts back what it already removed and deletes the settings copy it just made. If it cannot put something back, the message says what and what to do next. If it names a `Pi on the Side Recovery` folder that it kept, do not delete that folder. If it says Pi on the Side was removed except for some files that are in use, quit your assistant apps and OMP, then delete the folder it names.
+If a step fails partway, uninstall puts back what it already removed and deletes the settings copy it just made. If it cannot put something back, the message says what and what to do next, and the copies of what you changed stay in `Pi on the Side kept files`. If it names a `Pi on the Side Recovery` folder that it kept, do not delete that folder. If it says Pi on the Side was removed except for some files that are in use, your other answers have still been carried out: quit your assistant apps and OMP, then delete the folder it names.
 
 ### What uninstall removes and what stays
 
-Uninstall removes the wake-up scheduled task (only one that carries this install's marker), its Installed apps entry, the `pots` command and its own entries for Claude Code, Claude Desktop, and Codex (which the ChatGPT desktop app shares). See [Windows setup](windows-setup.md) for how the settings files are edited.
+Uninstall removes the wake-up scheduled task (one that lost this install's marker only if you say so), its Installed apps entry, the `pots` command and its own entries for Claude Code, Claude Desktop, and Codex (which the ChatGPT desktop app shares). See [Windows setup](windows-setup.md) for how the settings files are edited.
 
 These stay:
 
 - Your projects, lane work folders, OMP, your own Node and your OMP sessions.
-- A Claude skill file, `pots` command file or old Startup file that you changed after Setup wrote it. The message names it.
-- An API key saved with `pots credit setup`, in Windows Credential Manager under `OMP-Anthropic-API`, because other programs may use it.
+- A Claude skill file, `pots` command file or old Startup file that you changed after Setup wrote it, unless you say to delete it.
+- A `pots` command or Claude skill file that another install has taken over, and a Claude skill file another install also uses. It is not offered.
+- An API key saved with `pots credit setup`, unless you say to delete it.
 - Text you pasted into ChatGPT custom instructions, and cloud tasks you created yourself. Delete them there.
-- Backups of OMP's `WATCHDOG.yml` made by `pots doctor --fix-advisor`, and older setup folders from other layouts that this install never recorded (see [updates](update.md#older-copies-are-left-alone)).
+- Copies of OMP's `WATCHDOG.yml` made by `pots doctor --fix-advisor` (unless you say to delete them), and the advisor list without the line it removed (unless you say to put it back).
+- The OMP `api` profile folder, unless `pots credit setup` made it and you say to delete it.
+- Older setup folders from other layouts that this install never recorded (see [updates](update.md#older-copies-are-left-alone)).
 
 ### Several installs
 

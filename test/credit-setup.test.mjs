@@ -26,7 +26,7 @@ async function rig(t, over = {}) {
   w.run = async (args, extra = {}) => {
     w.out.length = w.err.length = 0;
     const code = await main(['credit', ...args], { platform: 'win32', env: { SystemRoot: 'C:\\Windows' }, managed: path.join(base, 'runtime', 'current'), stdout: x => w.out.push(x), stderr: x => w.err.push(x),
-      interactive: () => true, locate: async () => 'omp.exe', now: () => Date.UTC(2026, 11, 20, 15, 42), permissions: undefined,
+      interactive: () => true, locate: async () => 'omp.exe', now: () => Date.UTC(2026, 11, 20, 15, 42), permissions: undefined, home: base,
       ompRun: async () => ({ code: 0, stdout: JSON.stringify(models), stderr: '' }),
       creditAsk: async () => w.answers.shift() ?? '',
       creditOmp: async (exe, a) => a[0] === 'usage' ? w.usage : w.profile,
@@ -38,6 +38,18 @@ async function rig(t, over = {}) {
   w.has = file => fs.stat(file).then(() => true, () => false);
   return w;
 }
+
+test('the OMP profile folder is written down only when OMP made it while credit setup ran there, so pots uninstall can offer it', async t => {
+  for (const there of [false, true]) {
+    const w = await rig(t), profile = path.join(w.base, '.omp', 'profiles', 'api');
+    if (there) await fs.mkdir(profile, { recursive: true });
+    w.answers.push('y', '', '');
+    const r = await w.run(['setup'], { creditOmp: async (exe, args) => { if (args[0] === '--profile') await fs.mkdir(profile, { recursive: true }); return args[0] === 'usage' ? w.usage : w.profile; } });
+    assert.equal(r.code, 0, r.err);
+    const written = JSON.parse(await fs.readFile(w.file, 'utf8'));
+    assert.deepEqual([written.ompProfileFolder, written.creditFirst], [there ? undefined : profile, true]);
+  }
+});
 
 test('setup: a working key with credit is saved, tested with the cheapest Anthropic model, and credit-first is turned on', async t => {
   const w = await rig(t); w.answers.push('y', '', '');

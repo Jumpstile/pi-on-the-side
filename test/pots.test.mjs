@@ -162,7 +162,8 @@ test('pots uninstall removes the install and the pots command and says nothing w
   assert.ok(await fs.stat(shim));
   const result = await w.pots(['uninstall', '--remove-settings']);
   assert.equal(result.code, 0, result.out + result.err);
-  assert.equal(result.out, 'Pi on the Side was removed, including the pots command. Your projects and OMP sessions were not touched. Your settings were removed. An API key that you saved with pots credit setup stays in Windows Credential Manager (under OMP-Anthropic-API), because other programs may use it. If you pasted the Pi on the Side text into ChatGPT custom instructions, please delete it there.');
+  assert.match(result.out, /^Pi on the Side was removed, including the pots command\. Your projects and OMP sessions were not touched\.\nRemoved: /);
+  assert.match(result.out, /\nRemoved: [^\n]*your settings\.[^\n]*\nKept because you chose to: nothing\.\nLeft for you to do: /);
   await assert.rejects(fs.stat(shim), { code: 'ENOENT' }); await assert.rejects(fs.stat(root), { code: 'ENOENT' });
   assert.equal(w.rows.size, 0, 'the Installed-apps entry is gone');
   for (const name of ['project-0', 'project-1']) assert.ok(await fs.stat(path.join(w.base, name)), 'projects are untouched');
@@ -233,13 +234,13 @@ test('bare pots shows the command forms on stderr and still exits 1', async () =
   assert.match(help, /^  pots uninstall\b/m);
 });
 
-test('uninstall does not claim the pots command was removed when it was kept because the person edited it, and names the file', async t => {
+test('uninstall does not claim the pots command was removed when it was kept because the person replaced it, and names the file', async t => {
   const w = await world(t, 1), shim = path.join(w.apps, 'pots.cmd');
   await fs.writeFile(shim, '@echo my own pots\r\n');
   const result = await w.pots(['uninstall', '--remove-settings']);
   assert.equal(result.code, 0, result.out + result.err);
   assert.ok(!result.out.includes('including the pots command'), result.out);
-  assert.ok(result.out.includes(shim) && /^Pi on the Side was removed\. /.test(result.out) && /Next: .*Delete them yourself/.test(result.out), result.out);
+  assert.ok(result.out.includes(shim) && /^Pi on the Side was removed\. /.test(result.out) && /\nThis was left alone, because it no longer belongs to the removed install: /.test(result.out), result.out);
   assert.equal(await fs.readFile(shim, 'utf8'), '@echo my own pots\r\n', 'the file the person edited is left alone');
 });
 
@@ -363,7 +364,7 @@ test('keeping the settings saves only them; an install that cannot ask changes n
   const listing = async dir => (await tree(dir)).map(name => name.split(path.sep).join('/'));
   const kept = await w.pots(['uninstall', '--keep-settings']);
   assert.equal(kept.code, 0, kept.out + kept.err);
-  assert.ok(kept.out.includes(`Your settings and handoff notes were saved in ${saved}, and pots install will ask whether to use them.`), kept.out);
+  assert.ok(kept.out.includes(`Kept because you chose to: your settings and handoff notes, saved in ${saved} (pots install will ask whether to use them).`), kept.out);
   assert.deepEqual(await listing(saved), ['coordinator-resume/handoff.md', 'lane-starter/credit.json', 'lane-starter/rules.md', 'lane-starter/settings.json', 'lane-watch.json', 'saved-settings.json'], 'no credential and no log');
   await assert.rejects(fs.stat(root), { code: 'ENOENT' }); await assert.rejects(fs.stat(path.join(w.base, 'Pi on the Side Recovery')), { code: 'ENOENT' });
 
@@ -435,6 +436,48 @@ test('removing the settings also deletes what earlier uninstalls saved, but noth
   assert.deepEqual(await fs.readdir(saved + ' (2)'), ['mine.txt'], 'a file the person added to a saved folder stays');
   assert.deepEqual(await fs.readdir(own), ['mine.txt'], 'a folder Setup did not make stays');
   for (const gone of [saved, path.join(w.base, 'Pi on the Side handoff.md'), path.join(w.base, 'Pi on the Side Recovery')]) await assert.rejects(fs.stat(gone), { code: 'ENOENT' });
+});
+
+test('the saved API key is deleted only on a yes or --remove-api-key, the deletion is checked, and otherwise it is left and said so', async t => {
+  for (const [flags, answers, gone, words] of [
+    [['--remove-settings'], null, false, /Left for you to do: [^\n]*Your saved API key was not touched, because other programs may use it\./],
+    [['--remove-settings', '--remove-api-key'], null, true, /Removed: [^\n]*your saved API key \(OMP-Anthropic-API\)/],
+    [[], ['remove', ''], false, /Kept because you chose to: [^\n]*your saved API key/],
+    [[], ['remove', 'y'], true, /Removed: [^\n]*your saved API key/]]) {
+    const w = await world(t, 1), asked = [];
+    let key = true;
+    const uninstallDeps = { ...w.deps.uninstallDeps, credential: { has: async () => key, remove: async () => { key = false; } } };
+    const result = await w.pots(['uninstall', ...flags], { uninstallDeps, ...(answers ? { interactive: () => true, ask: async question => { asked.push(question); return answers.shift(); } } : {}) });
+    assert.equal(result.code, 0, result.out + result.err);
+    assert.equal(key, !gone);
+    assert.match(result.out, words);
+    if (answers) assert.match(asked[1], /Other tools on this PC may use it\. Delete it too\? \[y\/N\]$/);
+  }
+});
+
+test('files the person changed are asked about: kept as copies or in place by default, deleted only on a yes or --remove-changed-files', async t => {
+  const changed = async () => {
+    const w = await world(t, 1), root = path.dirname(path.dirname(w.managed)), name = (await fs.readdir(path.join(root, 'launchers')))[0];
+    const script = path.join(root, 'launchers', name, 'Start-OMP.ps1'), shim = path.join(w.apps, 'pots.cmd'), agent = path.join(w.base, 'agent');
+    await fs.appendFile(script, '# mine\n'); await fs.appendFile(shim, 'rem mine\r\n');
+    const advisor = path.join(agent, 'WATCHDOG.yml.pots-backup-20260101-000000'); await fs.writeFile(advisor, 'advisors: []\n');
+    return { w, root, name, shim, advisor, uninstallDeps: { ...w.deps.uninstallDeps, agentFolder: agent } };
+  };
+  const silent = await changed(), refused = await silent.w.pots(['uninstall', '--remove-settings'], { uninstallDeps: silent.uninstallDeps });
+  assert.equal(refused.code, 1); assert.match(refused.out, /--keep-changed-files[^\n]*--remove-changed-files/);
+  assert.ok(await fs.stat(silent.root));
+
+  const kept = await changed(), keep = await kept.w.pots(['uninstall', '--remove-settings', '--keep-changed-files'], { uninstallDeps: kept.uninstallDeps });
+  assert.equal(keep.code, 0, keep.out + keep.err);
+  assert.match(await fs.readFile(path.join(kept.w.base, 'Pi on the Side kept files', 'launchers', kept.name, 'Start-OMP.ps1'), 'utf8'), /# mine\n$/);
+  assert.ok(await fs.stat(kept.shim)); assert.ok(await fs.stat(kept.advisor));
+  await assert.rejects(fs.stat(kept.root), { code: 'ENOENT' });
+
+  const gone = await changed(), asked = [], answers = ['remove', 'y'];
+  const removed = await gone.w.pots(['uninstall'], { uninstallDeps: gone.uninstallDeps, interactive: () => true, ask: async question => { asked.push(question); return answers.shift(); } });
+  assert.equal(removed.code, 0, removed.out + removed.err);
+  for (const file of [gone.shim, gone.advisor, gone.root, path.join(gone.w.base, 'Pi on the Side kept files')]) await assert.rejects(fs.stat(file), { code: 'ENOENT' });
+  for (const file of ['Start-OMP.ps1', 'pots.cmd', 'WATCHDOG.yml.pots-backup-']) assert.ok(asked[1].includes(file), asked[1]);
 });
 
 test('without --keep-settings or --remove-settings nothing is removed when nobody can be asked; in a terminal the question is asked once, and Enter changes nothing', async t => {

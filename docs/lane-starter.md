@@ -81,7 +81,7 @@ Exact rules:
 - A new task for the lane (for example with `pots lane send`) starts the count again.
 - Only lanes started with `pots lane new` get follow-ups, because only they were told about `LANE-FINISHED`.
 
-`pots lane state` shows which advisor model actually ran, and says `OMP used another model` when it is not the one you chose. When OMP's advisor record shows that the model you chose hit its usage limit, it says `its usage limit was reached` instead of leaving you to guess. That is explained in [Lane state and the advisor model](lane-advisor.md).
+`pots lane state` shows every advisor model that actually ran, and says `OMP used another model` when it is not the one you chose. When OMP's advisor record shows that the model you chose hit its usage limit, it says `its usage limit was reached` instead of leaving you to guess. That is explained in [Lane state and the advisor model](lane-advisor.md).
 
 The lane watcher writes one `ADVISOR` line when it acts, in [the watcher log](lane-watch.md#line-format):
 
@@ -267,8 +267,8 @@ Exit codes: `0` the lane started and the task was sent; `1` a check failed or so
 
 ## When something is off or missing
 
-- **Advisor off** (`--no-advisor` or the setting `"off"`): the lane runs without notes and nothing is sent after it finishes. `pots lane state` says `advisor off`. If OMP's advisor answered anyway after your task was sent, it says `advisor off was chosen, but OMP's advisor still answered (<model>)`. The short call that creates the session runs with the advisor off and is never counted. Advisor off and the lane rules are requested from OMP; that OMP honors them has not yet been confirmed with a live OMP.
-- **Advisor on a different model than you chose:** the lane keeps working. `pots lane state` says `OMP used another model` and names the model that answered. If the model you chose hit its provider's usage limit, the line says `its usage limit was reached` and OMP used its fallback model; the limit resets on its own, or you can start a new lane with another advisor. For any other reason it does not guess why. See [The advisor is not the model I chose](#the-advisor-is-not-the-model-i-chose).
+- **Advisor off** (`--no-advisor` or the setting `"off"`): the lane runs without notes and nothing is sent after it finishes. `pots lane state` says `advisor off`. If OMP's advisor answered anyway for any of your tasks, it says `advisor off was chosen, but OMP's advisor still answered (<model>)`. The short call that creates the session runs with the advisor off and is never counted. Advisor off and the lane rules are requested from OMP; that OMP honors them has not yet been confirmed with a live OMP.
+- **Advisor on a different model than you chose:** the lane keeps working. `pots lane state` says `OMP used another model` and names the models that answered. If the model you chose hit its provider's usage limit, the line says `its usage limit was reached` and OMP used its fallback model; the limit resets on its own, or you can start a new lane with another advisor. For any other reason it does not guess why. See [The advisor is not the model I chose](#the-advisor-is-not-the-model-i-chose).
 - **No network:** the lane is not started. The message `OMP did not save a new session for the lane...` says that OMP stopped and with which exit code; it never shows OMP's own words. The lane's folder stays (nothing in it is deleted), and the message says so.
 - **The lane is not idle yet:** the advisor follow-up waits; nothing is sent to a lane that is working.
 - **OMP's model list cannot be read:** no lane is started. Run `omp models` to see why.

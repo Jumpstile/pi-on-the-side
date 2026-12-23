@@ -626,7 +626,7 @@ test('a wake-up file the person changed and Setup no longer writes is named in t
   await fs.writeFile(note, 'my own account note');
   const again = await w.run({ coordinatorResume: { cliClients: 'claude', cloudClients: 'none', handoffFile } });
   assert.equal(await fs.readFile(note, 'utf8'), 'my own account note', 'the changed file is kept');
-  assert.ok(again.summary.some(line => line.includes(note) && /you changed them after Setup wrote them/.test(line) && /pots uninstall will stop and leave them where they are/.test(line)), again.summary.join('\n'));
+  assert.ok(again.summary.some(line => line.includes(note) && /you changed them after Setup wrote them/.test(line) && /pots uninstall asks whether to delete them or keep a copy/.test(line)), again.summary.join('\n'));
   const deps = removalDeps(w);
   for (const options of [{ confirmOffline: true }, { confirmOffline: true, settings: 'remove' }]) {
     const blocked = await uninstall(w.root, options, deps);

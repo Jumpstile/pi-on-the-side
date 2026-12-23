@@ -8,10 +8,11 @@ test('admission failure traces are bounded, rate-limited and content-free',async
   const {root}=await fixture(t),trace=new LocalTrace(root);
   trace.record('admission_failure',{failure:'user_text_mismatch',identityMatches:true,fenceMatches:true,textMatches:false,
     processedBytes:99999999,userCount:1,prompt:'PRIVATE_TRANSCRIPT_CONTENT',path:'C:/private/credential'});
-  trace.record('admission_failure',{failure:'admission_aborted',path:'C:/private/credential'});
+  trace.record('admission_failure',{failure:'user_text_mismatch',path:'C:/private/credential'});
+  trace.record('admission_failure',{failure:'native_file_changed',path:'C:/private/credential'});
   await trace.flush();
   const content=await fs.readFile(trace.file,'utf8'),rows=content.trim().split('\n').map(JSON.parse);
-  assert.equal(rows.length,1);
+  assert.deepEqual(rows.map(row=>row.failure),['user_text_mismatch','native_file_changed'],'a repeat is dropped, a second check is kept');
   assert.deepEqual(Object.keys(rows[0]).sort(),
     ['version','time','pid','event','failure','identityMatches','fenceMatches','textMatches','processedBytes','userCount'].sort());
   assert.equal(rows[0].failure,'user_text_mismatch');

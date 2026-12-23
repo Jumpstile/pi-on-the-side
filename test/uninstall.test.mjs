@@ -5,8 +5,11 @@ import path from 'node:path';
 import os from 'node:os';
 import crypto from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
-import { installationId, registerInstallation, uninstall, uninstallDefaults, claudeIntegration, uiPreview, REVIEW } from '../src/uninstall.mjs';
+import { pathToFileURL } from 'node:url';
+import { installationId, registerInstallation, uninstall, uninstallDefaults, claudeIntegration, uiPreview, uninstallNotes, askExtras, REVIEW } from '../src/uninstall.mjs';
 import { UPGRADE_ERRORS } from '../src/update.mjs';
+import { removedLine } from '../src/advisor-roster.mjs';
+import { main } from '../src/cli.mjs';
 
 const hash = value => crypto.createHash('sha256').update(value).digest('hex');
 async function exists(p) {
@@ -16,6 +19,9 @@ async function exists(p) {
 const sessionId = '00000000-0000-4000-8000-000000000071';
 // Claude Code's settings file: our entry between the person's own lines (null: the same file without it).
 const claudeText = entry => JSON.stringify({ theme: 'dark', mcpServers: { ...(entry ? { 'omp-session-bridge': entry } : {}), other: { command: 'keep' } } }, null, 2) + '\n';
+// Codex's settings block as Setup writes it, pointing into `root`, and the fixture's install record with more in it.
+const codexBlock = root => `# BEGIN Pi on the Side (omp-session-bridge)\n[mcp_servers.omp-session-bridge]\nargs = [${JSON.stringify(path.join(root, 'mcp.mjs'))}]\n# END Pi on the Side (omp-session-bridge)\n`;
+const writeRecord = (f, more) => fs.writeFile(path.join(f.root, 'uninstall-record.json'), JSON.stringify({ ...f.record, ...more }));
 
 async function fixture(t, { permissions, processIds = [], registryEntry = null, claude = false, hostUnreadable = false } = {}) {
   const temp = await fs.realpath(os.tmpdir());
@@ -432,7 +438,8 @@ test('the Windows-window removal asks its one question, takes its pause away aga
   assert.equal(asked.length, 1);
   assert.ok(asked[0].startsWith(`Remove Pi on the Side from ${f.root}? Close your OMP windows and assistant apps first. Do you want to keep your Pi on the Side settings for a later reinstall?`), asked[0]);
   assert.equal(await exists(marker), false, 'a cancelled removal does not leave wake-ups off');
-  const going = await uiPreview(f.root, {}, [f.root], f.deps, async () => 'keep');
+  // Nothing is changed and no key is saved, so no second question: a test must never open a real window and wait for a click.
+  const going = await uiPreview(f.root, {}, [f.root], f.deps, async () => 'keep', async question => { throw Error('unexpected question: ' + question); });
   assert.equal(going.mode, 'keep');
   assert.equal(await exists(marker), true, 'the pause stays while the removal goes on');
 });
@@ -680,4 +687,331 @@ test('a scheduled task that cannot be deleted stops the whole uninstall late: ev
   assert.equal(await exists(shim), true); assert.equal(tasks.size, 1); assert.equal(f.registrations.has(f.record.id), true);
   assert.equal(await f.settings(), f.written);
   assert.deepEqual((await fs.readdir(f.base)).filter(name => name.startsWith('Pi on the Side')), [], 'no saved copy and no recovery folder is left');
+});
+
+test('a settings file an older version may have created, left empty once our entry is out, stays unless the person says to delete it', async t => {
+  for (const leftovers of [undefined, 'remove']) {
+    const f = await fixture(t, { claude: true }), entry = JSON.parse(f.written).mcpServers['omp-session-bridge'];
+    await fs.writeFile(f.claudeFile, JSON.stringify({ mcpServers: { 'omp-session-bridge': entry } }));
+    // The same for Codex's file, which the ChatGPT desktop app shares.
+    const codex = path.join(f.base, 'home', '.codex', 'config.toml');
+    await fs.mkdir(path.dirname(codex));
+    await fs.writeFile(codex, codexBlock(f.root));
+    await writeRecord(f, { assistants: [{ kind: 'codex', file: codex }] });
+    const result = await uninstall(f.root, { confirmOffline: true, settings: 'remove', leftovers }, f.deps);
+    assert.equal(result.status, 'uninstalled');
+    assert.equal(await exists(f.claudeFile), leftovers !== 'remove');
+    assert.equal(await exists(path.dirname(codex)), leftovers !== 'remove');
+    if (!leftovers) assert.deepEqual(result.extras.empty, [codex, f.claudeFile]);
+  }
+});
+
+test('the copy an install saved of an edited Start-OMP.ps1 survives an uninstall that asked nothing about it, and is not called the person\'s choice', async t => {
+  const f = await fixture(t), saved = ['backups', '20260101T000000Z', 'launcher-lane-Start-OMP.ps1'];
+  await fs.mkdir(path.join(f.root, ...saved.slice(0, 2)), { recursive: true });
+  await fs.writeFile(path.join(f.root, ...saved), '# mine\n');
+  const result = await uninstall(f.root, { confirmOffline: true, settings: 'remove' }, f.deps);
+  assert.equal(result.status, 'uninstalled');
+  assert.equal(await fs.readFile(path.join(result.installations[0].keptFolder, ...saved), 'utf8'), '# mine\n');
+  assert.match(uninstallNotes(result, 'remove'), /\nKept because you chose to: nothing\.\nLeft for you to do: .*Copies of files you changed are in /);
+});
+
+test('folders an older version may have made for an assistant are offered only when nothing else is in them, and go only on a yes', async t => {
+  for (const [leftovers, mine] of [[undefined, false], ['remove', false], ['remove', true]]) {
+    const f = await fixture(t), claude = path.join(f.base, 'home', '.claude');
+    const skill = path.join(claude, 'skills', 'pi-on-the-side', 'SKILL.md'), codex = path.join(f.base, 'home', '.codex', 'config.toml');
+    await fs.mkdir(path.dirname(skill), { recursive: true }); await fs.mkdir(path.dirname(codex));
+    await fs.writeFile(skill, 'skill'); await fs.writeFile(codex, codexBlock(f.root)); await fs.writeFile(path.join(claude, 'settings.json'), '{}');
+    if (mine) await fs.mkdir(path.join(claude, 'skills', 'mine'));
+    await writeRecord(f, { assistants: [{ kind: 'claude-skill', file: skill, sha256: hash('skill') }, { kind: 'codex', file: codex }] });
+    const result = await uninstall(f.root, { confirmOffline: true, settings: 'remove', leftovers }, f.deps);
+    assert.equal(result.status, 'uninstalled');
+    if (!leftovers) assert.deepEqual(result.extras.folders, [path.join(claude, 'skills'), path.dirname(codex)]);
+    assert.equal(await exists(path.join(claude, 'skills')), !leftovers || mine);
+    assert.equal(await exists(path.dirname(codex)), !leftovers);
+    assert.ok(await exists(path.join(claude, 'settings.json')), 'a folder with someone else\'s files stays');
+  }
+  // A skill the person changed stays theirs, and so does the folder it is in.
+  const f = await fixture(t), skill = path.join(f.base, 'home', '.claude', 'skills', 'pi-on-the-side', 'SKILL.md');
+  await fs.mkdir(path.dirname(skill), { recursive: true }); await fs.writeFile(skill, 'changed by hand');
+  await writeRecord(f, { assistants: [{ kind: 'claude-skill', file: skill, sha256: hash('skill') }] });
+  const result = await uninstall(f.root, { confirmOffline: true, settings: 'remove' }, f.deps);
+  assert.deepEqual([result.extras.folders, await exists(skill)], [[], true]);
+});
+
+test('the model line pots doctor --fix-advisor removed is offered back without losing later edits; without a yes the list is left alone', async t => {
+  const original = 'advisors:\r\n  - name: reviewer\r\n    model: anthropic/claude-x\r\n    thinking: high\r\n';
+  const fixed = 'advisors:\r\n  - name: reviewer\r\n    thinking: high\r\n', added = '  - name: added\r\n';
+  for (const [current, yes, expected] of [[fixed, false, fixed], [fixed, true, original], [fixed + added, true, original + added]]) {
+    const f = await fixture(t), agent = path.join(f.base, 'agent'), list = path.join(agent, 'WATCHDOG.yml'), deps = { ...f.deps, agentFolder: agent }, asked = [];
+    await fs.mkdir(agent);
+    await fs.writeFile(list + '.pots-backup-20260101T000000Z', original); await fs.writeFile(list, current);
+    // Answered the way the Settings > Apps window answers: the copy stays (no), the line goes back (yes or no).
+    const shown = await uiPreview(f.root, {}, [], deps, async () => 'remove', async question => { asked.push(question); return yes && question.endsWith('Put it back?'); });
+    const result = await uninstall(f.root, { confirmOffline: true, settings: 'remove', ...shown.extras }, deps);
+    assert.equal(result.status, 'uninstalled');
+    assert.ok(asked.at(-1).includes('removed the line "model: anthropic/claude-x" from the advisor "reviewer"'), asked.at(-1));
+    assert.equal(await fs.readFile(list, 'utf8'), expected);
+    assert.match(uninstallNotes(result, 'remove'), yes ? /the line "model: anthropic\/claude-x" is back in / : /without the line "model: anthropic\/claude-x"/);
+  }
+});
+
+test('the OMP profile folder made for pots credit setup goes only on a yes, and is not offered once it holds sessions', async t => {
+  for (const [leftovers, session] of [[undefined, false], ['remove', false], ['remove', true]]) {
+    const f = await fixture(t), profile = path.join(f.base, 'home', '.omp', 'profiles', 'api');
+    await fs.mkdir(path.join(profile, 'agent', 'sessions'), { recursive: true });
+    await fs.writeFile(path.join(profile, 'agent', 'agent.db'), 'db');
+    if (session) await fs.writeFile(path.join(profile, 'agent', 'sessions', 'one.jsonl'), '{}');
+    await fs.mkdir(path.join(f.root, 'lane-starter'));
+    await fs.writeFile(path.join(f.root, 'lane-starter', 'credit.json'), JSON.stringify({ version: 1, ompProfileFolder: profile }));
+    const result = await uninstall(f.root, { confirmOffline: true, settings: 'keep', leftovers }, f.deps);
+    assert.equal(result.status, 'uninstalled');
+    assert.equal(await exists(profile), !leftovers || session);
+    const saved = JSON.parse(await fs.readFile(path.join(result.installations[0].savedTo, 'lane-starter', 'credit.json'), 'utf8'));
+    assert.equal(saved.ompProfileFolder, !leftovers || session ? profile : undefined, 'saved settings claim the folder only while it is there');
+    if (session) assert.match(uninstallNotes(result, 'remove'), /holds saved sessions or history, so it was not offered for removal/);
+  }
+});
+
+test('a changed settings entry stops the uninstall and says what differs; only a yes removes it, after saving a copy', async t => {
+  const f = await fixture(t, { claude: entry => ({ ...entry, command: 'other.exe', env: { ...entry.env, TOKEN: 'secret-value' } }) }), asked = [];
+  const stopped = await uninstall(f.root, { confirmOffline: true, settings: 'remove' }, f.deps);
+  assert.equal(stopped.status, 'blocked');
+  assert.match(stopped.installations[0].note, /differs from what Pi on the Side wrote: the program it starts \(command\)\. .*--remove-edited/s);
+  const shown = await uiPreview(f.root, {}, [], f.deps, async () => 'remove', async question => { asked.push(question); return false; });
+  assert.deepEqual([asked.length, shown.extras], [1, { edited: 'keep' }], 'a no ends the questions');
+  assert.doesNotMatch(stopped.installations[0].note + asked[0], /secret-value/, 'what differs is named, never printed');
+  assert.equal(await f.settings(), f.written, 'nothing was changed');
+  const result = await uninstall(f.root, { confirmOffline: true, settings: 'remove', edited: 'remove' }, f.deps);
+  assert.equal(result.status, 'uninstalled');
+  assert.equal(await f.settings(), claudeText(null));
+  const copy = await fs.readFile(path.join(result.installations[0].keptFolder, 'settings-entries', '1-.claude.json'), 'utf8');
+  assert.equal(JSON.parse(copy)['omp-session-bridge'].env.TOKEN, 'secret-value');
+});
+
+test('a Codex entry whose marker lines are gone is removed only on a yes, and the rest of config.toml stays', async t => {
+  const f = await fixture(t), codex = path.join(f.base, 'home', '.codex', 'config.toml'), mine = '# my own server\n[mcp_servers.mine]\ncommand = "keep"\n';
+  const ours = codexBlock(f.root).split('\n').filter(line => !line.startsWith('#')).join('\n');
+  await fs.mkdir(path.dirname(codex));
+  await fs.writeFile(codex, `model = "x"\n\n${ours}\n${mine}`);
+  await writeRecord(f, { assistants: [{ kind: 'codex', file: codex }] });
+  const stopped = await uninstall(f.root, { confirmOffline: true, settings: 'remove' }, f.deps);
+  assert.match(stopped.installations[0].note, /the marker lines around it are gone/);
+  const result = await uninstall(f.root, { confirmOffline: true, settings: 'remove', edited: 'remove' }, f.deps);
+  assert.equal(result.status, 'uninstalled');
+  assert.equal(await fs.readFile(codex, 'utf8'), `model = "x"\n\n\n${mine}`);
+  assert.match(await fs.readFile(path.join(result.installations[0].keptFolder, 'settings-entries', '1-config.toml'), 'utf8'), /\[mcp_servers\.omp-session-bridge\]\nargs/);
+});
+
+test('a changed program file stops the uninstall until the person says to remove it, and a copy is saved; a file of someone else still stops it', async t => {
+  const f = await fixture(t), options = { confirmOffline: true, settings: 'remove', edited: 'remove' };
+  await fs.writeFile(path.join(f.root, 'uninstall.mjs'), 'changed by hand');
+  const stopped = await uninstall(f.root, { confirmOffline: true, settings: 'remove' }, f.deps);
+  assert.deepEqual([stopped.status, stopped.installations[0].items], ['blocked', ['uninstall.mjs']]);
+  assert.match(stopped.installations[0].note, /--remove-edited/);
+  await fs.writeFile(path.join(f.root, 'notes.txt'), 'mine');
+  assert.equal((await uninstall(f.root, options, f.deps)).status, 'blocked');
+  await fs.unlink(path.join(f.root, 'notes.txt'));
+  const result = await uninstall(f.root, options, f.deps);
+  assert.equal(result.status, 'uninstalled');
+  assert.equal(await fs.readFile(path.join(result.installations[0].keptFolder, 'uninstall.mjs'), 'utf8'), 'changed by hand');
+});
+
+// The command line `pots uninstall` for a fixture's install.
+async function cli(f, args, { deps = f.deps, ...more } = {}) {
+  const out = [], code = await main(args, { managed: path.join(f.root, 'runtime', 'managed-x'), stdout: text => out.push(text), stderr: text => out.push(text), interactive: () => false, uninstallDeps: deps, ...more });
+  return { code, out: out.join('\n') };
+}
+// Task Scheduler with one task for the fixture's install, removed only when it holds the text asked for (as windowsTasks does).
+function taskStub(f, description = 'Pi on the Side resume watchdog ' + installationId(f.root)) {
+  const name = installationId(f.root) + '-Resume', map = new Map([[name, `<Task><Description>${description}</Description></Task>`]]);
+  return { name, map, tasks: { query: async task => map.get(task) ?? null, register: async (task, xml) => map.set(task, xml), start: async () => {},
+    remove: async (task, mark) => { const xml = map.get(task); if (xml === undefined) return 'absent'; return xml.includes(mark) ? (map.delete(task), 'removed') : 'foreign'; } } };
+}
+const changedEntry = entry => ({ ...entry, command: 'mine.exe', env: { ...entry.env, TOKEN: 'my-token' } });
+
+test('a stopped uninstall that cannot put a settings file back keeps the copy of the changed entry and says where it is', async t => {
+  const f = await fixture(t, { claude: entry => ({ command: 'mine.exe', args: ['somewhere-else'], env: { TOKEN: 'my-token' } }) });
+  await writeRecord(f, { claudeCode: undefined, assistants: [{ kind: 'claude-desktop', file: f.claudeFile }] });
+  const { tasks } = taskStub(f);
+  // The assistant saves its settings file after our entry was taken out, and then a later step fails.
+  tasks.remove = async () => { await fs.writeFile(f.claudeFile, (await f.settings()).replace('dark', 'light')); throw new Error('no'); };
+  const result = (await uninstall(f.root, { confirmOffline: true, settings: 'remove', edited: 'remove' }, { ...f.deps, tasks })).installations[0];
+  assert.equal(result.reason, 'rollback-failed');
+  const folder = path.join(f.base, 'Pi on the Side kept files');
+  assert.match(await fs.readFile(path.join(folder, 'settings-entries', '1-.claude.json'), 'utf8'), /my-token/);
+  assert.ok(result.note.includes(folder), result.note);
+});
+
+test('when the last delete cannot finish, every other answer is still carried out and the screen names what was done', async t => {
+  const f = await fixture(t, { claude: changedEntry }), agent = path.join(f.base, 'agent'), list = path.join(agent, 'WATCHDOG.yml');
+  const original = 'advisors:\n  - name: reviewer\n    model: x/y\n', copy = list + '.pots-backup-20260101T000000Z';
+  await fs.mkdir(agent); await fs.writeFile(copy, original); await fs.writeFile(list, original.replace('    model: x/y\n', ''));
+  let key = true, release, result;
+  const deps = { ...f.deps, agentFolder: agent, credential: { has: async () => key, remove: async () => { key = false; } },
+    // A program starts inside a folder of the moved install, so that folder cannot be deleted.
+    recover: async (...args) => { const to = await uninstallDefaults.recover(...args); release = await lockFolder(path.join(to, 'sessions')); return to; } };
+  // Released here, not in t.after: the fixture's own cleanup runs first and fails while the folder is held, so later hooks never run.
+  try { result = await cli(f, ['uninstall', '--remove-settings', '--remove-api-key', '--remove-changed-files', '--restore-advisor-line', '--remove-edited'], { deps }); }
+  finally { await release?.(); }
+  assert.equal(result.code, 1);
+  assert.match(result.out, /^Pi on the Side was removed, except for one thing\./);
+  assert.equal(key, false, 'the saved key was deleted');
+  assert.equal(await exists(copy), false, 'the advisor copy was deleted');
+  assert.equal(await fs.readFile(list, 'utf8'), original, 'the advisor line was put back');
+  for (const text of ['your saved API key', 'is back in', copy, path.join(f.base, 'Pi on the Side kept files'), 'Pi on the Side Recovery']) assert.ok(result.out.includes(text), text + '\n' + result.out);
+  assert.doesNotMatch(result.out, /Left for you to do: nothing/);
+});
+
+test('putting the advisor line back never splits text in the advisor\'s instructions', async t => {
+  const f = await fixture(t), list = path.join(f.base, 'WATCHDOG.yml');
+  const before = 'advisors:\n  - name: A\n    model: x/y\n    instructions: |\n      Check tests.\n      # Never skip this\n';
+  await fs.writeFile(list + '.pots-backup-1', before);
+  await fs.writeFile(list, before.replace('    model: x/y\n', '').replace('Check tests', 'Check all tests'));
+  assert.equal((await removedLine(f.base)).next.toString(), before.replace('Check tests', 'Check all tests'));
+});
+
+test('a Codex file that Setup created goes with its folder when the changed entry was all it held', async t => {
+  const f = await fixture(t), codex = path.join(f.base, 'home', '.codex', 'config.toml');
+  await fs.mkdir(path.dirname(codex));
+  await fs.writeFile(codex, codexBlock(f.root).split('\n').filter(line => !line.startsWith('#')).join('\n'));
+  await writeRecord(f, { assistants: [{ kind: 'codex', file: codex, createdFile: true }], createdDirs: [path.dirname(codex)] });
+  assert.equal((await uninstall(f.root, { confirmOffline: true, settings: 'remove', edited: 'remove' }, f.deps)).status, 'uninstalled');
+  assert.equal(await exists(path.dirname(codex)), false);
+});
+
+test('the advice given for a changed entry or file is advice that works', async t => {
+  // A Codex entry written in a form that cannot be cut safely: no flag or question removes it, so none is offered.
+  const f = await fixture(t, { claude: changedEntry }), codex = path.join(f.base, 'home', '.codex', 'config.toml');
+  await fs.mkdir(path.dirname(codex));
+  await fs.writeFile(codex, `[mcp_servers]\nomp-session-bridge.command = ${JSON.stringify(path.join(f.root, 'mcp.mjs'))}\n`);
+  await writeRecord(f, { claudeCode: undefined, assistants: [{ kind: 'codex', file: codex }] });
+  const stuck = (await uninstall(f.root, { confirmOffline: true, settings: 'remove', edited: 'remove' }, f.deps)).installations[0].note;
+  assert.match(stuck, /Next: delete that entry yourself/);
+  assert.doesNotMatch(stuck, /--remove-edited|answer yes/);
+  // Another changed entry is still asked about.
+  await writeRecord(f, { assistants: [{ kind: 'codex', file: codex }] });
+  const asked = [];
+  await askExtras([f.root], {}, f.deps, async question => { asked.push(question); return false; });
+  assert.ok(asked[0]?.includes(f.claudeFile), asked[0]);
+
+  // pots uninstall --all with an answer flag lists what it would remove and names the flag that is missing.
+  const g = await fixture(t), script = path.join(g.root, 'launchers', 'lane', 'Start-OMP.ps1');
+  await fs.mkdir(path.dirname(script), { recursive: true }); await fs.writeFile(script, 'mine');
+  const shown = await cli(g, ['uninstall', '--all', '--keep-changed-files']);
+  assert.equal(shown.code, 0, shown.out);
+  assert.ok(shown.out.includes('pots uninstall --all --confirm-offline --keep-changed-files'), shown.out);
+});
+
+test('the install record names only helper files 1.0.22 knows, and the copy in the install folder still offers the advisor line', async t => {
+  const f = await fixture(t), node = path.join(f.base, 'node.exe'), release = path.join(f.root, 'runtime', 'managed-1', 'versions', '9.9.9');
+  const code = await fs.readFile(new URL('../src/advisor-roster.mjs', import.meta.url));
+  await fs.writeFile(node, 'node'); await fs.unlink(path.join(f.root, 'uninstall.mjs'));
+  await fs.mkdir(path.join(release, 'src'), { recursive: true });
+  await fs.writeFile(path.join(release, 'src', 'advisor-roster.mjs'), code);
+  await fs.writeFile(path.join(release, 'release.json'), JSON.stringify({ release: '9.9.9', files: { 'src/advisor-roster.mjs': hash(code) } }));
+  await fs.writeFile(path.join(f.root, 'runtime', 'managed-1', 'current.json'), JSON.stringify({ current: '9.9.9' }));
+  await writeRecord(f, { software: {} });
+  await registerInstallation(f.root, { nodeExecutable: node, registry: f.deps.registry });
+  const record = JSON.parse(await fs.readFile(path.join(f.root, 'uninstall-record.json'), 'utf8'));
+  // 1.0.22's list: after `update rollback` its uninstaller refuses a record that names any other helper.
+  assert.deepEqual(Object.keys(record.software).filter(name => !name.startsWith('runtime/') && !['uninstall.mjs', 'clients.mjs', 'control.mjs', 'commands.mjs', 'pots.ico'].includes(name)), []);
+
+  const agent = path.join(f.base, 'agent'), list = path.join(agent, 'WATCHDOG.yml'), original = 'advisors:\n  - name: reviewer\n    model: x/y\n';
+  await fs.mkdir(agent); await fs.writeFile(list + '.pots-backup-1', original); await fs.writeFile(list, original.replace('    model: x/y\n', ''));
+  const installed = await import(pathToFileURL(path.join(f.root, 'uninstall.mjs')));
+  const result = await installed.uninstall(f.root, { confirmOffline: true, settings: 'remove', advisorLine: 'restore' }, { ...f.deps, agentFolder: agent });
+  assert.equal(result.status, 'uninstalled', JSON.stringify(result));
+  assert.equal(await fs.readFile(list, 'utf8'), original);
+});
+
+test('a pots command or Claude instructions that another install took over are never offered or deleted', async t => {
+  const f = await fixture(t), other = await fixture(t), command = path.join(f.base, 'pots.cmd'), skill = path.join(f.base, 'home', '.claude', 'skills', 'pi-on-the-side', 'SKILL.md');
+  await fs.mkdir(path.dirname(skill), { recursive: true });
+  await fs.writeFile(command, `node "${path.join(other.root, 'runtime', 'bridge.mjs')}" %*`);
+  await fs.writeFile(skill, 'instructions of the other install');
+  await writeRecord(other, { assistants: [{ kind: 'claude-skill', file: skill, sha256: hash('instructions of the other install') }] });
+  await writeRecord(f, { assistants: [{ kind: 'claude-skill', file: skill, sha256: hash('mine') }, { kind: 'pots-command', file: command, sha256: hash('my command') }] });
+  f.registrations.set(other.record.id, { root: other.root });
+  const asked = [];
+  await askExtras([f.root], {}, f.deps, async question => { asked.push(question); return true; });
+  assert.deepEqual(asked, []);
+  const result = await uninstall(f.root, { confirmOffline: true, settings: 'remove', leftovers: 'remove' }, f.deps);
+  assert.equal(result.status, 'uninstalled');
+  assert.deepEqual([await exists(command), await exists(skill)], [true, true]);
+  assert.match(uninstallNotes(result, 'remove'), /no longer belongs to the removed install/);
+  assert.doesNotMatch(uninstallNotes(result, 'remove'), /files you changed|were changed after Setup/);
+});
+
+test('Claude instructions that another install also uses stay until that install goes', async t => {
+  const a = await fixture(t), b = await fixture(t), skill = path.join(a.base, 'home', '.claude', 'skills', 'pi-on-the-side', 'SKILL.md');
+  await fs.mkdir(path.dirname(skill), { recursive: true }); await fs.writeFile(skill, 'the same instructions');
+  for (const one of [a, b]) await writeRecord(one, { assistants: [{ kind: 'claude-skill', file: skill, sha256: hash('the same instructions') }] });
+  a.registrations.set(b.record.id, { root: b.root });
+  const result = await uninstall(a.root, { confirmOffline: true, settings: 'remove', leftovers: 'remove' }, a.deps);
+  assert.equal(result.status, 'uninstalled');
+  assert.ok(await exists(skill), 'the other install still uses it');
+  assert.ok(uninstallNotes(result, 'remove').includes(skill));
+  assert.equal((await uninstall(b.root, { confirmOffline: true, settings: 'remove' }, b.deps)).status, 'uninstalled');
+  assert.equal(await exists(skill), false);
+});
+
+test('a settings entry that belongs to another install is never removed, even with --remove-edited', async t => {
+  const theirs = entry => ({ ...entry, args: ['C:\\another-install\\mcp.mjs'], env: { OMP_BRIDGE_STATE: 'C:\\another-install\\connections' } });
+  const f = await fixture(t, { claude: theirs });
+  f.registrations.set('other', { root: 'C:\\another-install' });
+  const result = await uninstall(f.root, { confirmOffline: true, settings: 'remove', edited: 'remove' }, f.deps);
+  assert.equal(result.status, 'blocked');
+  assert.equal(await f.settings(), f.written);
+  assert.doesNotMatch(result.installations[0].note, /--remove-edited|answer yes/);
+});
+
+test('a scheduled task whose description was changed is named, and removed only on a yes, after saving a copy', async t => {
+  for (const task of [undefined, 'remove']) {
+    const f = await fixture(t), stub = taskStub(f, 'mine now'), deps = { ...f.deps, tasks: stub.tasks }, asked = [];
+    if (!task) {
+      await askExtras([f.root], {}, deps, async question => { asked.push(question); return false; });
+      assert.ok(asked.some(question => question.includes(stub.name)), asked.join('\n'));
+    }
+    const result = await cli(f, ['uninstall', '--remove-settings', ...(task ? ['--remove-edited'] : [])], { deps });
+    assert.equal(result.code, 0, result.out);
+    assert.equal(stub.map.has(stub.name), !task);
+    assert.ok(result.out.includes(stub.name), result.out);
+    if (task) assert.match(await fs.readFile(path.join(f.base, 'Pi on the Side kept files', 'scheduled-task', stub.name + '.xml'), 'utf16le'), /mine now/);
+  }
+});
+
+test('pots uninstall --all blocked by one install says why, not what another install would have done', async t => {
+  const f = await fixture(t), g = await fixture(t);
+  for (const one of [f, g]) f.registrations.set(one.record.id, { root: one.root, command: one.record.command });
+  await fs.writeFile(path.join(g.root, 'owner-note.txt'), 'mine');
+  const result = await cli(f, ['uninstall', '--all', '--confirm-offline', '--remove-settings']);
+  assert.equal(result.code, 1);
+  assert.match(result.out, /a file that Pi on the Side did not make/);
+  assert.doesNotMatch(result.out, /The files are in/);
+});
+
+test('a file that cannot be removed is named for what it is', async t => {
+  for (const [kind, what] of [['claude-skill', 'instructions for Claude'], ['pots-command', 'pots command']]) {
+    const f = await fixture(t), file = path.join(f.base, 'blocked');
+    await fs.mkdir(file);
+    await writeRecord(f, { assistants: [{ kind, file, sha256: hash('x') }] });
+    const note = (await uninstall(f.root, { confirmOffline: true }, f.deps)).installations[0].note;
+    assert.ok(note.includes(what) && note.includes(file), note);
+    assert.doesNotMatch(note, /omp-session-bridge/);
+  }
+});
+
+test('the Settings > Apps window asks about a saved API key and changed files too, and an answer of no keeps them', async t => {
+  for (const answer of [true, false]) {
+    const f = await fixture(t), script = path.join(f.root, 'launchers', 'lane', 'Start-OMP.ps1'), asked = [];
+    await fs.mkdir(path.dirname(script), { recursive: true });
+    await fs.writeFile(script, 'edited by hand');
+    const deps = { ...f.deps, credential: { has: async () => true, remove: async () => {} } };
+    const shown = await uiPreview(f.root, {}, [], deps, async () => 'remove', async question => { asked.push(question); return answer; });
+    assert.equal(shown.preview.status, 'preview');
+    assert.deepEqual(shown.extras, answer ? { apiKey: 'remove', leftovers: 'remove' } : { apiKey: 'keep', leftovers: 'keep' });
+    assert.match(asked[0], /Other tools on this PC may use it/);
+    assert.ok(asked[1].includes(script), asked[1]);
+  }
 });

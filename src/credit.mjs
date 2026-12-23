@@ -1,12 +1,13 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { readJson } from './control.mjs';
-import { runPowerShell } from './uninstall.mjs';
+import { runPowerShell, CREDIT_RESOURCE, CREDIT_USER } from './uninstall.mjs';
 
 // Credit-first lanes (docs/lane-starter.md, "Use your API credit first"). The key lives in the Windows credential store and is read only by Windows
 // PowerShell 5.1 (PowerShell 7 cannot open the store): inside the check below and inside the helper that opens the lane window. It never enters Node,
 // a file, a command argument or the log; the lane window's environment is the only place it is set.
-export const CREDIT_RESOURCE = 'OMP-Anthropic-API', CREDIT_USER = 'api', CREDIT_PROFILE = 'api';
+export { CREDIT_RESOURCE, CREDIT_USER };
+export const CREDIT_PROFILE = 'api';
 // The words of an empty-credit answer. One constant, so a watcher can use the same one.
 export const CREDIT_EMPTY = /credit balance|balance is too low|billing/i;
 

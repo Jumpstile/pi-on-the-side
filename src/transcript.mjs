@@ -818,9 +818,10 @@ function inertTailRow(row) {
 const MAX_ENTRIES = 100000, MAX_ROW = 8 * 1024 * 1024, CHUNK = 262144;
 const hash = value => crypto.createHash('sha256').update(value).digest('hex');
 const textHash = text => hash(Buffer.from(text, 'utf16le'));
-const fail = (nativeFailure = 'native_snapshot_invalid') => { throw Object.assign(Error('native lineage unconfirmed'), {nativeFailure}); };
+// One fixed name per check: it is all the log says about a refusal (never a message text or a path).
+const fail = nativeFailure => { throw Object.assign(Error('native lineage unconfirmed'), {nativeFailure}); };
 function canonical(value, depth = 0) {
-  if (depth > 128) fail();
+  if (depth > 128) fail('native_depth');
   if (value === null || typeof value !== 'object') return JSON.stringify(value);
   if (Array.isArray(value)) return '[' + value.map(v => canonical(v, depth + 1)).join(',') + ']';
   return '{' + Object.keys(value).sort().filter(k => value[k] !== undefined)
@@ -838,15 +839,15 @@ function identity(entry) {
   if (!entry || typeof entry.id !== 'string' || !entry.id || entry.id.length > 256 ||
       typeof entry.type !== 'string' || !entry.type || entry.type.length > 128 ||
       !(entry.parentId === null || typeof entry.parentId === 'string') ||
-      (entry.activeLeafId !== undefined && entry.activeLeafId !== null && typeof entry.activeLeafId !== 'string')) fail();
+      (entry.activeLeafId !== undefined && entry.activeLeafId !== null && typeof entry.activeLeafId !== 'string')) fail('native_entry_shape');
   const role = entry.type === 'message' ? entry.message?.role : undefined;
-  if (entry.type === 'message' && typeof role !== 'string') fail();
+  if (entry.type === 'message' && typeof role !== 'string') fail('native_entry_shape');
   return [entry.id, entry.parentId, entry.type, entry.activeLeafId ?? null, entry.activeLeafId !== undefined,
     role ?? null, role === 'user' ? digest(entry.message) : null, entry.timestamp ?? null];
 }
 function snapshot(manager) {
   const entries = manager.getEntries(), leaf = manager.getLeafId(), branch = manager.getBranch();
-  if (!Array.isArray(entries) || entries.length > MAX_ENTRIES || !Array.isArray(branch)) fail();
+  if (!Array.isArray(entries) || entries.length > MAX_ENTRIES || !Array.isArray(branch)) fail('native_entries_invalid');
   const rows = [], ids = new Set(), byId = new Map();
   for (const entry of entries) {
     const row = identity(entry);
@@ -891,7 +892,7 @@ export function invokeNativeAdmission(capture) {
   if (!capture) return;
   guard(capture);
   const now = snapshot(capture.manager);
-  if (now.leaf !== capture.anchor || now.rows.length !== capture.prefixCount || now.rowsDigest !== capture.prefixDigest) fail();
+  if (now.leaf !== capture.anchor || now.rows.length !== capture.prefixCount || now.rowsDigest !== capture.prefixDigest) fail('native_anchor_moved');
   capture.invoked = true;
 }
 export function observeNativeAdmission(capture, phase, event, ownedPhaseToken) {
@@ -910,9 +911,9 @@ export function observeNativeAdmission(capture, phase, event, ownedPhaseToken) {
           ++capture.inputCount !== 1 || event.source !== 'extension' || event.images?.length || textHash(event.text) !== capture.textHash) fail('native_event_order');
     } else if (phase === 'before_agent_start') {
       const promptReason = event.reason === undefined || event.reason === 'prompt';
-      if (!promptReason || event.images?.length) fail();
+      if (!promptReason || event.images?.length) fail('native_prompt_reason');
       if (capture.continuationToken) {
-        if (capture.continuationToken.valid === false) fail();
+        if (capture.continuationToken.valid === false) fail('native_continuation_conflict');
         validateNative(capture);
         capture.continuationToken = undefined; // One prompt per accepted owned nonterminal END.
       } else if (capture.promptCount === 1) {
@@ -922,16 +923,16 @@ export function observeNativeAdmission(capture, phase, event, ownedPhaseToken) {
         // authorized, until that exact owned phase supplies a true END.
         capture.pendingPreparation = ownedPhaseToken;
       } else {
-        if (++capture.promptCount !== 1 || textHash(event.prompt) !== capture.textHash) fail();
+        if (++capture.promptCount !== 1 || textHash(event.prompt) !== capture.textHash) fail('native_prompt_mismatch');
         const now = snapshot(capture.manager);
-        if (now.rows.slice(capture.prefixCount).some(row => row[5] === 'user')) fail();
+        if (now.rows.slice(capture.prefixCount).some(row => row[5] === 'user')) fail('native_user_count');
       }
     } else if (event?.message?.role === 'user') {
       const message = event.message, text = userText(message);
       if (text === undefined || textHash(text) !== capture.textHash || text.length !== capture.textLength ||
-          !Number.isSafeInteger(message.timestamp) || message.timestamp <= 0) fail();
+          !Number.isSafeInteger(message.timestamp) || message.timestamp <= 0) fail('native_user_mismatch');
       if (phase === 'message_start') {
-        if (++capture.userStartCount !== 1 || capture.promptCount !== 1) fail();
+        if (++capture.userStartCount !== 1 || capture.promptCount !== 1) fail('native_event_order');
         capture.userStamp = userStamp(message);
         // Extension observers are awaited individually; native persistence may
         // land between observers of the same event. Pin an exact resident user
@@ -939,7 +940,7 @@ export function observeNativeAdmission(capture, phase, event, ownedPhaseToken) {
         const accepted = nativeUserSnapshot(capture, true);
         if (accepted) { capture.userId = accepted.userId; capture.userDigest = accepted.userDigest; }
       } else {
-        if (++capture.userEndCount !== 1 || capture.userStartCount !== 1 || capture.userStamp !== userStamp(message)) fail();
+        if (++capture.userEndCount !== 1 || capture.userStartCount !== 1 || capture.userStamp !== userStamp(message)) fail('native_event_order');
         const accepted = nativeUserSnapshot(capture, true);
         if (accepted) { capture.userId = accepted.userId; capture.userDigest = accepted.userDigest; }
       }
@@ -986,6 +987,34 @@ export function nativeAssistantStamp(message) {
       digest:digest([message.timestamp,message.provider,message.model,message.stopReason,message.responseId,message.content])});
   } catch { return; }
 }
+// What OMP writes can differ from what it holds in memory (session-persistence.ts, prepareEntryForPersistence): a string
+// over 500,000 characters is cut and marked, and image or audio data of 1,024 characters or more becomes the hash of its
+// bytes. A block carrying a provider signature is written whole. The disk row must be exactly that form of the resident one.
+const PERSIST_CHARS = 500000, PERSIST_NOTICE = '\n\n[Session persistence truncated large content]';
+const SIGNED = { thinking: 'thinkingSignature', text: 'textSignature', toolCall: 'thoughtSignature', redactedThinking: 'data' };
+function persisted(value, key) {
+  if (typeof value === 'string') {
+    if (value.length <= PERSIST_CHARS || ['thinkingSignature', 'textSignature', 'thoughtSignature'].includes(key)) return value;
+    let end = PERSIST_CHARS - PERSIST_NOTICE.length;
+    const last = value.charCodeAt(end - 1);
+    if (last >= 0xd800 && last <= 0xdbff) end--;
+    return value.slice(0, end) + PERSIST_NOTICE;
+  }
+  if (Array.isArray(value)) return value.map(item => persisted(item, key));
+  if (value === null || typeof value !== 'object' || (Object.hasOwn(SIGNED, value.type) && value[SIGNED[value.type]])) return value;
+  if (key === 'content' && (value.type === 'image' || value.type === 'audio') && typeof value.data === 'string' &&
+      value.data.length >= 1024 && !value.data.startsWith('blob:sha256:'))
+    return { ...value, data: 'blob:sha256:' + hash(Buffer.from(value.data, 'base64')) };
+  return Object.fromEntries(Object.entries(value).map(([name, item]) => [name, persisted(item, name)]));
+}
+// For an OpenAI reasoning reply OMP also leaves the thinking signature out on disk when the reply's providerPayload already
+// holds it (stripReplayedReasoningSignatures). Only that absence is allowed.
+function persistedStampDigest(resident, disk) {
+  if (resident.providerPayload?.type === 'openaiResponsesHistory' && Array.isArray(disk?.content))
+    resident = { ...resident, content: resident.content.map((block, i) =>
+      block?.type === 'thinking' && disk.content[i]?.thinkingSignature === undefined ? { ...block, thinkingSignature: undefined } : block) };
+  return nativeAssistantStamp({ ...resident, content: persisted(resident.content, 'content') })?.digest;
+}
 function endpointEntry(native, stamp) {
   let found;
   for (const entry of native.entries) {
@@ -1000,60 +1029,72 @@ const compactionIdentity = entry => digest([identity(entry), entry.firstKeptEntr
 function compactionEnd(capture, native, stamp, previousStamp) {
   if (!stamp) fail('native_compaction_unconfirmed');
   const branch = native.branchIds, userAt = branch.indexOf(native.userId);
-  let compactAt = branch.length - 1;
+  const endpoint = endpointEntry(native, stamp), endpointAt = branch.indexOf(endpoint.id);
+  if (capture.ids.has(endpoint.id) || endpointAt < 0) fail('native_endpoint_mismatch');
+  // The last compaction before the reply: OMP can compact again after its final reply and before it reports the end.
+  let compactAt = endpointAt - 1;
   while (compactAt >= 0 && native.byId.get(branch[compactAt]).type !== 'compaction') compactAt--;
   const compact = native.byId.get(branch[compactAt]), keptAt = branch.indexOf(compact?.firstKeptEntryId);
   if (!compact || capture.ids.has(compact.id) || compactAt <= userAt || keptAt <= userAt || keptAt >= compactAt)
     fail('native_compaction_unconfirmed');
-  const endpoint = endpointEntry(native, stamp), endpointAt = branch.indexOf(endpoint.id);
-  if (capture.ids.has(endpoint.id) || endpointAt <= compactAt) fail('native_endpoint_mismatch');
-  for (let i = endpointAt + 1; i < branch.length; i++)
-    if (native.byId.get(branch[i]).type === 'message') fail('native_endpoint_mismatch');
-  let rebasesPrevious = false;
+  // After the reply only what OMP adds to it may follow: the results of its own tool calls and, once one of those is there,
+  // a tool hook's developer message. A later reply or user turn, or a developer message on its own, still refuses.
+  const calls = new Set(endpoint.message.content.filter(block => block?.type === 'toolCall').map(block => block.id));
+  const made = calls.size;
+  for (let i = endpointAt + 1; i < branch.length; i++) {
+    const { type, message } = native.byId.get(branch[i]);
+    if (type !== 'message' || (message.role === 'developer' && calls.size < made) ||
+        (message.role === 'toolResult' && calls.delete(message.toolCallId))) continue;
+    fail('native_message_after_endpoint');
+  }
+  // The earlier END's reply: summarized away by this compaction, or kept by it and followed by this one.
+  let rebasesPrevious = false, keepsPrevious = false;
   if (previousStamp) {
     const previous = endpointEntry(native, previousStamp), previousAt = branch.indexOf(previous.id);
     rebasesPrevious = previousAt > userAt && previousAt < keptAt;
+    keepsPrevious = previousAt >= keptAt && previousAt < endpointAt;
   }
   return Object.freeze({compactionId:compact.id,compactionDigest:compactionIdentity(compact),
-    endpointId:endpoint.id,endpointDigest:stamp.digest,stamp,rebasesPrevious});
+    endpointId:endpoint.id,endpointDigest:stamp.digest,stamp,rebasesPrevious,keepsPrevious});
 }
 export function nativeCompactionEnd(capture, stamp, previousStamp, willContinue, onRefused) {
   try { return compactionEnd(capture, validateNative(capture, willContinue === true), stamp, previousStamp); }
   catch (error) { onRefused?.(capture.failure ?? error?.nativeFailure ?? 'native_snapshot_invalid'); }
 }
-function nativeAuthorityDigest(capture, native) {
-  const bound = capture.compactionEnd;
-  if (!bound) return native.rowsDigest;
+function nativeAuthorityDigest(capture, native, count = native.rows.length) {
+  const bound = capture.compactionEnd, rowsDigest = count === native.rows.length ? native.rowsDigest : digest(native.rows.slice(0, count));
+  if (!bound) return rowsDigest;
   const current = compactionEnd(capture, native, bound.stamp);
   if (current.compactionId !== bound.compactionId || current.compactionDigest !== bound.compactionDigest ||
       current.endpointId !== bound.endpointId || current.endpointDigest !== bound.endpointDigest)
-    fail('native_endpoint_mismatch');
-  return digest([native.rowsDigest,bound.compactionId,bound.compactionDigest,bound.endpointId,bound.endpointDigest]);
+    fail('native_endpoint_moved');
+  return digest([rowsDigest,bound.compactionId,bound.compactionDigest,bound.endpointId,bound.endpointDigest]);
 }
 
 // JSON.parse alone accepts duplicate object keys. Reject them (including escaped
 // equivalents) before parsing, with bounded row bytes/depth and fatal UTF-8.
 function strictRow(bytes) {
-  const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes), stack = [];
+  const parse = read => { try { return read(); } catch { fail('native_row_invalid'); } };
+  const text = parse(() => new TextDecoder('utf-8', { fatal: true }).decode(bytes)), stack = [];
   for (let i = 0; i < text.length; i++) {
     const c = text[i];
     if (c === '"') {
       const start = i++;
       while (i < text.length && text[i] !== '"') { if (text[i] === '\\') i++; i++; }
-      if (i >= text.length) fail();
+      if (i >= text.length) fail('native_row_invalid');
       let j = i + 1; while (/\s/.test(text[j] ?? '') && j < text.length) j++;
       if (text[j] === ':') {
-        const keys = stack.at(-1), key = JSON.parse(text.slice(start, i + 1));
-        if (!(keys instanceof Set) || keys.has(key)) fail();
+        const keys = stack.at(-1), key = parse(() => JSON.parse(text.slice(start, i + 1)));
+        if (!(keys instanceof Set) || keys.has(key)) fail('native_row_invalid');
         keys.add(key);
       }
     } else if (c === '{' || c === '[') {
-      if (stack.length >= 128) fail();
+      if (stack.length >= 128) fail('native_row_invalid');
       stack.push(c === '{' ? new Set() : null);
     } else if (c === '}' || c === ']') stack.pop();
   }
-  const row = JSON.parse(text);
-  if (!row || typeof row !== 'object' || Array.isArray(row)) fail();
+  const row = parse(() => JSON.parse(text));
+  if (!row || typeof row !== 'object' || Array.isArray(row)) fail('native_row_invalid');
   return row;
 }
 const fileIdentity = stat => ({ dev: stat.dev.toString(), ino: stat.ino.toString(), size: Number(stat.size),
@@ -1064,38 +1105,58 @@ async function scanFile(handle, size, capture, signal, onRow) {
     guard(capture, signal);
     const buffer = Buffer.alloc(Math.min(CHUNK, size - cursor));
     const { bytesRead } = await handle.read(buffer, 0, buffer.length, cursor);
-    if (bytesRead !== buffer.length) fail();
+    if (bytesRead !== buffer.length) fail('native_short_read');
     hash.update(buffer); cursor += bytesRead;
     if (onRow) {
       let start = 0;
       for (let i = 0; i < buffer.length; i++) if (buffer[i] === 10) {
         const part = buffer.subarray(start, i); length += part.length;
-        if (!length || length > MAX_ROW) fail();
+        if (!length || length > MAX_ROW) fail('native_row_length');
         pending.push(part); onRow(strictRow(Buffer.concat(pending, length)), length + 1);
         pending = []; length = 0; start = i + 1;
       }
       if (start < buffer.length) { const part = buffer.subarray(start); pending.push(part); length += part.length; }
-      if (length > MAX_ROW) fail();
+      if (length > MAX_ROW) fail('native_row_length');
     }
     await new Promise(resolve => setImmediate(resolve));
   }
-  if (length) fail();
+  if (length) fail('native_partial_row');
   return hash.digest('hex');
 }
+// OMP goes on writing after it reports the end (an advisor card, the session's name). A check that saw the session or its
+// file move starts over; every attempt applies every check.
+const MOVED = new Set(['native_file_changed_at_open', 'native_row_count', 'native_content_changed', 'native_file_changed',
+  'native_session_changed', 'native_changed_after_proof', 'native_changed_before_accept', 'native_partial_row',
+  'native_short_read', 'native_file_error']);
 export async function reconcileNativeAdmission(capture, options = {}) {
+  for (let attempt = 1; ; attempt++) {
+    const failure = await verifyNativeAdmission(capture, options);
+    if (!failure) return true;
+    if (attempt === 4 || !MOVED.has(failure)) {
+      try { options.onFailure?.({failure}); } catch {}
+      return false;
+    }
+    await new Promise(resolve => setTimeout(resolve, APPEND_WAIT_MS));
+  }
+}
+// The name of the check that refused, or nothing when every check held.
+async function verifyNativeAdmission(capture, options) {
   let handle;
   try {
     guard(capture, options.signal);
     // Initial production is one-use. A final semantic revalidation may replace
     // only this live operation's exact previously produced proof.
-    if (capture.producedProof ? options.previousProof !== capture.producedProof : options.previousProof !== undefined) fail();
+    if (capture.producedProof ? options.previousProof !== capture.producedProof : options.previousProof !== undefined) fail('native_proof_reused');
     const native = validateNative(capture), file = capture.rawFence.file;
+    // OMP may still write while this is checked, but a message written since the first check means it has not finished.
+    capture.checkedRows ??= native.rows.length;
+    if (native.rows.slice(capture.checkedRows).some(row => row[2] === 'message')) fail('native_message_after_endpoint');
     const boundEnd = capture.compactionEnd, authorityDigest = nativeAuthorityDigest(capture, native);
     await plain(file);
     const pathBefore = fileIdentity(await fs.lstat(file, { bigint: true }));
     handle = await fs.open(file, 'r');
     const opened = fileIdentity(await handle.stat({ bigint: true }));
-    if (digest(opened) !== digest(pathBefore) || !Number.isSafeInteger(opened.size) || opened.size <= 0) fail();
+    if (digest(opened) !== digest(pathBefore) || !Number.isSafeInteger(opened.size) || opened.size <= 0) fail('native_file_changed_at_open');
     let headerSeen = false, entryIndex = 0, titleSeen = false;
     const contentDigest = await scanFile(handle, opened.size, capture, options.signal, (row, rowBytes) => {
       if (!headerSeen) {
@@ -1104,21 +1165,31 @@ export async function reconcileNativeAdmission(capture, options = {}) {
             !same(row.cwd, capture.binding.cwd) || untitledDigest(row) !== native.headerDigest) fail('native_header_invalid');
         headerSeen = true; return;
       }
-      if (entryIndex >= native.rows.length || digest(identity(row)) !== digest(native.rows[entryIndex++])) fail();
-      if (boundEnd && ((row.id === boundEnd.endpointId && nativeAssistantStamp(row.message)?.digest !== boundEnd.endpointDigest) ||
-          (row.id === boundEnd.compactionId && compactionIdentity(row) !== boundEnd.compactionDigest)))
-        fail('native_endpoint_mismatch');
+      if (entryIndex >= native.rows.length) fail('native_row_count');
+      const at = entryIndex++;
+      if (digest(identity(row)) !== digest(native.rows[at])) {
+        // Only a user row's digest covers its content, so only there can OMP's stored form differ.
+        const held = native.entries[at];
+        if (held.message?.role !== 'user' || digest(identity(row)) !== digest(identity({ ...held, message: persisted(held.message) })))
+          fail('native_row_mismatch');
+      }
+      // nativeAuthorityDigest already held the resident endpoint to the exact END reply.
+      if (row.id === boundEnd?.endpointId &&
+          nativeAssistantStamp(row.message)?.digest !== persistedStampDigest(native.byId.get(row.id).message, row.message))
+        fail('native_endpoint_disk_mismatch');
+      if (row.id === boundEnd?.compactionId && compactionIdentity(row) !== boundEnd.compactionDigest)
+        fail('native_compaction_disk_mismatch');
     });
-    if (!headerSeen || entryIndex !== native.rows.length) fail();
+    if (!headerSeen || entryIndex !== native.rows.length) fail('native_row_count');
     // A second full hash authenticates all bytes, not just admission projections.
-    if (await scanFile(handle, opened.size, capture, options.signal) !== contentDigest) fail();
+    if (await scanFile(handle, opened.size, capture, options.signal) !== contentDigest) fail('native_content_changed');
     await plain(file);
     if (digest(fileIdentity(await handle.stat({ bigint: true }))) !== digest(opened) ||
-        digest(fileIdentity(await fs.lstat(file, { bigint: true }))) !== digest(opened)) fail();
+        digest(fileIdentity(await fs.lstat(file, { bigint: true }))) !== digest(opened)) fail('native_file_changed');
     const after = validateNative(capture);
     if (after.rowsDigest !== native.rowsDigest || after.branchDigest !== native.branchDigest || after.leaf !== native.leaf ||
         after.headerDigest !== native.headerDigest || capture.compactionEnd !== boundEnd ||
-        nativeAuthorityDigest(capture, after) !== authorityDigest) fail();
+        nativeAuthorityDigest(capture, after) !== authorityDigest) fail('native_session_changed');
     const evidence = { kind: 'native-lineage-v1', host: capture.host, operationId: capture.operationId,
       ownerEpoch: capture.ownerEpoch, managerToken: capture.managerToken, sessionId: capture.binding.sessionId,
       planId: capture.binding.planId, step: capture.binding.step,
@@ -1131,36 +1202,41 @@ export async function reconcileNativeAdmission(capture, options = {}) {
       nativeDigest: authorityDigest, headerDigest: native.headerDigest,
       fileDev: opened.dev, fileIno: opened.ino, byteLength: opened.size, contentDigest };
     guard(capture, options.signal);
-    await options.onVerified?.(evidence);
+    try { await options.onVerified?.(evidence); } catch { fail('admission_proof_persist_failed'); }
     guard(capture, options.signal);
     // A proof persisted during navigation or a rewrite cannot advance the step.
     const committed = validateNative(capture);
     if (committed.rowsDigest !== native.rowsDigest || committed.branchDigest !== native.branchDigest || committed.headerDigest !== native.headerDigest ||
         capture.compactionEnd !== boundEnd || nativeAuthorityDigest(capture, committed) !== authorityDigest ||
         digest(fileIdentity(await handle.stat({ bigint: true }))) !== digest(opened) ||
-        digest(fileIdentity(await fs.lstat(file, { bigint: true }))) !== digest(opened)) fail();
+        digest(fileIdentity(await fs.lstat(file, { bigint: true }))) !== digest(opened)) fail('native_changed_after_proof');
     guard(capture, options.signal);
     const finalNative = validateNative(capture);
     if (finalNative.rowsDigest !== native.rowsDigest || finalNative.branchDigest !== native.branchDigest ||
         finalNative.headerDigest !== native.headerDigest || capture.compactionEnd !== boundEnd ||
-        nativeAuthorityDigest(capture, finalNative) !== authorityDigest) fail();
+        nativeAuthorityDigest(capture, finalNative) !== authorityDigest) fail('native_changed_before_accept');
     capture.producedProof = evidence;
-    return true;
+    capture.producedRows = native.rows.length;
   } catch (error) {
-    try { options.onFailure?.({failure:error?.nativeFailure ?? 'native_snapshot_invalid'}); } catch {}
-    return false;
+    // An error that no check raised: a file system one carries a code, anything else stays native_snapshot_invalid.
+    return error?.nativeFailure ?? (typeof error?.code === 'string' ? 'native_file_error' : 'native_snapshot_invalid');
   }
   finally { await handle?.close().catch(() => {}); }
 }
 
 // Synchronous advancement boundary after the supervisor's last await. A saved
 // proof is not a substitute for the still-live captured owner/manager/epoch.
-export function commitNativeAdmission(capture, evidence) {
-  guard(capture);
-  if (capture.producedProof !== evidence || capture.consumed) return false;
-  const current = validateNative(capture);
-  if (nativeAuthorityDigest(capture, current) !== evidence.nativeDigest || current.branchDigest !== evidence.branchDigest ||
-      current.headerDigest !== evidence.headerDigest || current.leaf !== evidence.leafId) return false;
+export function commitNativeAdmission(capture, evidence, onFailure) {
+  const report = failure => { try { onFailure?.({failure}); } catch {} };
+  try {
+    guard(capture);
+    if (capture.producedProof !== evidence || capture.consumed) { report('native_proof_reused'); return false; }
+    const current = validateNative(capture), held = capture.producedRows;
+    // Entries OMP added since the last check may follow. No message among them, and nothing that was verified may differ.
+    if (current.rows.length < held || current.rows.slice(held).some(row => row[2] === 'message') ||
+        nativeAuthorityDigest(capture, current, held) !== evidence.nativeDigest || !current.branchIds.includes(evidence.leafId) ||
+        current.headerDigest !== evidence.headerDigest) { report('native_changed_at_commit'); return false; }
+  } catch (error) { report(error?.nativeFailure ?? 'native_snapshot_invalid'); throw error; }
   capture.consumed = true; capture.valid = false;
   return true;
 }

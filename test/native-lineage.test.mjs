@@ -116,8 +116,9 @@ for(const host of ['omp/1.2.3','omp/1.2.3-noreason','omp/99.0.0']) for(const use
     const next=await h.enqueue();assert.equal((await h.store.receipt(next)).state,'submitted');assert.equal(h.sent.length,2);
   });
 }
-async function compactedFixture(t,count=2,host='omp/99.0.0') {
-  const h=await fixture(t,host),id=await h.enqueue(),start=h.entries.length;
+async function compactedFixture(t,count=2,host='omp/99.0.0',history) {
+  const h=await fixture(t,host);await history?.(h);
+  const id=await h.enqueue(),start=h.entries.length;
   const original=await fs.stat(h.file,{bigint:true});
   let kept,compact;
   for(let i=0;i<count;i++) {
@@ -185,6 +186,12 @@ for(const mode of ['kept before user','second native user','off-branch user','ch
     const row=await reach(h.store,h.id,'failed');
     assert.equal(row.nextStep,0);assert.equal(row.automaticReplay,false);assert.equal(row.taskSuccess,'unverified');
     assert.equal(row.outcomes[0].admission,undefined);assert.equal(h.sent.length,1);
+    if(mode==='disk endpoint mismatch'||mode==='disk compaction mismatch') {
+      await h.emit('session_shutdown');
+      const text=await fs.readFile(path.join(h.root,'control','bridge-trace.jsonl'),'utf8');
+      assert.deepEqual(text.trim().split('\n').map(JSON.parse).filter(r=>r.event==='admission_failure').map(r=>r.failure),
+        [mode==='disk endpoint mismatch'?'native_endpoint_disk_mismatch':'native_compaction_disk_mismatch']);
+    }
   });
 }
 test('compaction ownership: cancellation before proof never advances',async t=>{
@@ -217,6 +224,213 @@ for(const change of ['resident endpoint','disk endpoint'])test(`compaction owner
   }
   release();const row=await reach(h.store,h.id,'failed');
   assert.equal(row.nextStep,0);assert.equal(row.automaticReplay,false);assert.equal(h.sent.length,1);
+});
+// A reply that writes a large file in one go is past the bridge's small fingerprint budget. OMP pauses after it with
+// willContinue:true and the live context (no user row after a compaction), then goes on by itself.
+for(const altered of [false,true])test(`compaction ownership: a very long reply before OMP goes on by itself ${altered?'that changed after message_end stays unconfirmed':'ends as completed'}`,async t=>{
+  const h=await compactedFixture(t),reply=h.assistant(500);
+  reply.content=[{type:'text',text:'x'.repeat(100_000)}];
+  h.append(reply);await h.rewrite();
+  const seen=structuredClone(reply);if(altered)seen.content[0].text+='y';
+  h.emit('message_end',{message:seen});
+  const paused=[...h.projection,reply];
+  h.emit('agent_end',{messages:paused,willContinue:true});
+  h.continuationPrompt();h.emit('agent_start');
+  const last=h.append(h.assistant(501));await h.rewrite();
+  h.emit('message_end',{message:structuredClone(last.message)});
+  h.emit('agent_end',{messages:[...paused,last.message]});
+  const row=await reach(h.store,h.id,altered?'failed':'completed');
+  assert.equal(row.nextStep,altered?0:1);assert.equal(row.automaticReplay,false);assert.equal(h.sent.length,1);
+});
+// Compaction during the running task in a named session. On disk OMP has the name in the title slot only (the header row
+// keeps its old form), and for OpenAI reasoning replies it leaves out the thinking signature that it keeps in memory.
+for(const reasoning of [false,true])test(`compaction ownership: named session${reasoning?' with an OpenAI reasoning reply':''} compacted during the task ends as completed`,async t=>{
+  const h=await compactedFixture(t);
+  if(reasoning) {
+    const item={type:'reasoning',id:'rs_1',encrypted_content:'opaque'};
+    h.endpoint.message.providerPayload={type:'openaiResponsesHistory',items:[item]};
+    h.endpoint.message.content.unshift({type:'thinking',thinking:'plan',thinkingSignature:JSON.stringify(item)});
+  }
+  const onDisk={...h.header},updatedAt='2026-10-28T00:00:01.000Z';
+  Object.assign(h.header,{title:'Fixture name',titleSource:'auto'});
+  h.append(undefined,'title_change',{title:'Fixture name',source:'auto'});
+  const slot={type:'title',v:1,title:'Fixture name',source:'auto',updatedAt,pad:''};
+  slot.pad=' '.repeat(255-Buffer.byteLength(JSON.stringify(slot)));
+  const rows=structuredClone(h.entries);
+  for(const row of rows)for(const block of row.message?.role==='assistant'?row.message.content:[])delete block.thinkingSignature;
+  await h.rewrite([slot,onDisk,...rows].map(e=>JSON.stringify(e)).join('\n')+'\n');
+  h.emit('message_end',{message:structuredClone(h.endpoint.message)});
+  h.emit('agent_end',{messages:structuredClone(h.projection)});
+  const row=await reach(h.store,h.id,'completed');
+  assert.equal(row.nextStep,1);assert.equal(row.outcomes[0].admissionProof.kind,'native-lineage-v1');
+});
+// The forms below are what OMP 19.8.9 does: its agent loop, agent-session.ts and session-persistence.ts.
+// It pauses (agent_end willContinue:true) with tool results after the last reply when the loop stopped after the tools while a
+// background job still ran; a tool hook's context follows them as a developer message.
+for(const call of ['call-1','call-other'])test(`compaction ownership: a paused end with tool results ${call==='call-1'?'of its last reply ends as completed':'the last reply did not ask for stays unconfirmed'}`,async t=>{
+  const h=await compactedFixture(t),reply={...h.assistant(500),stopReason:'toolUse',
+    content:[{type:'toolCall',id:'call-1',name:'write',arguments:{path:'big.txt',content:'x'.repeat(100_000)}}]};
+  h.append(reply);
+  const result=h.append({role:'toolResult',toolCallId:call,toolName:'write',content:[{type:'text',text:'written'}],isError:false,timestamp:1700000000600});
+  const hook=h.append({role:'developer',content:[{type:'text',text:'context from a tool hook'}],attribution:'agent',timestamp:1700000000601});
+  await h.rewrite();
+  h.emit('message_end',{message:structuredClone(reply)});
+  const paused=[...h.projection,reply,result.message,hook.message];
+  h.emit('agent_end',{messages:paused,willContinue:true,awaitingAsyncWork:true});
+  h.append(undefined,'custom_message',{customType:'async-result',content:'job finished',display:true});
+  h.continuationPrompt();h.emit('agent_start');
+  const last=h.append(h.assistant(501));await h.rewrite();
+  h.emit('message_end',{message:structuredClone(last.message)});
+  h.emit('agent_end',{messages:[...paused,last.message]});
+  const row=await reach(h.store,h.id,call==='call-1'?'completed':'failed');
+  assert.equal(row.nextStep,call==='call-1'?1:0);assert.equal(h.sent.length,1);
+});
+// OMP keeps writing after it reports the end: an advisor card (custom_message) and, for a new session, the generated name
+// (title slot rewritten in place, then a title_change row). Verification has to survive that, and nothing more.
+const titleSlot=title=>{
+  const slot={type:'title',v:1,title,source:'auto',updatedAt:'2026-10-28T00:00:01.000Z',pad:''};
+  slot.pad=' '.repeat(255-Buffer.byteLength(JSON.stringify(slot)));
+  return JSON.stringify(slot)+'\n';
+};
+for(const [when,write] of [['while the proof is saved','advisor card and name'],['while the proof is saved','next user message'],
+  ['while the proof is saved','developer message'],['while the proof is saved','developer message and a new run'],
+  ['after the last check','advisor card and name'],['after the last check','next user message'],['after the last check','changed verified reply']]) {
+  const accepted=write==='advisor card and name';
+  test(`compaction ownership: OMP writing the ${write} ${when} ${accepted?'ends as completed':'stays unconfirmed'}`,async t=>{
+    let h,done=false;
+    const writeNow=async()=>{
+      if(done)return;done=true;
+      const start=h.entries.length;
+      if(write==='next user message')h.append({role:'user',timestamp:200,content:'another task'});
+      else if(write.startsWith('developer message'))h.append({role:'developer',content:[{type:'text',text:'keep going'}],attribution:'agent',timestamp:1700000000700});
+      else if(write==='changed verified reply'){h.endpoint.message.content[0].text='changed';return;}
+      else {
+        const handle=await fs.open(h.file,'r+');
+        try{await handle.write(titleSlot('Fixture name'),0);}finally{await handle.close();}
+        Object.assign(h.header,{title:'Fixture name',titleSource:'auto'});
+        h.append(undefined,'title_change',{title:'Fixture name',source:'auto'});
+        h.append(undefined,'custom_message',{customType:'advisor',content:'a note',display:true,attribution:'agent'});
+      }
+      await fs.appendFile(h.file,h.entries.slice(start).map(e=>JSON.stringify(e)).join('\n')+'\n');
+      if(write.endsWith('a new run'))h.emit('agent_start');
+    };
+    const ended=Supervisor.prototype.ended,save=Store.prototype.save;
+    let armed=false;
+    t.mock.method(Supervisor.prototype,'ended',function(...args){
+      if(when==='after the last check'&&!this.adapter.wrapped) {
+        this.adapter.wrapped=true;const finalize=this.adapter.finalizeAdmission;
+        this.adapter.finalizeAdmission=async(...values)=>{const ok=await finalize(...values);if(armed&&ok)await writeNow();return ok;};
+      }
+      return ended.apply(this,args);
+    });
+    t.mock.method(Store.prototype,'save',async function(row){
+      await save.call(this,row);
+      if(when==='while the proof is saved'&&armed&&row.state==='submitted'&&row.outcomes.at(-1).admissionProof)await writeNow();
+    });
+    h=await compactedFixture(t);
+    await h.rewrite(titleSlot('')+h.content());
+    armed=true;
+    h.emit('message_end',{message:structuredClone(h.endpoint.message)});
+    h.emit('agent_end',{messages:structuredClone(h.projection)});
+    const row=await reach(h.store,h.id,accepted?'completed':'failed');
+    assert.equal(done,true);assert.equal(row.nextStep,accepted?1:0);assert.equal(h.sent.length,1);
+  });
+}
+// A developer message is part of a reply only as a tool hook's context, after the results of the reply's own tool calls.
+test('compaction ownership: a developer message after a final reply without tool calls stays unconfirmed',async t=>{
+  const h=await compactedFixture(t);
+  const note=h.append({role:'developer',content:[{type:'text',text:'keep going'}],attribution:'agent',timestamp:1700000000700});
+  await h.rewrite();
+  h.emit('message_end',{message:structuredClone(h.endpoint.message)});
+  h.emit('agent_end',{messages:[...h.projection,note.message]});
+  const row=await reach(h.store,h.id,'failed');
+  assert.equal(row.nextStep,0);assert.equal(h.sent.length,1);
+});
+// Without a compaction no end reply is recorded. A message OMP writes while the bridge checks still means it is not finished.
+test('native lineage: a new reply written while the proof is saved stays unconfirmed',async t=>{
+  let h,armed=false;
+  const save=Store.prototype.save;
+  t.mock.method(Store.prototype,'save',async function(row){
+    await save.call(this,row);
+    if(!armed||row.state!=='submitted'||!row.outcomes.at(-1).admissionProof)return;
+    armed=false;
+    const added=[h.append({role:'developer',content:[{type:'text',text:'keep going'}],attribution:'agent',timestamp:1700000000700}),
+      h.append(h.assistant(2))];
+    await fs.appendFile(h.file,added.map(e=>JSON.stringify(e)).join('\n')+'\n');
+  });
+  h=await fixture(t);const id=await h.enqueue(),reply=h.assistant(1);
+  h.append(reply);await h.rewrite();armed=true;
+  h.emit('message_end',{message:reply});h.end(false);
+  const row=await reach(h.store,id,'failed');
+  assert.equal(armed,false);assert.equal(row.nextStep,0);assert.equal(h.sent.length,1);
+});
+// OMP pauses, a compaction keeps the paused reply and drops older ones, then OMP finishes: the last END no longer extends
+// the paused one. The session file shows the paused reply was kept, and the last END still has to carry it.
+for(const mode of ['compaction before the paused end','compaction after the paused end','last end without the paused reply']) {
+  const accepted=mode!=='last end without the paused reply';
+  test(`compaction ownership: a compaction keeps the paused reply, ${mode}, ${accepted?'ends as completed':'stays unconfirmed'}`,async t=>{
+    const h=await compactedFixture(t),kept=h.endpoint,early=mode==='compaction before the paused end';
+    const compact=()=>h.append(undefined,'compaction',{firstKeptEntryId:kept.id,summary:'second cut',tokensBefore:40000});
+    h.emit('message_end',{message:structuredClone(kept.message)});
+    if(early){compact();await h.rewrite();}
+    h.emit('agent_end',{messages:structuredClone(h.projection),willContinue:true});
+    if(!early)compact();
+    h.continuationPrompt();h.emit('agent_start');
+    const last=h.append(h.assistant(402));await h.rewrite();
+    h.emit('message_end',{message:structuredClone(last.message)});
+    h.emit('agent_end',{messages:structuredClone([{role:'compactionSummary',summary:'second cut'},
+      ...(accepted?[kept.message]:[]),last.message])});
+    const row=await reach(h.store,h.id,accepted?'completed':'failed');
+    assert.equal(row.nextStep,accepted?1:0);assert.equal(h.sent.length,1);
+  });
+}
+test('compaction ownership: the first compaction after a paused end keeps its reply and ends as completed',async t=>{
+  const h=await fixture(t,'omp/99.0.0'),id=await h.enqueue(),reply=h.assistant(1),kept=h.append(reply);
+  await h.rewrite();h.emit('message_end',{message:reply});
+  h.end(true);
+  h.append(undefined,'compaction',{firstKeptEntryId:kept.id,summary:'first cut',tokensBefore:40000});
+  h.continuationPrompt();h.emit('agent_start');
+  const last=h.append(h.assistant(2));await h.rewrite();
+  h.emit('message_end',{message:last.message});
+  h.emit('agent_end',{messages:[{role:'compactionSummary',summary:'first cut'},reply,last.message]});
+  assert.equal((await reach(h.store,id,'completed')).nextStep,1);
+});
+// OMP compacts again after the final reply, before it reports the end; the end still carries the context from before that.
+test('compaction ownership: compacted again after the final reply ends as completed',async t=>{
+  const h=await compactedFixture(t);
+  h.append(undefined,'compaction',{firstKeptEntryId:h.endpoint.id,summary:'after the final reply',tokensBefore:40000});
+  await h.rewrite();
+  h.emit('message_end',{message:structuredClone(h.endpoint.message)});
+  h.emit('agent_end',{messages:structuredClone(h.projection)});
+  assert.equal((await reach(h.store,h.id,'completed')).nextStep,1);
+});
+// On disk OMP cuts a string over 500,000 characters (never through a surrogate pair) and adds this notice.
+const NOTICE='\n\n[Session persistence truncated large content]';
+for(const same of [true,false])test(`compaction ownership: a final reply over 500,000 characters ${same?'as OMP cuts it on disk ends as completed':'that differs on disk stays unconfirmed'}`,async t=>{
+  const h=await compactedFixture(t),kept=500_000-NOTICE.length-1;
+  h.endpoint.message.content=[{type:'text',text:'y'.repeat(kept)+'\u{1F600}'+'z'.repeat(100_000)}];
+  const rows=structuredClone(h.entries);
+  rows.at(-1).message.content[0].text=(same?'y':'w').repeat(kept)+NOTICE;
+  await h.rewrite([h.header,...rows].map(e=>JSON.stringify(e)).join('\n')+'\n');
+  h.emit('message_end',{message:structuredClone(h.endpoint.message)});
+  h.emit('agent_end',{messages:structuredClone(h.projection)});
+  const row=await reach(h.store,h.id,same?'completed':'failed');
+  assert.equal(row.nextStep,same?1:0);
+});
+// On disk OMP replaces the data of a pasted image (1024 characters or more) by the hash of its bytes, and cuts long text.
+for(const same of [true,false])test(`compaction ownership: an older user message stored ${same?'as OMP writes it ends as completed':'differently stays unconfirmed'}`,async t=>{
+  const data=Buffer.alloc(3000,7).toString('base64'),long='u'.repeat(600_000);
+  const h=await compactedFixture(t,2,'omp/99.0.0',async h=>{
+    const old=h.append({role:'user',timestamp:3,content:[{type:'text',text:long},{type:'image',data,mimeType:'image/png'}]});
+    const disk=structuredClone(h.entries),content=disk.find(e=>e.id===old.id).message.content;
+    content[0].text=long.slice(0,500_000-NOTICE.length)+NOTICE;
+    content[1].data='blob:sha256:'+crypto.createHash('sha256').update(same?Buffer.from(data,'base64'):'another image').digest('hex');
+    await h.rewrite([h.header,...disk].map(e=>JSON.stringify(e)).join('\n')+'\n');
+  });
+  h.emit('message_end',{message:structuredClone(h.endpoint.message)});
+  h.emit('agent_end',{messages:structuredClone(h.projection)});
+  const row=await reach(h.store,h.id,same?'completed':'failed');
+  assert.equal(row.nextStep,same?1:0);
 });
 for(const stagedStart of [false,true])for(const willContinue of [true,false]) {
   test(`compaction ownership: preparation-before-END with ${stagedStart?'staged':'deferred'} START and ${willContinue?'nonterminal':'terminal'} END`,async t=>{

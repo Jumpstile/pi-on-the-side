@@ -1,18 +1,17 @@
 import fs from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline/promises';
 import { execFile, spawn } from 'node:child_process';
 import { plain, writeJson } from './control.mjs';
 import { withoutControllerSecret } from './controller.mjs';
-import { runPowerShell } from './uninstall.mjs';
+import { runPowerShell, KEY_PROBE as PROBE, VAULT as SETUP } from './uninstall.mjs';
 import { defaultRun } from './lane-new.mjs';
 import { appendCreditLog, CHECK, creditFile, creditLogFile, CREDIT_PROFILE as PROFILE, CREDIT_RESOURCE as RESOURCE, CREDIT_USER as ACCOUNT, readCheck, readCreditSetting, redact } from './credit.mjs';
 
 // `pots credit setup | status | on | off` (docs/credit-first.md): the guided helper for credit-first lanes.
 // The key is typed into, saved by and read by Windows PowerShell 5.1 only (PowerShell 7 cannot open the Windows credential store).
 // It never enters this program: not as text, an argument, the environment, a file or a log. Only a word such as KEY or HTTP 200 comes back.
-const SETUP = 'try{[void][Windows.Security.Credentials.PasswordVault,Windows.Security.Credentials,ContentType=WindowsRuntime];$v=New-Object Windows.Security.Credentials.PasswordVault}';
-const PROBE = `$ErrorActionPreference='Stop';${SETUP}catch{'NOVAULT';exit 0};try{[void]$v.Retrieve('${RESOURCE}','${ACCOUNT}');'KEY'}catch{'NOKEY'}`;
 const M = {
   usage: 'Usage: pots credit setup | status | on | off',
   notWindows: 'Credit-first needs the Windows credential store, so it is not available on this system. Nothing was changed.',
@@ -88,14 +87,25 @@ export async function creditCommand(args, deps, rootOf) {
   // KEY, NOKEY or NOVAULT. A store that cannot be opened is never reported as "no key".
   const keyState = async () => (await ps('look for the saved API key', PROBE, { env: deps.env }).catch(() => 'NOVAULT')).split(/\s+/)[0] || 'NOVAULT';
   // 'ready' (no saved login in profile api), 'login', 'unknown' or 'noomp'.
-  const profileState = async exe => { try { const code = await omp(exe, ['--profile', PROFILE, 'usage'], deps.env); return code === 1 ? 'ready' : code === 0 ? 'login' : 'unknown'; } catch { return 'noomp'; } };
-  const yes = async (text, dflt) => { const a = await question(text); return a === '' ? dflt : a === 'y' || a === 'yes'; };
-  const write = async on => {
-    await fs.mkdir(path.dirname(file), { recursive: true });
-    await writeJson(file, { ...setting.record, version: setting.record.version ?? 1, creditFirst: on });
-    if (setting.absent) await deps.permissions?.protect?.(file, false).catch(() => {});
-    setting = { on, record: { ...setting.record, creditFirst: on } };
+  // When OMP makes the profile's folder during this call (it was not there before), that is written down: pots uninstall offers to remove it.
+  const profileFolder = path.join(deps.home ?? os.homedir(), '.omp', 'profiles', PROFILE);
+  const isThere = () => fs.lstat(profileFolder).then(stat => stat.isDirectory(), () => false);
+  const profileState = async exe => {
+    const before = await isThere();
+    let code;
+    try { code = await omp(exe, ['--profile', PROFILE, 'usage'], deps.env); } catch { return 'noomp'; }
+    if (!before && !setting.bad && await isThere()) await save({ ompProfileFolder: profileFolder }).catch(() => {});
+    return code === 1 ? 'ready' : code === 0 ? 'login' : 'unknown';
   };
+  const yes = async (text, dflt) => { const a = await question(text); return a === '' ? dflt : a === 'y' || a === 'yes'; };
+  const save = async changes => {
+    await fs.mkdir(path.dirname(file), { recursive: true });
+    const record = { ...setting.record, version: setting.record.version ?? 1, ...changes };
+    await writeJson(file, record);
+    if (setting.absent) await deps.permissions?.protect?.(file, false).catch(() => {});
+    setting = { on: record.creditFirst === true, record };
+  };
+  const write = on => save({ creditFirst: on });
   const state = async () => {
     const exe = await deps.locate?.(), key = await keyState(), profile = exe ? await profileState(exe) : 'noomp';
     let last = 'none yet';

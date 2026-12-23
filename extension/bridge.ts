@@ -131,6 +131,8 @@ function messageKey(message: any, budget = identityBudget()): string | undefined
   } catch { return; }
 }
 
+const evidencePrint = (message: any) => messageKey(message, {characters: MAX_EVIDENCE_CHARACTERS, nodes: MAX_IDENTITY_NODES});
+
 function verifiedTerminalStepReceipt(receipt: any, sessionId: string, planId: string, step: number): boolean {
   if (!receipt || receipt.id !== planId || receipt.sessionId !== sessionId ||
       !['waiting', 'completed'].includes(receipt.state) || receipt.automaticReplay !== false ||
@@ -836,7 +838,8 @@ export function createBridge(detect: () => Promise<string | null>, testHooks?: {
         if (fenceOwnerEpoch !== ownerEpoch || supervisor !== next || next.active?.fence !== proof ||
             next.closed || next.admissionInterrupted || token?.valid === false || !bindingMatches(ctx, settings, file)) return false;
         return evidence?.kind === 'native-lineage-v1'
-          ? nativeAdmission?.rawFence === proof && commitNativeAdmission(nativeAdmission, evidence) : true;
+          ? nativeAdmission?.rawFence === proof && commitNativeAdmission(nativeAdmission, evidence,
+            (fields: object) => trace?.record('admission_failure', fields)) : true;
       },
       retired: (owner: any) => {
         if (nativeAdmission?.binding.planId === owner.row.id) { nativeAdmission.valid = false; nativeAdmission = undefined; }
@@ -1007,7 +1010,7 @@ export function createBridge(detect: () => Promise<string | null>, testHooks?: {
     };
     // Direct END ownership binds exact user text. An elided user additionally
     // needs authenticated native compaction and a persisted assistant endpoint.
-    let observed: {key: string | undefined; nativeKey: string | undefined; order: number} | undefined;
+    let observed: {key: string | undefined; print: string | undefined; nativeKey: string | undefined; order: number} | undefined;
     const seen = new Map<string, number>();
     const knownSubmissionMarkers = new Map<string, string>();
     const claimedEndMarkers = new Map<string, any>();
@@ -1175,7 +1178,8 @@ export function createBridge(detect: () => Promise<string | null>, testHooks?: {
       const invalidNative = nativeKey === null, replayed = markSeen([
         typeof nativeKey === 'string' ? `native:${nativeKey}` : undefined, key]);
       if (invalidNative) { ambiguous = true; invalidNativeIdentity = true; }
-      observed = {key,nativeKey:typeof nativeKey === 'string' ? nativeKey : undefined,order:eventOrder};
+      // Only a reply past the small budget is hashed again, as at agent_end.
+      observed = {key,print:key ?? evidencePrint(event.message),nativeKey:typeof nativeKey === 'string' ? nativeKey : undefined,order:eventOrder};
       if (unownedRelease && (invalidNative || replayed || key !== unownedRelease.key || nativeKey !== unownedRelease.nativeKey)) {
         unownedBlocked = 'ambiguous'; unownedRelease = undefined;
       }
@@ -1230,12 +1234,12 @@ export function createBridge(detect: () => Promise<string | null>, testHooks?: {
       const predecessor = runOpen && !currentRunExpected ? unownedPhase : phases?.at(-1)?.signature;
       const nativeKeys = new Set<string>(), assistantEvidenceHash = createHash('sha256');
       let prefixEvidence: string | undefined, evidenceValid = true;
-      let key: string | undefined, nativeKey: string | null | undefined;
+      let key: string | undefined, nativeKey: string | null | undefined, lastPrint: string | undefined;
       for (let index = 0; index < currentAssistantMessages.length; index++) {
         const message = currentAssistantMessages[index];
         nativeKey = nativeResponseKey(message); key = messageKey(message);
         if (typeof nativeKey === 'string') nativeKeys.add(nativeKey);
-        const print = key ?? messageKey(message, {characters: MAX_EVIDENCE_CHARACTERS, nodes: MAX_IDENTITY_NODES});
+        const print = lastPrint = key ?? evidencePrint(message);
         if (nativeKey === null || print === undefined) evidenceValid = false;
         // IDs alone cannot prove an unchanged predecessor. Include the bounded
         // UTF16-preserving content/identity fingerprint even when IDs survive.
@@ -1260,7 +1264,7 @@ export function createBridge(detect: () => Promise<string | null>, testHooks?: {
       const ownsCurrent = Boolean(expected?.marker && currentSubmissionHash === expected.textHash &&
         lastUserText === expected.text && userMultiplicity === 1);
       const endpointStamp = expected && nativeAdmission?.valid &&
-        key !== undefined && typeof nativeKey === 'string' ? nativeAssistantStamp(last) : undefined;
+        lastPrint !== undefined && typeof nativeKey === 'string' ? nativeAssistantStamp(last) : undefined;
       let compactionRefusal: string | undefined; // For the trace only: a fixed code, never text.
       const elision = !ownsCurrent && expected?.marker && currentSubmissionHash === expected.textHash && userTexts.length === 0 &&
         runOpen && !ambiguous && !saturated && evidenceValid && currentRunToken?.valid === true &&
@@ -1343,8 +1347,11 @@ export function createBridge(detect: () => Promise<string | null>, testHooks?: {
         resetRunState();
         return;
       }
+      // After a new compaction the history cannot extend the earlier END. The session file then has to show that END's reply
+      // summarized away, or kept, and a kept one still has to be in this END.
       if (owns && predecessor && !extendsPredecessor &&
-          !(elision?.rebasesPrevious && predecessor.compactionId !== elision.compactionId)) {
+          !(elision && predecessor.compactionId !== elision.compactionId &&
+            (elision.rebasesPrevious || (elision.keepsPrevious && nativeKeys.has(predecessor.nativeKey!))))) {
         recordCorrelation({phase:'agent_end',eventOrder,startOrder,runEpoch:epoch,
           tokenRejection:'replayed_identity',lineage:'unavailable'});
         invalidateEndClaim(phases!.at(-1));
@@ -1400,7 +1407,7 @@ export function createBridge(detect: () => Promise<string | null>, testHooks?: {
       const phaseStop = assistantStop || (willContinue === true && typeof last?.stopReason === 'string');
       const tokenRejection = !wasOpen ? 'run_missing' : !phaseStop ? 'terminal_stop_missing'
         : (stagedStart || nativeAdmission?.pendingPreparation) && willContinue !== true ? 'overlap'
-        : elision && (!prior || prior.order >= eventOrder || prior.key !== key || prior.nativeKey !== nativeKey)
+        : elision && (!prior || prior.order >= eventOrder || prior.print !== lastPrint || prior.nativeKey !== nativeKey)
           ? 'native_identifier_mismatch'
         : invalidNative || (key === undefined && nativeKey === undefined) ? 'identity_invalid' : nativeMismatch ? 'native_identifier_mismatch'
         : saturated || ambiguous || replayed ? 'replayed_identity' : 'none';
