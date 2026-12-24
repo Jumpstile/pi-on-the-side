@@ -48,7 +48,7 @@ No program can type into a chat that is already open. So the install sets up the
 
 `pots doctor` checks each part in plain words and runs a self-test with a throwaway lane (a PASS or FAIL with the measured seconds; the install and `pots upgrade` run it at the end when wake-ups are on). `pots status` shows one line. Every failure is also in `pots.log` in the install folder. The self-test cannot prove that Claude Code or Codex actually opens; that only happens for a real lane. The lane watcher is part of the install. A Claude Desktop or ChatGPT chat is not woken: the started assistant is a new command-line session. See [coordinator wake-ups](coordinator-wakeups.md).
 
-Limits: the registration locations (`.codex\config.toml` and the Claude skills folder) are not stated in this repository's earlier documentation and were not tried against a real Claude or Codex install.
+Limits: the registration locations (`.codex\config.toml` and the Claude skills folder) are not stated in this repository's earlier documentation. Setup has connected Claude Code and Codex on a real PC; that they then read the skill and the entry from those places was not checked.
 
 ## Troubleshooting
 

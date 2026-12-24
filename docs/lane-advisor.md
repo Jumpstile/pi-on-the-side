@@ -118,7 +118,7 @@ To make the change:
 
 What it does, and nothing more:
 
-- It saves a copy of the file next to it, named `WATCHDOG.yml.pots-backup-<date and time>`. Pi on the Side never deletes that copy on its own; `pots uninstall` asks first, and offers to put the removed line back.
+- It saves a copy of the file next to it, named `WATCHDOG.yml.pots-backup-<date and time>`. Pi on the Side never deletes that copy on its own. When `pots uninstall` or Settings > Apps asks its extra questions, it asks whether to delete the copy and offers to put the removed line back. When it does not ask (nobody can be asked, or a flag already answered the keep-or-remove question), the copy and your advisor list stay as they are unless you add `--remove-changed-files` (delete the copy) or `--restore-advisor-line` (put the line back).
 - It removes the whole `model:` line, including a comment written on that same line. The advisor keeps its name, its notes record and every other setting. Line endings and every other comment stay as they are.
 - It reads the file again just before it replaces it. If anyone changed the file since it was first read, it changes nothing and leaves both your version and the saved copy alone; run the command again. A very small gap remains between that last look and the replacement, so this is not a promise that saving the file at that exact moment is safe: do not edit `WATCHDOG.yml` while the command runs.
 - It reads the file back to check the change.

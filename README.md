@@ -134,7 +134,7 @@ Setup connects what it finds, with no question:
 - **Directing assistant:** exactly one (Claude Code first, then ChatGPT / Codex, then Claude Desktop) gets the install's credential file path, which only lets its adapter connect sessions saved later; every connected assistant can send and cancel work. The one exception: if Claude Code is installed but its settings file cannot be read, Setup cannot tell who holds the write access, so it leaves the other assistants exactly as they are (nobody new is given it) and the install result says so. Fix Claude Code, then run `pots install` again.
 - **Never overwritten:** a same-named entry Setup did not create, an unreadable file or a damaged marker is reported with the single fix instead.
 
-The one thing no program can do for you: ChatGPT keeps custom instructions in your account settings, so `pots instructions` prints the text and you paste it once into Settings > Personalization > Custom instructions. The Claude and Codex registration locations were not tried against a real Claude or Codex install.
+The one thing no program can do for you: ChatGPT keeps custom instructions in your account settings, so `pots instructions` prints the text and you paste it once into Settings > Personalization > Custom instructions. Setup has connected Claude Code, Claude Desktop and Codex on a real PC; that they then use Pi on the Side in a chat was not checked (see the [verification record](docs/verification.md)).
 
 The ChatGPT setup is a local desktop STDIO connection only. It does not establish ChatGPT web/cloud reachability or a route from a remote scheduled task to this PC.
 
