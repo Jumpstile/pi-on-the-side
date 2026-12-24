@@ -2,6 +2,11 @@
 
 ## 1.0.23
 
+- Fixed: a full lane list that `pots install` had just filled no longer refuses a new lane. Lanes nobody has used yet make room at once, and a lane with queued or unfinished work is never taken off the list.
+- Changed: `pots install` no longer counts saved sessions in temporary folders (Temp) or package caches (such as `npm-cache`) as projects. Lanes already on the list and sessions you name with `--session` are not affected.
+- Changed: `pots install`, `pots uninstall` and the one-line installer print short progress lines while they work. From `pots`, these go to the error stream and only when a person is at the window.
+- Fixed: `pots uninstall` no longer says it removed entries from your assistants' settings when it removed none.
+- Fixed: `pots install --details` shows the saved-settings sentence once, and lists identical skipped projects as one entry with a count.
 - Fixed: `pots uninstall` no longer refuses because of launcher files that Pi on the Side wrote but left off its uninstall list (for a project added by `pots lane new` or by your assistant), and when other files do stop it, it now names them.
 - Fixed: in a session whose history OMP had compacted, a finished task could not be matched at its end when a very long reply was the last one before OMP went on by itself.
 - Fixed: with OpenAI reasoning models, a finished task whose history OMP had compacted during the task could be shown as `last plan failed (message not confirmed in transcript)`, because OMP keeps a reply's thinking signature in memory but not in the session file.

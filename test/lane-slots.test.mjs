@@ -22,7 +22,8 @@ async function base(t) {
 const hubOf = dir => path.join(dir, 'install', 'connections');
 // One saved lane: its session file and state folder. `hours` is how long ago its files last changed;
 // `running` writes the lock a live OMP would hold.
-async function lane(dir, name, { hours = 3, running = false } = {}) {
+// `used: false` is a lane install brought in that nobody has started yet.
+async function lane(dir, name, { hours = 3, running = false, used = true } = {}) {
   const cwd = path.join(dir, 'project-' + name); await fs.mkdir(cwd);
   const session = path.join(dir, name + '.jsonl');
   await fs.writeFile(session, JSON.stringify({ type: 'session', version: 3, id: crypto.randomUUID(), cwd }) + '\n');
@@ -30,7 +31,9 @@ async function lane(dir, name, { hours = 3, running = false } = {}) {
   assert.equal(await main(['setup', session, state], quiet), 0);
   const loaded = await loadSetup(state);
   const when = new Date(Date.now() - hours * HOUR);
-  for (const item of ['config.json', 'plans', 'receipts']) await fs.utimes(path.join(state, item), when, when);
+  if (used) await fs.writeFile(path.join(state, 'control', 'lane-events.jsonl'), '');
+  else await fs.utimes(session, when, when);
+  for (const item of ['config.json', 'plans', 'receipts', ...(used ? ['control/lane-events.jsonl'] : [])]) await fs.utimes(path.join(state, item), when, when);
   if (running) await fs.writeFile(loaded.lockFile, JSON.stringify({ version: 1, pid: process.pid }));
   return { name, session, state, loaded };
 }
@@ -69,6 +72,16 @@ test('a full list drops only finished lanes, oldest first, and keeps every saved
   // Only rows moved: every session file and state folder is still there, and the old list is kept.
   for (const row of rows) { await fs.stat(row.session); await fs.stat(path.join(row.state, 'config.json')); }
   assert.equal(JSON.parse(await fs.readFile(path.join(hub, 'connections.json.bak1'), 'utf8')).connections.length, 64);
+});
+
+test('a full list of lanes brought in by install never blocks a new lane, and a lane with queued work stays', async t => {
+  // All 64 stopped minutes ago and nobody started them, except lane-00, which has a task waiting.
+  const dir = await base(t), { hub, rows } = await fullList(dir, i => ({ used: false, hours: 0.01 * (64 - i) }));
+  await rows[0].loaded.store.enqueue({ version: 1, id: crypto.randomUUID(), sessionId: rows[0].loaded.settings.sessionId, expiresAt: Date.now() + HOUR, steps: [{ prompt: 'synthetic', continueAfterEnd: false }] });
+  const fresh = await lane(dir, 'fresh-lane'), result = await registerConnection(hub, 'fresh-lane', fresh.state);
+  assert.deepEqual(result.retiredFinishedLanes, Array.from({ length: 16 }, (_, i) => 'lane-' + pad(i + 1)));
+  assert.ok((await names(hub)).includes('lane-00'), 'queued work keeps its place');
+  for (const row of rows) await fs.stat(row.session);
 });
 
 test('a full list of running lanes says so in plain words and removes nothing', async t => {
@@ -122,7 +135,7 @@ test('restore still works when the list is full: finished lanes make room', asyn
   await saveLauncher(dir, extra);
   const back = await run(['lane', 'restore', 'extra-lane']);
   assert.equal(back.code, 0, back.err);
-  assert.match(back.err, /The list was full, so these finished lanes were taken off it: lane-00, lane-01/);
+  assert.match(back.err, /The list was full, so these idle lanes were taken off it: lane-00, lane-01/);
   const left = await names(hub);
   assert.equal(left.length, 49);
   assert.ok(left.includes('extra-lane'));

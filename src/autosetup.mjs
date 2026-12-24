@@ -1,4 +1,4 @@
-import {windowsPermissions,registerInstallation,trackClaudeCode,completeClaudeCode,claudeIntegration,trackAssistants,windowsRegistry,uninstallDefaults,removeSaved,REVIEW,HELPER_FILES,LAUNCH_SCRIPT} from './uninstall.mjs';
+import {showProgress,windowsPermissions,registerInstallation,trackClaudeCode,completeClaudeCode,claudeIntegration,trackAssistants,windowsRegistry,uninstallDefaults,removeSaved,REVIEW,HELPER_FILES,LAUNCH_SCRIPT} from './uninstall.mjs';
 export {windowsPermissions} from './uninstall.mjs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
@@ -39,6 +39,10 @@ export const INSTALL_STOPPED = 'Install was stopped.';
 const fail = message => { throw new Error(message); };
 const hash = bytes => crypto.createHash('sha256').update(bytes).digest('hex');
 export const inside = (child, parent) => { const r = path.relative(parent, child); return r === '' || !(r === '..' || r.startsWith('..' + path.sep) || path.isAbsolute(r)); };
+// Temporary and package-cache folders are not projects: tools leave OMP sessions there that nobody goes back to.
+const PACKAGE_CACHE = /[\\/](npm-cache|_npx|_cacache|pnpm-cache|Yarn[\\/]Cache)([\\/]|$)/i;
+export const scratchFolder = (cwd, env) => PACKAGE_CACHE.test(cwd) ||
+  [env.TEMP, env.TMP, env.LOCALAPPDATA && path.join(env.LOCALAPPDATA, 'Temp')].some(dir => dir && path.isAbsolute(dir) && inside(cwd, dir));
 const absolute = file => { if (typeof file !== 'string' || !path.isAbsolute(file) || file !== path.resolve(file)) fail(AUTO_ERRORS[4]); return file; };
 const OLDER_FOLDER = (older, chosen) => `Found a folder that Setup did not make (${older}). It was left alone. Pi on the Side is using a new folder: ${chosen}.`;
 const LEGACY_COORDINATOR_WAKEUP_TEXT = `Coordinator wake-up protocol for Pi on the Side!
@@ -435,7 +439,7 @@ async function planLauncher(folder, settings, script, root, state) {
 }
 
 // Plain words for a person who does not read JSON: what happened and the few things that are still theirs to do.
-async function finish({ root, runtime, sessions, skipped, notBound, dropped, retired = [], openSessions, credentialCreated, connectionsFolder, credentialFile, instructionFiles, keptInstructions,
+async function finish({ root, runtime, sessions, skipped, scratch, notBound, dropped, retired = [], openSessions, credentialCreated, connectionsFolder, credentialFile, instructionFiles, keptInstructions,
   resume, resumeChosen, assistants, backup, watchFile, watchSettings, deps, executable, clients, coordinatorWakeups, wakeNote, host, command }) {
   const quote = value => "'" + value.replaceAll("'", "''") + "'";
   const nowOpen = openSessions > 0;
@@ -468,7 +472,8 @@ async function finish({ root, runtime, sessions, skipped, notBound, dropped, ret
     `Projects connected: ${sessions.length}.`,
     ...(dropped.length ? [`Removed ${dropped.length === 1 ? 'one connection' : `${dropped.length} connections`} whose saved OMP session was deleted or changed (${dropped.join(', ')}). Your saved sessions and projects were not touched.`] : []),
     ...(retired.length ? [`The list was full (${MAX_CONNECTIONS} lanes), so ${retired.length === 1 ? 'one finished lane was' : `${retired.length} finished lanes were`} taken off it (${retired.join(', ')}). Their saved sessions were not touched. Bring one back with: pots lane restore <lane-name>`] : []),
-    ...(skipped.length ? [`${skipped.length === 1 ? 'One saved project was' : `${skipped.length} saved projects were`} skipped (${[...new Set(skipped.map(row => row.reason))].join('; ')}).`] : []),
+    ...(scratch ? [`${scratch === 1 ? 'One saved session' : `${scratch} saved sessions`} in temporary or package-cache folders ${scratch === 1 ? 'was' : 'were'} not counted as projects and not connected.`] : []),
+    ...(skipped.length ? [`${projectCount(skipped) === 1 ? 'One saved project was' : `${projectCount(skipped)} saved projects were`} skipped (${[...new Set(skipped.map(row => row.reason))].join('; ')}).`] : []),
     ...(notBound ? [`${notBound} saved ${notBound === 1 ? 'project was' : 'projects were'} not connected, because ${MAX_CONNECTIONS} is the most Pi on the Side connects at once. Projects connected earlier keep their places, and the rest are taken newest first, with lanes you took off the list last. To free a place, run pots lane close <lane-name> for a lane you no longer need, then pots install again.`] : []),
     wakeNote ? wakeNote
       : resume.task ? 'Wake-ups: a scheduled task keeps a small watchdog running. When a lane finishes and no assistant is active, it starts Claude Code or Codex on its own.'
@@ -572,6 +577,7 @@ const plainReason = text => WHY[text] ?? text;
 // The skip reasons that can pass by themselves. Any other one gives the same result on the next run, so nobody is asked to run again for it.
 const MAY_PASS = new Set([WHY.EBUSY, WHY.EMFILE, WHY.EPERM, MESSAGES.busy, MESSAGES.denied, MESSAGES.host, REGISTRY_BUSY, CREDENTIAL_UNREADABLE, 'controller write busy; offline review required if interrupted']);
 
+const projectCount = rows => new Set(rows.map(row => row.project ?? row)).size;
 // At most MAX_CONNECTIONS saved sessions are connected at once (the registry limit); the newest come first.
 const newestFirst = list => [...list].sort((a, b) => b.time - a.time || a.file.localeCompare(b.file));
 // The order saved projects get a free place: newest first, but one taken off the list comes last, so the place that
@@ -603,6 +609,7 @@ async function installOnce(options, deps) {
   const found = options.session ? [{ file: await fs.realpath(absolute(options.session)), ...await sessionIdentity(absolute(options.session)) }]
     : await discoverSessions(options.sessionDir ? [absolute(options.sessionDir)] : [path.join(absolute(agentDir), 'sessions'), path.join(absolute(agentDir), 'custom-session-files')]);
   if (!found.length) fail(AUTO_ERRORS[2]);
+  deps.progress?.(`Found ${found.length} saved OMP ${found.length === 1 ? 'session' : 'sessions'}.`);
   const requested = absolute(options.root || defaultRootBase(deps));
   if (requested.startsWith('\\\\')) fail('automatic setup requires a local Windows folder');
   if (inside(requested, CHECKOUT)) fail(AUTO_ERRORS[5]);
@@ -679,9 +686,11 @@ async function installOnce(options, deps) {
     };
     for (const signal of Object.keys(STOPS)) process.on(signal, onStop);
     try {
+    deps.progress?.('Copying the program files...');
     const runtime = await installRuntime(root, backup, deps.startCheck, deps.updateIo), credentialFile = path.join(root, 'credentials/controller.json');
     // The bridge, the launchers and the wake-up watchdog run on Pi on the Side's own copy of Node. Any problem keeps the Node already in use.
     const priorNode = (await readJson(path.join(root, 'uninstall-record.json'), 1048576).catch(() => ({}))).nodeExecutable;
+    if (deps.ownNode) deps.progress?.('Checking Node (a download from nodejs.org, if needed, can take a few minutes)...');
     const own = deps.ownNode ? await deps.ownNode({ root, permissions, env: deps.env, say: text => (deps.stderr ?? console.error)(text) }) : { exe: null, notes: [] };
     const systemNode = own.system ?? deps.nodeExecutable;
     if (own.exe) deps = { ...deps, nodeExecutable: own.exe };
@@ -694,7 +703,9 @@ async function installOnce(options, deps) {
     const registered = await exists(path.join(connectionsFolder, 'connections.json')) ? (await readConnections(connectionsFolder)).connections : [];
     const known = new Set(registered.map(row => row.binding.sessionId));
     // A place belongs to one project, so a second saved copy of it takes none.
-    const fresh = await nextInLine(connectionsFolder, usable.filter(row => !known.has(row.sessionId))), waiting = [...new Set(fresh.map(row => row.sessionId))];
+    // A session named with --session is always taken, and a lane already on the list stays.
+    const scratch = new Set(options.session ? [] : usable.filter(row => !known.has(row.sessionId) && scratchFolder(row.cwd, deps.env)).map(row => row.sessionId));
+    const fresh = await nextInLine(connectionsFolder, usable.filter(row => !known.has(row.sessionId) && !scratch.has(row.sessionId))), waiting = [...new Set(fresh.map(row => row.sessionId))];
     const places = new Set(waiting.splice(0, Math.max(0, MAX_CONNECTIONS - registered.length)));
     const chosen = options.session ? usable : [...usable.filter(row => known.has(row.sessionId)), ...fresh.filter(row => places.has(row.sessionId))];
     const notBound = options.session ? 0 : waiting.length;
@@ -714,7 +725,9 @@ async function installOnce(options, deps) {
     }
     const context = { root, credentialFile, connectionsFolder, executable, detect: deps.detect, options, names: saved?.names, node: deps.nodeExecutable, cli: runtime.launcher, undo };
     const bound = [], skipped = []; let firstError;
-    for (const selected of chosen) {
+    deps.progress?.(`Connecting ${chosen.length} saved ${chosen.length === 1 ? 'session' : 'sessions'}...`);
+    for (const [index, selected] of chosen.entries()) {
+      if (index && index % 10 === 0) deps.progress?.(`  ${index} of ${chosen.length} done...`);
       try { bound.push(await bindSession(context, selected)); }
       catch (e) {
         if (options.session) throw e;
@@ -750,6 +763,7 @@ async function installOnce(options, deps) {
     const claudeFile = instructionFiles.find(file => path.basename(file) === 'claude-skill.md');
     halt();
     uncovered = true;
+    deps.progress?.('Looking for your assistants and connecting the ones found...');
     const assistants = await configureAssistants({ clients: chosenClients, installRoot: root, nodeExecutable: deps.nodeExecutable, mcpLauncher: runtime.launcher,
       mcpArguments: ['mcp'], connectionsFolder, credentialFile, backup,
       coordinatorInstructions: { claude: claudeFile ? await fs.readFile(claudeFile, 'utf8') : '' } },
@@ -758,6 +772,7 @@ async function installOnce(options, deps) {
     const shimTrack = trackFiles(); await shimTrack.before([commandFile(deps)]); undo.push(() => shimTrack.restore());
     let command; try { command = await installCommand({ ...deps, nodeExecutable: systemNode }, runtime.launcher); } finally { await shimTrack.after(); }
     halt();
+    deps.progress?.('Setting up wake-ups and checking the install...');
     const resumeFiles = await trackResume(root);
     undo.push(() => resumeFiles.restore());
     let resume;
@@ -834,7 +849,7 @@ async function installOnce(options, deps) {
       : resume.leftAsIs && wakeups === false ? `You asked for wake-ups to be off, but old wake-up files from an earlier version were left as they are, because Setup could not be sure they are unchanged and made by it. Setup did not stop them, so an old scheduled task may still start assistants. Next: to stop it now, run Disable-Resume.cmd in ${path.join(root, 'coordinator-resume')} (if it is there); to remove it, move your changed files away and run pots install --no-coordinator-wakeups again.`
       : resume.leftAsIs ? `Wake-ups were not changed: old wake-up files from an earlier version were left as they are, because Setup could not be sure they are unchanged and made by it. So no scheduled task was set up and the wake-up test did not run, and an old task may still run. Next: move your changed files in ${path.join(root, 'coordinator-resume')} somewhere else and run pots install again; pots doctor shows what works.`
       : undefined;
-    const result = await finish({ root, runtime, sessions, skipped, notBound, dropped, retired: bound.flatMap(item => item.retired), openSessions, credentialCreated, connectionsFolder,
+    const result = await finish({ root, runtime, sessions, skipped, scratch: scratch.size, notBound, dropped, retired: bound.flatMap(item => item.retired), openSessions, credentialCreated, connectionsFolder,
       credentialFile, instructionFiles, keptInstructions, resume, resumeChosen: chosenResume !== undefined, assistants, backup, watchFile, watchSettings, deps, executable, clients: chosenClients, coordinatorWakeups: wakeups, wakeNote, host, command });
     if (openKept) result.summary.push(`${openKept === 1 ? 'One OMP session is' : `${openKept} OMP sessions are`} open, so ${openKept === 1 ? 'it keeps' : 'they keep'} the older choices until closed. Next: close ${openKept === 1 ? 'it' : 'them'}, then run pots install again.`);
     if (wakeProblem) { result.wakeProblem = wakeProblem; result.summary.push(wakeProblem); }
@@ -886,7 +901,7 @@ export async function syncSessions({ connectionsFolder, credentialFile, env, hom
   const agentDir = env.PI_CODING_AGENT_DIR || path.join(home, '.omp/agent');
   const known = new Set(registered.map(row => row.binding.sessionId));
   const fresh = await nextInLine(connectionsFolder, (await discoverSessions([path.join(absolute(agentDir), 'sessions'), path.join(absolute(agentDir), 'custom-session-files')]))
-    .filter(row => !known.has(row.sessionId) && !inside(root, row.cwd)));
+    .filter(row => !known.has(row.sessionId) && !inside(root, row.cwd) && !scratchFolder(row.cwd, env)));
   if (!fresh.length) return 0;
   let executable;
   for (const row of registered) { try { executable = (await loadConnection(row)).launch.executable; break; } catch { /* a dead connection is skipped, never a reason to connect nothing */ } }
@@ -909,7 +924,7 @@ export async function connectNewSession({ root, connectionsFolder, credentialFil
   const file = await fs.realpath(sessionFile), identity = await sessionIdentity(file);
   const context = { root, credentialFile, connectionsFolder, executable, detect, options: { name }, node: process.execPath, cli: path.join(runtimeTarget(root), 'bridge.mjs') };
   const lockFile = path.join(root, 'setup.lock'), own = lock ? null : await acquireLock(lockFile);
-  try { return (await bindSession(context, { file, ...identity })).row; }
+  try { const bound = await bindSession(context, { file, ...identity }); return { ...bound.row, retired: bound.retired }; }
   finally { if (own) { await own.close(); await unlinkRetry(lockFile); } }
 }
 // What bin/mcp.mjs passes to the adapter; an adapter without the controller credential connects nothing by itself.
@@ -959,6 +974,7 @@ async function cleanUpOlder(result, deps) {
 
 export async function autoSetup(options, deps) {
   const result = await installOnce(options, deps);
+  deps.progress?.('Checking the new copy...');
   // Only a run that has a process finder (the real defaults always do) prunes; without one nothing is removed.
   if (typeof deps.processes === 'function') await cleanUpOlder(result, deps);
   if (result.olderFolder && await exists(result.olderFolder)) result.summary.unshift(OLDER_FOLDER(result.olderFolder, result.installRoot));
@@ -966,6 +982,7 @@ export async function autoSetup(options, deps) {
   // The last step: prove the wake-up path on a throwaway lane. A failure is printed and logged, never hidden. Nothing is tested when
   // wake-ups are off or switched off by the owner marker.
   if (typeof deps.selfTest === 'function' && !result.coordinatorResume.leftAsIs && !result.wakeNote && result.coordinatorResume.options.cliClients !== 'none') {
+    deps.progress?.('Testing wake-ups (this can take a few minutes)...');
     result.selfTest = await deps.selfTest(result).catch(() => ({ pass: false, text: 'Wake-up self-test: FAIL. It could not run. Next: run pots doctor.' }));
     result.summary.push(result.selfTest.text);
     if (!result.selfTest.pass) await logProblem(result.installRoot, result.selfTest.text, deps.now ?? Date.now);
@@ -978,8 +995,8 @@ export async function autoSetup(options, deps) {
 export const NOTHING_LEFT = 'Nothing else to do.';
 const USE_IT = 'Next: to let your assistant work in a project, open that project with its Pi on the Side launcher (pots install --details lists them).';
 export function resultMessage(result) {
-  const todo = result.assistants.needsYou.find(row => row.action), skipped = result.skipped.length;
-  const retry = result.skipped.filter(row => MAY_PASS.has(row.reason)).length;
+  const todo = result.assistants.needsYou.find(row => row.action), skipped = projectCount(result.skipped);
+  const retry = projectCount(result.skipped.filter(row => MAY_PASS.has(row.reason)));
   let next = todo ? `Next: ${todo.fix}` : retry ? `Next: run pots install again to try ${skipped === 1 ? 'the skipped project' : retry === skipped ? 'the skipped projects' : `${retry} of the skipped projects`}.`
     : result.upgrade.kind === 'fresh' ? USE_IT : NOTHING_LEFT;
   const many = count => count === 1 ? 'one saved project was' : `${count} saved projects were`, left = result.notBound;
@@ -990,17 +1007,20 @@ export function resultMessage(result) {
 // Technical text for the Details box, in labelled blocks. No secrets, only names and places.
 export function resultDetails(result) {
   const block = (title, rows) => rows.length ? [title, ...rows.map(row => '  ' + row), ''] : [];
-  const lines = [...block('What happened', result.summary),
+  // The saved-settings sentence is already in the message printed above these details.
+  const lines = [...block('What happened', result.summary.filter(row => row !== result.savedNote)),
     ...block('Version', [result.upgrade.from ? `Now ${result.upgrade.to}, before ${result.upgrade.from}` : `${result.upgrade.to}`]),
     ...block('Where it is installed', [`Install folder: ${result.installRoot}`, `Program folder: ${result.runtimeFolder}`, `Assistant folder: ${result.connectionsFolder}`, `Permission file: ${result.credentialFile}`, `pots command: ${result.command.file}`,
       ...result.assistants.needsYou.filter(row => row.file).map(row => `${row.client} instructions: ${row.file}`)]),
     ...block('Copies of what was replaced', result.backupFolder ? [result.backupFolder] : [])];
   for (const row of result.sessions) lines.push(...block(`Project ${row.project}`, [`Name: ${row.name}`, `Saved session: ${row.sessionId}`, `Launcher: ${row.launcher}`, `Command: ${row.startCommand}`]));
-  for (const row of result.skipped) lines.push(...block(`Skipped project ${row.project}`, [`Why: ${row.reason}`]));
+  const groups = new Map();
+  for (const row of result.skipped) { const key = `${row.project}\n${row.reason}`; groups.set(key, { ...row, count: (groups.get(key)?.count ?? 0) + 1 }); }
+  for (const row of groups.values()) lines.push(...block(`Skipped project ${row.project}${row.count > 1 ? ` (${row.count} saved sessions)` : ''}`, [`Why: ${row.reason}`]));
   return lines.join('\n').trimEnd();
 }
 
-export const autoDefaults = { platform: process.platform, env: process.env, home: os.homedir(),
+export const autoDefaults = { progress: showProgress, platform: process.platform, env: process.env, home: os.homedir(),
   nodeExecutable: process.execPath, ownNode: args => ownNode(args), refreshNode: (root, say) => refreshCopy({ root, say }), permissions: windowsPermissions(), openSessions: async () => (await windowsProcesses()).length, registerUninstall:registerInstallation,
   processes: uninstallDefaults.processes, registry: windowsRegistry(), tasks: windowsTasks(),
   selfTest: result => selfTest({ root: result.installRoot, tasks: windowsTasks(), env: process.env, watch: { pollMs: result.laneWatch.pollSeconds * 1000, idleMs: result.laneWatch.idleSeconds * 1000 },

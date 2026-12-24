@@ -48,6 +48,7 @@ try {
     if (-not (Get-Command node -ErrorAction SilentlyContinue)) { throw 'Node.js was not found. Install Node.js 22 or newer from https://nodejs.org, then run this line again.' }
     # Every release, at most 5 pages of 100 (the updater's bound). Drafts and tags that are not v<semver> are not Pi on the Side releases.
     $best = $null; $bestMatch = $null; $complete = $false
+    Write-Host 'Looking for the newest Pi on the Side release...'
     for ($page = 1; $page -le 5 -and -not $complete; $page++) {
         $reply = Invoke-Gh @('api', '-H', 'Accept: application/vnd.github+json', '--method', 'GET', '-f', 'per_page=100', '-f', "page=$page", "repos/$repo/releases")
         $text = $reply.Text
@@ -76,11 +77,13 @@ try {
     if ($asset[0].size -lt 1 -or $asset[0].size -gt 4MB -or $digest -notmatch '^sha256:[0-9a-f]{64}$') { throw 'The release file has no usable size or checksum, so nothing was installed.' }
     New-Item -ItemType Directory -Path $work | Out-Null
     $zip = Join-Path $work $name
+    Write-Host ('Downloading Pi on the Side ' + $version + '...')
     $download = Invoke-Gh @('release', 'download', $release.tag_name, '--repo', $repo, '--pattern', $name, '--output', $zip) 300
     if ($download.Code -ne 0 -or -not (Test-Path -LiteralPath $zip)) { throw 'The download did not finish. Check your internet connection, then run this line again.' }
     if ((Get-Item -LiteralPath $zip).Length -ne $asset[0].size) { throw 'The download does not have the published size, so nothing was installed.' }
     $actual = 'sha256:' + (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
     if ($actual -ne $digest) { throw 'The download does not match its published checksum, so nothing was installed.' }
+    Write-Host 'Unpacking and installing...'
     Expand-Archive -LiteralPath $zip -DestinationPath (Join-Path $work 'bundle')
     & node (Join-Path $work 'bundle\bin\bridge.mjs') install
     if ($LASTEXITCODE -ne 0) { Write-Host 'Setup reported a problem. The lines above say what it is and what to do; running pots install again is safe.'; $global:LASTEXITCODE = 1; $failed = $true }

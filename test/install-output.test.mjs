@@ -5,7 +5,7 @@ import path from 'node:path';
 import os from 'node:os';
 import crypto from 'node:crypto';
 import { main, shownText } from '../src/cli.mjs';
-import { UNINSTALL_ERRORS, registerInstallation } from '../src/uninstall.mjs';
+import { UNINSTALL_ERRORS, registerInstallation, uninstallNotes, uninstall, uninstallDefaults } from '../src/uninstall.mjs';
 import { CONNECTION_ERRORS, closeConnection } from '../src/connections.mjs';
 import { WATCH_ERRORS } from '../src/lane-watch.mjs';
 import { MESSAGES as UPDATE_MESSAGES, RELEASE_FILES } from '../src/update.mjs';
@@ -131,6 +131,38 @@ test('a saved project that Setup has to skip is explained in words, never as a s
   // The projects over the limit are named too: the terminal prints only this sentence.
   assert.equal(message(81, [copy, copy]), 'Upgraded to 1.0.0. Nothing else to do. pots install --details says why 2 saved projects were skipped and 81 were not connected.');
   assert.equal(message(1, []), 'Upgraded to 1.0.0. Nothing else to do. pots install --details says why one saved project was not connected.');
+});
+
+test('install shows progress, leaves temporary and package-cache sessions out, and repeats nothing in the details', async t => {
+  const f = await fixture(t), lines = [];
+  for (const [n, parts] of [['Temp', 'work'], ['npm-cache', '_npx', 'x']].entries()) {
+    const cwd = path.join(f.root, ...parts); await fs.mkdir(cwd, { recursive: true });
+    await fs.writeFile(path.join(f.root, 'agent', 'sessions', `scratch-${n}.jsonl`), JSON.stringify({ type: 'session', version: 3, id: crypto.randomUUID(), cwd }) + '\n');
+  }
+  const result = await install(f, { progress: text => lines.push(text) });
+  assert.deepEqual(result.sessions.map(row => row.project).sort(), [...f.projects].sort());
+  assert.ok(result.summary.includes('2 saved sessions in temporary or package-cache folders were not counted as projects and not connected.'), result.summary.join('\n'));
+  assert.ok(lines.includes('Copying the program files...') && lines.includes('Connecting 2 saved sessions...'), lines.join('\n'));
+  const saved = 'Your saved settings were used, and their folder was removed.', skip = { project: 'C:\\gone', reason: 'its saved file or folder is gone' };
+  const details = resultDetails({ ...result, savedNote: saved, summary: [...result.summary, saved], skipped: Array(25).fill(skip) });
+  assert.ok(!details.includes(saved), 'the message above the details already says it');
+  assert.equal(details.split('Skipped project C:\\gone').length, 2);
+  assert.ok(details.includes('Skipped project C:\\gone (25 saved sessions)\n  Why: its saved file or folder is gone'), details);
+});
+
+test('uninstall names assistant settings entries only when it took one out', async t => {
+  for (const connected of [true, false]) {
+    const f = await fixture(t), codex = path.join(f.root, 'home', '.codex');
+    // Without the .codex folder and the app package there is no assistant on this PC to connect.
+    if (!connected) await Promise.all([codex, path.join(f.root, 'Packages')].map(folder => fs.rm(folder, { recursive: true })));
+    const { installRoot } = await install(f);
+    const result = await uninstall(installRoot, { confirmOffline: true, settings: 'remove' }, { ...uninstallDefaults, platform: 'win32', registry: f.deps.registry, permissions: f.deps.permissions,
+      processes: async () => [], tasks: undefined, audit: undefined, progress: undefined, integration: { file: path.join(f.root, 'none.json'), read: async () => null },
+      recover: async root => { const box = root + '.box', to = path.join(box, 'installation'); await fs.mkdir(box); await fs.rename(root, to); return to; } });
+    assert.equal(result.status, 'uninstalled', JSON.stringify(result));
+    const notes = uninstallNotes(result, 'remove');
+    if (connected) assert.match(notes, /its entries in your assistants' settings/); else assert.doesNotMatch(notes, /assistants' settings/);
+  }
 });
 
 test('a left-out saved copy takes none of the 64 places, and a place freed with lane close goes to a project that was not connected', async t => {

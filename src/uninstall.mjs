@@ -18,6 +18,8 @@ const BROKEN_RUNTIME='A program folder inside the install folder (under runtime)
 export const REVIEW='private permissions require local review';
 // The plain words for REVIEW, shown by `pots install` and `pots uninstall` (`command` is the one the person ran).
 export const reviewText=command=>`${command} stopped because a file or folder in the install folder is not private to you, or it is a link, and it does not follow links. Next: if you made a link inside the install folder, delete the link itself (not the folder it points to), then run ${command} again. If you did not, send the Details to support.\nDetails: ${REVIEW}`;
+// Progress lines go to the error stream, and only when a person is at the window: standard output (sentences and JSON) and captured runs stay as they were.
+export const showProgress=text=>{if(process.stderr.isTTY)process.stderr.write(text+'\n');};
 export const UNINSTALL_ERRORS=["uninstall refused: linked or foreign path","uninstall refused: invalid installation root","uninstall refused: oversized ownership record","uninstall refused: inventory limit","private permission setup failed",REVIEW,"private recovery verification failed; moved files retained for local recovery","uninstall refused: installation ownership missing","uninstall refused: host registration ownership unavailable","uninstall refused: foreign registry entry","uninstall refused: unverified install file","uninstall registration failed; setup retained, rerun setup to repair","uninstall refused: invalid release ownership",BROKEN_RUNTIME,"uninstall requires Windows","uninstall refused: process ownership unavailable","uninstall refused: unverified recovery archive",DAMAGED,"uninstall usage: <installation-root> [--all] [--confirm-offline] [--keep-settings | --remove-settings] [--remove-api-key] [--keep-changed-files | --remove-changed-files] [--restore-advisor-line] [--remove-edited]"];
 const MARKER={version:1,type:'omp-session-bridge-local'};
 const ICON='pots.ico', RECORD='uninstall-record.json', RECORD_MAX=1048576, HELPER='uninstall.mjs';
@@ -344,7 +346,7 @@ async function settingsEdit(root,file,label,cut,differs,deps){
  const other=what&&!referencesRoot(points,root)?(await listedRoots(deps).catch(()=>[])).find(one=>!same(one,root)&&referencesRoot(points,one)):undefined;
  if(other)throw Object.assign(settingsError(file,label,true),{differs:`${what}, and it points to the Pi on the Side install in ${other}`,stuck:'elsewhere'});
  if(what&&!deps.edited)throw Object.assign(settingsError(file,label,true),{differs:what});
- return {file,label,original:bytes,next:found.next,...(what?{differs:what,removed:Buffer.isBuffer(found.entry)?found.entry:Buffer.from(JSON.stringify({'omp-session-bridge':found.entry},null,2)+'\n')}:{})};
+ return {file,label,original:bytes,next:found.next,ours:found.entry!==undefined,...(what?{differs:what,removed:Buffer.isBuffer(found.entry)?found.entry:Buffer.from(JSON.stringify({'omp-session-bridge':found.entry},null,2)+'\n')}:{})};
 }
 // Claude Code (command line and desktop): the user entry under mcpServers in .claude.json. This is the entry `claude mcp add --scope user` writes (clients.mjs addVector); removing it needs no Claude Code program.
 // One `spot` per settings file an install wrote, with what Setup created there. A 1.0.22 record names no file: it is the one Claude Code reads now.
@@ -377,6 +379,7 @@ async function cutEntry(plan,undo,copies){
  if(edit.removed&&!copies.some(entry=>entry.bytes.equals(edit.removed)))throw settingsError(edit.file,edit.label);
  undo.push([edit.file,()=>restoreFile(edit.file,edit.original,edit.next)]);
  try{await replaceFile(edit.file,edit.next,edit.original);if(edit.next?!(await fs.readFile(edit.file)).equals(edit.next):!await absent(edit.file))throw Error(BAD);}catch{throw settingsError(edit.file,edit.label);}
+ return edit.ours;
 }
 // A file outside the install folder that now belongs to another install is not this one's to touch: a pots command that no longer names this install,
 // or a file another listed install recorded exactly as it is now. The Claude instructions are one file for every install, so they stay while another
@@ -424,7 +427,7 @@ export async function auditExternal(roots,{home=os.homedir(),env=process.env}={}
  return items;
 }
 
-export const uninstallDefaults={platform:process.platform,registry:windowsRegistry(),processes,permissions:windowsPermissions(),recover,integration:claudeIntegration(),audit:auditExternal,tasks:windowsTasks()};
+export const uninstallDefaults={progress:showProgress,platform:process.platform,registry:windowsRegistry(),processes,permissions:windowsPermissions(),recover,integration:claudeIntegration(),audit:auditExternal,tasks:windowsTasks()};
 
 // Record only an already-created, exclusively owned automatic setup. Existing
 // manual copies are not adopted based on a product name or directory location.
@@ -624,7 +627,8 @@ export function uninstallNotes(result,choice){
  const extras=result.extras??{},changed=[...new Set([...parts.flatMap(part=>part.preservedExternal??[]),...extras.outside??[]])];
  // A recovery folder that could not be deleted: the program is removed, some of its files are not.
  const stuck=parts.filter(part=>part.reason==='purge-not-finished');
- const removed=[stuck.length?'the program (some of its files are still on disk, see below)':'the program with its logs, queue and receipts','its entries in your assistants\' settings'],kept=[],todo=[];
+ // Entries are named only when one was really taken out of a settings file.
+ const removed=[stuck.length?'the program (some of its files are still on disk, see below)':'the program with its logs, queue and receipts',...(parts.some(part=>part.entriesRemoved)?['its entries in your assistants\' settings']:[])],kept=[],todo=[];
  for(const part of stuck)todo.push(`Delete the folder ${part.recovery} once your assistant apps and OMP are closed: some files in it could not be deleted.`);
  for(const {task} of parts){
   if(task?.state==='removed')removed.push(`the changed scheduled task ${task.name}`);
@@ -814,6 +818,7 @@ async function removeLeftovers(found,final){
  }
 }
 async function uninstallInstallation(root,options={},deps=uninstallDefaults){
+ if(options.confirmOffline)deps.progress?.('Checking the install and what is using it...');
  const preview=await previewUninstall(root,deps);if(preview.status==='already-absent'){if(preview.orphan&&options.confirmOffline){try{await deps.registry.remove(preview.id);if(await deps.registry.read(preview.id))return {status:'incomplete',root,reason:'registry-remains'};}catch{return {status:'incomplete',root,reason:'registry-removal-failed'};}}return {status:'already-absent',root};}if(preview.status!=='ready'||!options.confirmOffline)return {...preview,record:undefined};
  const final=await previewUninstall(root,deps);if(final.status!=='ready'||JSON.stringify(final.files)!==JSON.stringify(preview.files)||JSON.stringify(final.dirs)!==JSON.stringify(preview.dirs))return {status:'blocked',reason:'installation-changed',root};
  // The uninstall is all or nothing: either every part is removed, or it stops with everything as it was and says so in one sentence.
@@ -840,6 +845,7 @@ try{await deps.permissions.verify(root);await deps.permissions.verifyTree(root);
  const changedTask=Boolean(taskXml)&&!taskXml.includes(resumeTaskMark(root)),dropTask=changedTask&&options.task==='remove';
  // The first change. The settings are saved only now, after every check passed, so a refusal above leaves nothing behind; the copy is deleted again if the uninstall stops.
  if(options.settings==='keep'&&!deps.recoveryOrigin)try{saved=await saveSettings(root,deps.permissions);}catch{return {status:'blocked',reason:'settings-not-saved',root,note:`Your settings could not be saved next to the install folder, so nothing was removed from ${root}. Next: make sure you can save files in the folder that holds the install folder, then run pots uninstall again.`};}
+ deps.progress?.('Removing the program files...');
  const undo=[];if(saved)undo.push(['the copy of your settings',()=>removeSaved(saved)]);
  // Changed files are copied out unless the person said to delete them. What they said to remove although it was changed is always copied first.
  const texts=[];
@@ -871,7 +877,7 @@ try{await deps.permissions.verify(root);await deps.permissions.verifyTree(root);
   step=['A startup file for the wake-ups could not be deleted.','Next: close any program that uses it, then run pots uninstall again.','removal-failed'];
   preservedExternal=await removeResumeExternal(root,launchers,undo);
   step=['A settings file that holds a Pi on the Side entry could not be changed.',UNUSABLE_NEXT,'removal-failed'];
-  if(!deps.recoveryOrigin){for(const row of rows)if(row.kind==='claude-desktop')await cutEntry(()=>planClaudeDesktop(root,row,deps),undo,texts);for(const row of rows)if(row.kind==='codex')await cutEntry(()=>planCodex(root,row,deps),undo,texts);}
+  if(!deps.recoveryOrigin){deps.progress?.('Checking your assistants\' settings...');for(const row of rows)if(row.kind==='claude-desktop'&&await cutEntry(()=>planClaudeDesktop(root,row,deps),undo,texts))removed.entries=true;for(const row of rows)if(row.kind==='codex'&&await cutEntry(()=>planCodex(root,row,deps),undo,texts))removed.entries=true;}
   const skill=await removeAssistants(root,rows.filter(r=>r.kind==='claude-skill'),deps,removed,undo);preservedExternal=[...preservedExternal,...skill.files];takenOver.push(...skill.taken);
   if(removesTask){step=[`Windows would not delete the scheduled task ${taskName}.`,'Next: restart the PC, then run pots uninstall again.','removal-failed'];
    // Removed only while it carries Setup's mark or, after a yes for a changed one, while it is still exactly the task that was copied.
@@ -879,7 +885,7 @@ try{await deps.permissions.verify(root);await deps.permissions.verifyTree(root);
    if(taskXml?.includes(proof))undo.push([`the scheduled task ${taskName}`,async()=>{if(await deps.tasks.query(taskName)===null){await deps.tasks.register(taskName,taskXml);await deps.tasks.start(taskName);}}]);
    const outcome=await deps.tasks.remove(taskName,proof);
    if(changedTask)task={name:taskName,state:dropTask&&outcome==='removed'?'removed':options.task?'kept':'unasked'};}
-  if(final.record.claudeCode&&!deps.recoveryOrigin){step=['Claude Code\'s settings file could not be changed.',UNUSABLE_NEXT,'removal-failed'];for(const spot of claudeSpots(final.record))await cutEntry(()=>planClaudeCode(root,final.record,deps,spot),undo,texts);}
+  if(final.record.claudeCode&&!deps.recoveryOrigin){step=['Claude Code\'s settings file could not be changed.',UNUSABLE_NEXT,'removal-failed'];for(const spot of claudeSpots(final.record))if(await cutEntry(()=>planClaudeCode(root,final.record,deps,spot),undo,texts))removed.entries=true;}
   step=['The pots command could not be deleted.','Next: close any program that uses it, then run pots uninstall again.','removal-failed'];
   const command=await removeAssistants(root,rows.filter(r=>r.kind==='pots-command'),deps,removed,undo);preservedExternal=[...preservedExternal,...command.files];takenOver.push(...command.taken);
  }catch(e){return rollback(e.changed?[changedText(e.file,e.label,e.differs),changedNext(e),'removal-failed']:e.file?[...fileAdvice(e),'removal-failed']:step,e);}
@@ -888,7 +894,8 @@ try{await deps.permissions.verify(root);await deps.permissions.verifyTree(root);
  // Past this point nothing can be put back. The pause link goes with the folder it was in; a permanent purge deletes the recovery folder last, and says plainly if Windows will not.
  if(recovery)try{await dropLink(recovery);}catch{/* a link inside the recovery folder the person keeps is part of that folder */}
  const commandRemoved=removed.command===true; // only what this uninstall really deleted: a command the person had already deleted is not claimed
- const facts={preservedExternal,takenOver,task,commandRemoved,savedTo:saved?.folder,keptFolder,pasted,cloud,handoff,linkRemoved};
+ const facts={preservedExternal,takenOver,task,commandRemoved,entriesRemoved:removed.entries===true,savedTo:saved?.folder,keptFolder,pasted,cloud,handoff,linkRemoved};
+ if(recovery)deps.progress?.('Cleaning up the removed files...');
  try{if(options.purge&&recovery){await fs.rm(recovery,{recursive:true,force:false});await fs.rmdir(path.dirname(recovery));}else if(recovery)await removeNodeCopies(recovery);}catch{if(options.purge)return {status:'incomplete',root,reason:'purge-not-finished',leftovers:true,note:`Some files in ${recovery} could not be deleted because something is using them. Next: quit your assistant apps and OMP completely, then delete that folder yourself.`,recovery,...facts};/* a node copy kept in the recovery folder is harmless */}
  return {status:'uninstalled',root,activeFilesRemaining:0,registryPresent:false,recovery:options.purge?'none: permanent purge confirmed':recovery,...facts,scope:'Recorded installation only; modified external resume launchers are preserved. Unrecorded downloads, manual copies and host-installed adapters are not claimed removed.'};
 }

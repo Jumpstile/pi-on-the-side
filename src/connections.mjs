@@ -3,7 +3,8 @@ import path from 'node:path';
 import {acquireLock,isStaleLock,plain,readJson,Store,unlinkRetry,writeJson,same} from './control.mjs';
 import {loadSetup,exists,CHECKOUT,MESSAGES} from './setup.mjs';
 import {CONTROLLER_RECORD_NOT_FILE} from './controller.mjs';
-import {commandClause,commandSummary,readLaneEvents,readRecovery,runningLaneNotice,withRecovery} from './lane-status.mjs';
+import {starterFolder} from './lane-advisor.mjs';
+import {commandClause,commandSummary,planBusy,readLaneEvents,readRecovery,runningLaneNotice,withRecovery} from './lane-status.mjs';
 export const NAME=/^[a-z][a-z0-9-]{0,31}$/;
 const NOT_EMPTY='That connections folder already holds other files, so nothing was changed. Next: choose a new or empty folder for the connections, then run the command again.';
 export const REGISTRY_BUSY='The lane list is busy: another Pi on the Side command is changing it. Nothing was changed. Next: wait a moment and try again. If this keeps happening, restart this PC, then run pots install.';
@@ -87,17 +88,32 @@ async function laneState(row,now){
  const touch=async file=>{try{newest=Math.max(newest,(await fs.lstat(file)).mtimeMs);return true;}catch(e){if(e.code==='ENOENT')return false;throw e;}};
  try{
   const lock=path.join(row.root,`supervisor-${row.binding.sessionId}.lock`);
-  if(await touch(lock)&&!await isStaleLock(lock))return {running:true};
+  const locked=await touch(lock);
+  if(locked&&!await isStaleLock(lock))return {running:true};
   for(const name of ['config.json','control/lane-events.jsonl','plans','receipts'])await touch(path.join(row.root,name));
-  return {running:false,newest,quiet:now-newest>=QUIET_MS};
+  const list=name=>fs.readdir(path.join(row.root,name)).catch(e=>{if(e.code==='ENOENT')return [];throw e;});
+  const plans=await list('plans');
+  // Queued or unfinished work: such a lane is never taken off the list by itself.
+  const busy=plans.length>0&&await planBusy(new Store({sessionId:row.binding.sessionId,cwd:row.binding.cwd,root:row.root}));
+  // A lane nobody has used (install brought it in): it never ran, was sent nothing and was not made by `pots lane new`.
+  const unused=!locked&&!plans.length&&!(await list('receipts')).length&&!(await list('control')).some(n=>/^(command-|lane-events|dispatch-diagnostic)/.test(n))&&!await exists(starterFolder(row.root));
+  const state={running:false,busy,unused,newest,quiet:now-newest>=QUIET_MS};
+  // Unused lanes are ordered by when their saved session was last used; their own files are only as old as the install.
+  if(unused)state.used=(await fs.stat(row.binding.sessionFile).catch(()=>null))?.mtimeMs??0;
+  return state;
  }catch{return {running:true};}
 }
-// Names of finished lanes to take off, oldest first, down to KEEP_CONNECTIONS. Fails plainly when none may be taken off.
-async function finishedLanes(rows){
- const now=Date.now(),free=[];let running=0,recent=0;
- for(const row of rows){const s=await laneState(row,now);if(s.running)running++;else if(s.quiet)free.push({name:row.name,newest:s.newest});else recent++;}
- if(!free.length)throw say(`Pi on the Side can hold ${MAX_CONNECTIONS} lanes and all of them are in use. ${running} ${running===1?'is':'are'} running now and ${recent} stopped less than 2 hours ago, so none could be taken off the list automatically. Nothing was removed. To free a place, close a lane you no longer need: pots lane close <lane-name> (pots lane list shows the lane names; pots lane close --finished takes every finished lane off at once).`);
- return free.sort((a,b)=>a.newest-b.newest).slice(0,Math.max(1,rows.length-KEEP_CONNECTIONS)).map(x=>x.name);
+// Names of idle lanes to take off, oldest first. Lanes nobody has used go first, however new they are, so real lanes are kept
+// while any unused one is left; otherwise finished lanes go. Fails plainly when none may be taken off.
+async function idleLanes(rows){
+ const now=Date.now(),unused=[],finished=[];let running=0,recent=0,waiting=0;
+ for(const row of rows){
+  const s=await laneState(row,now);
+  if(s.running)running++;else if(s.busy)waiting++;else if(s.unused)unused.push({name:row.name,at:s.used});else if(s.quiet)finished.push({name:row.name,at:s.newest});else recent++;
+ }
+ const free=unused.length?unused:finished;
+ if(!free.length)throw say(`Pi on the Side can hold ${MAX_CONNECTIONS} lanes and all of them are in use. ${running} ${running===1?'is':'are'} running now and ${recent} stopped less than 2 hours ago${waiting?`, and ${waiting} ${waiting===1?'has':'have'} queued or unfinished work`:''}, so none could be taken off the list automatically. Nothing was removed. To free a place, close a lane you no longer need: pots lane close <lane-name> (pots lane list shows the lane names; pots lane close --finished takes every finished lane off at once).`);
+ return free.sort((a,b)=>a.at-b.at).slice(0,Math.max(1,rows.length-KEEP_CONNECTIONS)).map(x=>x.name);
 }
 async function locked(root,run){
  const lock=path.join(root,'connections.lock'),handle=await acquire(lock);
@@ -136,11 +152,11 @@ export async function registerConnection(rootArg,name,stateArg,{write=writeJson}
   else if((await fs.readdir(root)).some(n=>n!=='connections.lock'&&!TMP.test(n)&&!BAK.test(n)))fail(NOT_EMPTY);
   const value=old??{version:1,connections:[]};
   if(value.connections.some(row=>row.name===name||row.binding.sessionId===loaded.settings.sessionId||same(row.root,state)))fail('duplicate connection name or session');
-  // Full: finished lanes lose their row here (only the row; sessions and state folders are never touched).
-  const retired=value.connections.length>=MAX_CONNECTIONS?await finishedLanes(value.connections):[];
+  // Full: idle lanes lose their row here (only the row; sessions and state folders are never touched).
+  const retired=value.connections.length>=MAX_CONNECTIONS?await idleLanes(value.connections):[];
   const next={version:1,connections:[...value.connections.filter(row=>!retired.includes(row.name)),{name,root:state,binding:identity(loaded)}].sort((a,b)=>a.name.localeCompare(b.name))};
   await publish(root,old,next,write,retired.length>0);
-  return {registered:name,connections:next.connections.map(row=>row.name),...(retired.length?{retiredFinishedLanes:retired,retiredNote:'The list was full, so these finished lanes were taken off it. Their saved sessions and state folders were not touched. Bring one back with: pots lane restore <lane-name>'}:{}),adapterFolder:root,note:'Restart the adapter after registration. No OMP session was launched.'};
+  return {registered:name,connections:next.connections.map(row=>row.name),...(retired.length?{retiredFinishedLanes:retired,retiredNote:'The list was full, so these idle lanes were taken off it. Their saved sessions and state folders were not touched. Bring one back with: pots lane restore <lane-name>'}:{}),adapterFolder:root,note:'Restart the adapter after registration. No OMP session was launched.'};
  });
 }
 // Takes one lane off the list. Only its row goes; its saved session, state folder and results stay.
@@ -198,7 +214,7 @@ export async function closeFinishedConnections(rootArg,{write=writeJson}={}){
  await plain(root,true);
  return locked(root,async()=>{
   const old=await readConnections(root,{tries:1}),now=Date.now(),done=[];
-  for(const row of old.connections){const s=await laneState(row,now);if(!s.running&&s.quiet)done.push({name:row.name,newest:s.newest});}
+  for(const row of old.connections){const s=await laneState(row,now);if(!s.running&&!s.busy&&s.quiet)done.push({name:row.name,newest:s.newest});}
   done.sort((a,b)=>a.newest-b.newest);
   if(done.length===old.connections.length)done.pop();
   if(!done.length)throw say('No lane could be taken off the list: a lane counts as finished when OMP is not running for it and it has been quiet for 2 hours, and one lane always stays on the list. Nothing was changed.');

@@ -16,7 +16,7 @@ import { detectHost } from './host.mjs';
 import { CANCEL_NOTE, CHECKOUT, defaultRootBase, defaultRootStates, diagnostic, exists, FIXED, loadSetup, locateOmp, MESSAGES, nodeSupported, OWNER_ONLY,
   PROVIDER_AUTH, requireHost, setup } from './setup.mjs';
 import { applyUpdate, checkUpdate, installUpdate, MESSAGES as UPDATE_MESSAGES, noteOf, NOTES, REASONS, rollbackUpdate, runGh, startCheck, SUCCESS } from './update.mjs';
-import { autoSetup, autoDefaults, discoverSessions, inside, resultDetails, resultMessage, NOTHING_LEFT, AUTO_ERRORS, INSTALL_STOPPED } from './autosetup.mjs';
+import { autoSetup, autoDefaults, discoverSessions, inside, scratchFolder, resultDetails, resultMessage, NOTHING_LEFT, AUTO_ERRORS, INSTALL_STOPPED } from './autosetup.mjs';
 import { startLaneWatch, readNewWatchLines, readWatchStates, WATCH_DEFAULTS, WATCH_ERRORS } from './lane-watch.mjs';
 import { resumeHealth, healthText, logProblem, WAKEUPS_ON_AGAIN } from './coordinator-resume-setup.mjs';
 import { appProcesses, laneChildCpu, runningClaudeDataDirs, stopLaneTree } from './live.mjs';
@@ -197,7 +197,7 @@ async function status(flags, deps) {
   const saved = listed.filter(row => !dropped.includes(row.name)), connected = saved.filter(row => !unavailable.some(bad => bad.name === row.name));
   const agent = deps.env.PI_CODING_AGENT_DIR || path.join(deps.home, '.omp/agent');
   // Every saved session in the default folders that install would connect (a project folder inside the install folder is never connected), plus every connection (a session saved elsewhere, e.g. with --session-dir, is still counted).
-  const found = new Set([...(await discoverSessions([path.join(agent, 'sessions'), path.join(agent, 'custom-session-files')]).catch(() => [])).filter(row => !inside(root, row.cwd)).map(row => row.sessionId), ...connected.map(row => row.binding.sessionId)]).size;
+  const found = new Set([...(await discoverSessions([path.join(agent, 'sessions'), path.join(agent, 'custom-session-files')]).catch(() => [])).filter(row => !inside(root, row.cwd) && !scratchFolder(row.cwd, deps.env)).map(row => row.sessionId), ...connected.map(row => row.binding.sessionId)]).size;
   const record = await readRecord(root);
   const NAMES = { 'claude-desktop': 'Claude Desktop', codex: 'Codex', 'claude-skill': 'Claude skill' };
   const assistants = [...new Set([...(record.claudeCode ? ['Claude Code'] : []), ...(record.assistants ?? []).filter(row => NAMES[row.kind]).map(row => NAMES[row.kind])])];
@@ -837,7 +837,7 @@ async function dispatch(argv, deps) {
     // A lane that is not on the list (closed, or taken off because the list was full) is put back first; a full list makes room the same way a new lane does.
     const relist = row ? undefined : async () => {
       const added = await registerConnection(registry, name, state);
-      deps.stderr(`Lane ${name} was not on the list, so it was put back.` + (added.retiredFinishedLanes ? ` The list was full, so these finished lanes were taken off it: ${added.retiredFinishedLanes.join(', ')}. Their saved sessions were not touched. Bring one back with: pots lane restore <lane-name>` : ''));
+      deps.stderr(`Lane ${name} was not on the list, so it was put back.` + (added.retiredFinishedLanes ? ` The list was full, so these idle lanes were taken off it: ${added.retiredFinishedLanes.join(', ')}. Their saved sessions were not touched. Bring one back with: pots lane restore <lane-name>` : ''));
     };
     const limits = laneLimits(flags);
     if (window) {
