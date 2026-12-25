@@ -457,6 +457,19 @@ test('coordinator reader: two readers meeting a dead watcher at once write one G
   await assert.rejects(fs.stat(path.join(control, 'lane-watch-gone.lock')), { code: 'ENOENT' });
 });
 
+test('coordinator reader: two readers at the same moment show each line once', async t => {
+  const f = await lane(t), watch = f.make();
+  await watch.start();
+  await f.emit('idle'); f.clock.t += 11000; await watch.tick();
+  const rows = [{ name: 'alpha', loaded: f.loaded }], alive = () => true;
+  const expected = (await readNewWatchLines(rows, { peek: true, alive })).lines;
+  assert.ok(expected.length);
+  const outs = await Promise.all([1, 2, 3].map(() => readNewWatchLines(rows, { alive })));
+  assert.deepEqual(outs.flatMap(out => out.lines), expected);
+  await assert.rejects(fs.stat(path.join(f.root, 'control', 'lane-watch-gone.lock')), { code: 'ENOENT' });
+  await watch.stop();
+});
+
 test('coordinator reader: a GONE line that was written but whose state could not be saved is not written a second time', async t => {
   const f = await lane(t), watch = f.make({ watcherPid: 111 });
   await watch.start();

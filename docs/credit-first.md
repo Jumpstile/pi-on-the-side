@@ -14,7 +14,7 @@ This page covers the setup helper, `pots credit setup`. How a lane uses the cred
 | Command | What it does |
 | --- | --- |
 | `pots credit setup` | The guided conversation below. Safe to run twice. |
-| `pots credit status` | Shows the setting, whether a key is saved (never the key itself), the `api` profile and the last line of the credit log. It only reads: Pi on the Side sends no request to Anthropic, and asks OMP whether the `api` profile holds a saved login. |
+| `pots credit status` | Shows the setting, whether a key is saved (never the key itself), the `api` profile and the last line of the credit log. Pi on the Side sends no request to Anthropic; it asks OMP whether the `api` profile holds a saved login. If OMP makes that profile's folder during the check, the folder is written down in `credit.json`, so `pots uninstall` can offer to remove it. |
 | `pots credit on` | Turns the setting on, but only when a key is saved and the `api` profile has no saved login. |
 | `pots credit off` | Turns the setting off. Your saved key is not touched. |
 

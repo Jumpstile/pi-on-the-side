@@ -448,7 +448,7 @@ test('a failing claude command is reported as failed, its half-made entry is tak
   assert.equal(byClient(result, CODEX).status, 'configured', 'one failure does not stop the others');
   assert.equal(result.claudeCode, null);
   assert.deepEqual(await readDoc(w.claudeJson), claudeBefore, 'the entry the failed command wrote is already gone; the user\'s own entry stays');
-  assert.match(result.needsYou.find(row => row.client === 'Claude Code').fix, /^Close Claude Code and run pots install again\./);
+  assert.match(result.needsYou.find(row => row.client === 'Claude Code').fix, /^Close Claude Code and run pots install again\..*the command-line program found at .*claude.*, not the Claude desktop app/);
   const undo = await result.undo();
   assert.equal(undo.left.length, 0);
   assert.equal(undo.restored, 3);

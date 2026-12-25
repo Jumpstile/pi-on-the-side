@@ -20,7 +20,7 @@ It downloads the newest release, checks its checksum, installs it and sets up ev
 
 After the install, `pots` is a real command, like `omp`:
 
-- `pots install` - install again or repair, and connect saved OMP sessions that are not connected yet.
+- `pots install` - install again or repair. Only the first install connects your saved OMP sessions; later runs keep your lane list as it is.
 - `pots upgrade` - get the newest version, then finish its setup for you (connections, the wake-up watchdog and, when wake-ups are on, the self-test). An open lane stays on the version it started with. If the new version cannot start, the upgrade keeps the old one. If finishing setup fails after the switch, the new version stays active and `pots upgrade` tells you to run `pots install` again.
 - `pots doctor` - checks in plain words that an assistant is woken when a lane finishes, and times a test. It also says when OMP's advisor list stops your advisor choice from working (`pots doctor --fix-advisor` shows the fix). Anything that is not working is named, with the next step.
 - `pots status` - the version, where it is installed, how many sessions are connected, which assistants are set up and whether wake-ups work (`pots status --details` says more).

@@ -11,8 +11,8 @@ import { CHECKOUT, diagnostic, discardUnstarted, exists, loadSetup, nodeSupporte
 import { createCredential, acquireController, CONTROLLER_ERRORS, CREDENTIAL_UNREADABLE } from './controller.mjs';
 import { detectHost } from './host.mjs';
 import { windowsProcesses } from './live.mjs';
-import { NAME, MAX_CONNECTIONS, CONNECTION_ERRORS, REGISTRY_BUSY, readConnections, registerConnection, closeConnection, loadConnection, dropUnavailableConnections, removedSessions } from './connections.mjs';
-import { compareVersions, isOurLauncher, prepareManagedRuntime, startCheck, UPGRADE_ERRORS, MESSAGES as UPDATE_MESSAGES } from './update.mjs';
+import { NAME, MAX_CONNECTIONS, CONNECTION_ERRORS, REGISTRY_BUSY, readConnections, registerConnection, closeConnection, loadConnection, dropUnavailableConnections, removedSessions, say } from './connections.mjs';
+import { compareVersions, isOurLauncher, localRelease, prepareManagedRuntime, startCheck, UPGRADE_ERRORS, MESSAGES as UPDATE_MESSAGES } from './update.mjs';
 import { configureAssistants, claudeCommand, windowsTasks } from './clients.mjs';
 import { resumeOptions, installCoordinatorResume, autoResumeOptions, applyResumeTask, logProblem, selfTest, wakeupsOffFile, wakeupsOnFile, WAKEUPS_ON_AGAIN, WAKEUPS_FORGOTTEN } from './coordinator-resume-setup.mjs';
 import { ensureWatchSettings, validateWatchSettings, WATCH_FILES } from './lane-watch.mjs';
@@ -21,6 +21,7 @@ import { ownNode, refreshCopy } from './node-runtime.mjs';
 
 const NO_FREE_FOLDER = 'Setup could not find a free folder for its files: every folder name it tries is already used by another folder or program. Nothing was changed.';
 const SETUP_BUSY = 'Setup (another pots install) or the assistant connection is already working on this install, so nothing was changed. Next: wait a minute, then run pots install again.';
+const LISTED_UNREADABLE = 'Setup could not read the saved session of any lane on your list, so nothing was changed. It keeps your list as it is and never fills it from other saved sessions. Next: put back a project folder or session file that was moved or renamed (or close a program that holds it), or start a lane with pots lane new, then run pots install again.';
 const RUNTIME_NOT_OURS = 'The existing runtime folder was not created by this Setup, so nothing was changed. Setup only changes files it made itself, so it left that folder as it is.';
 const LAUNCHER_NOT_OURS = 'Setup found a launcher file that it did not write (it may be from an older version of Setup), so nothing was changed. The file is Start-OMP.ps1 or launch-settings.json in the launchers folder of the install folder, in the folder named for your project. Next: move or delete that file (or put launch-settings.json back if you deleted it), then run pots install again.';
 export const AUTO_ERRORS = ['automatic setup requires Windows', 'invalid automatic setup options',
@@ -33,7 +34,7 @@ export const AUTO_ERRORS = ['automatic setup requires Windows', 'invalid automat
   'automatic setup records differ; inspect locally', 'automatic setup requires a local Windows folder',
   'Muse is no longer supported; choose Claude, ChatGPT, or both.',
   NO_FREE_FOLDER, ...Object.values(UPGRADE_ERRORS),
-  RUNTIME_NOT_OURS, LAUNCHER_NOT_OURS];
+  RUNTIME_NOT_OURS, LAUNCHER_NOT_OURS, LISTED_UNREADABLE];
 // Thrown at the next step boundary after Ctrl+C; the stop handler below prints the one line the person sees, so the CLI prints nothing more for it.
 export const INSTALL_STOPPED = 'Install was stopped.';
 const fail = message => { throw new Error(message); };
@@ -136,8 +137,8 @@ async function installCoordinatorInstructions(root, clients, wakeupsEnabled, per
 
 // Only native session storage is searched, never project trees. The strict
 // header reader parses no message bodies. Bounds refuse partial discovery.
-export async function discoverSessions(roots) {
-  const files = [], seen = new Set(); let visited = 0;
+export async function discoverSessions(roots, say) {
+  const files = [], seen = new Set(), tell = ticker(say); let visited = 0;
   async function walk(dir, depth) {
     if (!await exists(dir)) return;
     await plain(dir, true);
@@ -150,17 +151,37 @@ export async function discoverSessions(roots) {
       if (row.isDirectory()) { if (depth >= 3) fail(AUTO_ERRORS[3]); await walk(file, depth + 1); }
       else {
         await plain(file); const canonical = await fs.realpath(file);
-        if (!seen.has(canonical.toLowerCase())) { seen.add(canonical.toLowerCase()); files.push(canonical); }
+        if (!seen.has(canonical.toLowerCase())) { seen.add(canonical.toLowerCase()); files.push(canonical); tell(files.length, () => `  ${files.length} saved session files found so far...`); }
       }
     }
   }
   for (const root of roots) await walk(absolute(root), 0);
-  const result = [];
-  for (const file of files) {
+  return readSessions(files, say);
+}
+// A progress line for every 100th item, and at least one every 5 seconds, so a slow PC never looks frozen.
+function ticker(say) {
+  let last = Date.now();
+  return (count, text) => { if (say && (count % 100 === 0 || Date.now() - last >= 5000)) { last = Date.now(); say(text()); } };
+}
+async function readSessions(files, say) {
+  const result = [], tell = ticker(say);
+  for (const [index, file] of files.entries()) {
     try { const identity = await sessionIdentity(file); await plain(identity.cwd, true); result.push({ file, time: (await fs.stat(file)).mtimeMs, ...identity }); }
     catch { /* Only valid, accessible v3 saved sessions are eligible. */ }
+    tell(index + 1, () => `  ${index + 1} of ${files.length} saved sessions read...`);
   }
   return result.sort((a, b) => a.cwd.localeCompare(b.cwd) || a.file.localeCompare(b.file));
+}
+// When a saved session was started: its own header says so; without that, when its file was made.
+async function startedAt(file) {
+  const handle = await fs.open(file, 'r');
+  try {
+    const head = Buffer.alloc(4096), { bytesRead } = await handle.read(head, 0, head.length, 0);
+    for (const line of head.subarray(0, bytesRead).toString('utf8').split('\n', 2)) {
+      try { const row = JSON.parse(line), at = row.type === 'session' ? Date.parse(row.timestamp) : NaN; if (at) return at; } catch { /* a longer line */ }
+    }
+    return (await handle.stat()).birthtimeMs;
+  } finally { await handle.close(); }
 }
 
 // A private folder for copies of what an upgrade replaces: nothing the user may have put there, never an
@@ -278,9 +299,17 @@ async function installRuntime(root, backup, probe, io) {
     // Killed before the launcher was written: only empty versions/staging folders exist.
     if (!ours) try { ours = (await Promise.all((await fs.readdir(target, { withFileTypes: true })).map(async d => d.isDirectory() && ['versions', 'staging'].includes(d.name) && (await fs.readdir(path.join(target, d.name))).length === 0))).every(Boolean); } catch { /* not ours */ }
     if (!ours) fail(RUNTIME_NOT_OURS);
-    const aside = 'managed-' + Date.now().toString(16);
-    await fs.rename(target, path.join(parent, aside));
-    runtime = await prepareManagedRuntime(target, options);
+    // This code may itself run from the folder being moved (`pots install` from the installed copy), so its own files are read first.
+    const name = 'managed-' + Date.now().toString(16), aside = path.join(parent, name), release = await localRelease();
+    await fs.rename(target, aside);
+    try { runtime = await prepareManagedRuntime(target, { ...options, release }); }
+    catch (error) {
+      // The old folder goes back, so the launcher that `pots` and the assistants use is not lost. Whatever the failed rebuild
+      // could not remove is first moved out of the way, never deleted: it can hold a file someone else put there.
+      try { if (await exists(target)) await fs.rename(target, aside + '-0'); await fs.rename(aside, target); }
+      catch { throw say(`The new copy could not be built, and the previous program folder could not be put back. Its files are unchanged in runtime\\${name} inside the install folder. Next: run the one-line install again to build a fresh copy.`); }
+      throw error;
+    }
   }
   if (runtime.kind !== 'fresh') return runtime;
   const older = (await legacyRuntimes(parent)).sort((x, y) => { try { return compareVersions(y.version, x.version); } catch { return 0; } });
@@ -304,7 +333,7 @@ async function locateExecutable(name, env) {
 // The assistant's own command line (for example `claude mcp add`), no shell, bounded time and output.
 const runClient = async (exe, args) => {
   const { command, args: full } = await claudeCommand(exe, args);
-  return new Promise((resolve, reject) => execFile(command, full, { windowsHide: true, shell: false, timeout: 30000, maxBuffer: 262144 },
+  return new Promise((resolve, reject) => execFile(command, full, { windowsHide: true, shell: false, timeout: 120000, maxBuffer: 262144 },
     (error, stdout) => error ? reject(new Error('assistant command failed')) : resolve({ stdout })));
 };
 const writeAtomic = async (file, bytes) => {
@@ -474,7 +503,7 @@ async function finish({ root, runtime, sessions, skipped, scratch, notBound, dro
     ...(retired.length ? [`The list was full (${MAX_CONNECTIONS} lanes), so ${retired.length === 1 ? 'one finished lane was' : `${retired.length} finished lanes were`} taken off it (${retired.join(', ')}). Their saved sessions were not touched. Bring one back with: pots lane restore <lane-name>`] : []),
     ...(scratch ? [`${scratch === 1 ? 'One saved session' : `${scratch} saved sessions`} in temporary or package-cache folders ${scratch === 1 ? 'was' : 'were'} not counted as projects and not connected.`] : []),
     ...(skipped.length ? [`${projectCount(skipped) === 1 ? 'One saved project was' : `${projectCount(skipped)} saved projects were`} skipped (${[...new Set(skipped.map(row => row.reason))].join('; ')}).`] : []),
-    ...(notBound ? [`${notBound} saved ${notBound === 1 ? 'project was' : 'projects were'} not connected, because ${MAX_CONNECTIONS} is the most Pi on the Side connects at once. Projects connected earlier keep their places, and the rest are taken newest first, with lanes you took off the list last. To free a place, run pots lane close <lane-name> for a lane you no longer need, then pots install again.`] : []),
+    ...(notBound ? [`${notBound} saved ${notBound === 1 ? 'project was' : 'projects were'} not connected, because ${MAX_CONNECTIONS} is the most Pi on the Side connects at once. The newest were taken first. A later pots install or upgrade does not add them; for new work in one of those projects, run pots lane new.`] : []),
     wakeNote ? wakeNote
       : resume.task ? 'Wake-ups: a scheduled task keeps a small watchdog running. When a lane finishes and no assistant is active, it starts Claude Code or Codex on its own.'
       : coordinatorWakeups ? (resumeChosen ? `Wake-ups: no command-line program (Claude Code or Codex) is selected for wake-ups (${resume.options.cloudClients === 'none' ? 'you chose --resume-cli none and no cloud client' : 'cloud-only'}), so nothing can start an assistant on its own. To use one, see docs/coordinator-resume.md (setup-auto with --resume-cli).`
@@ -575,16 +604,16 @@ const WHY = { ENOENT: 'its saved file or folder is gone', EEXIST: 'a file with t
   EBUSY: 'another program is using it', ENOTDIR: 'its folder is no longer a folder', EISDIR: 'a folder is where a file should be', ENOTEMPTY: 'its folder is not empty', EMFILE: 'Windows has too many files open', EROFS: 'its folder is read-only', ENOSPC: 'the disk is full', 'unexpected error': 'Setup could not read it' };
 const plainReason = text => WHY[text] ?? text;
 // The skip reasons that can pass by themselves. Any other one gives the same result on the next run, so nobody is asked to run again for it.
-const MAY_PASS = new Set([WHY.EBUSY, WHY.EMFILE, WHY.EPERM, MESSAGES.busy, MESSAGES.denied, MESSAGES.host, REGISTRY_BUSY, CREDENTIAL_UNREADABLE, 'controller write busy; offline review required if interrupted']);
+const MAY_PASS = new Set([WHY.EBUSY, WHY.EMFILE, WHY.EPERM, MESSAGES.busy, MESSAGES.denied, MESSAGES.host, MESSAGES.hostSlow, REGISTRY_BUSY, CREDENTIAL_UNREADABLE, 'controller write busy; offline review required if interrupted']);
 
 const projectCount = rows => new Set(rows.map(row => row.project ?? row)).size;
 // At most MAX_CONNECTIONS saved sessions are connected at once (the registry limit); the newest come first.
 const newestFirst = list => [...list].sort((a, b) => b.time - a.time || a.file.localeCompare(b.file));
-// The order saved projects get a free place: newest first, but one taken off the list comes last, so the place that
-// `pots lane close` frees goes to another project and not straight back to the same one.
+// The saved sessions that may take a free place, newest first. One that was taken off the list never takes a place again
+// by itself (`pots lane restore` or `--session` brings it back).
 async function nextInLine(connectionsFolder, list) {
   const off = await removedSessions(connectionsFolder);
-  return newestFirst(list).sort((a, b) => off.has(a.sessionId) - off.has(b.sessionId));
+  return newestFirst(list).filter(row => !off.has(row.sessionId));
 }
 
 // Installation copies an allowlisted runtime, then connects every saved OMP session it finds. It never starts OMP,
@@ -606,10 +635,6 @@ async function installOnce(options, deps) {
   if (!nodeSupported(deps.nodeVersion)) fail(MESSAGES.node);
   if (deps.platform !== 'win32') fail('automatic setup requires Windows');
   const agentDir = deps.env.PI_CODING_AGENT_DIR || path.join(deps.home, '.omp/agent');
-  const found = options.session ? [{ file: await fs.realpath(absolute(options.session)), ...await sessionIdentity(absolute(options.session)) }]
-    : await discoverSessions(options.sessionDir ? [absolute(options.sessionDir)] : [path.join(absolute(agentDir), 'sessions'), path.join(absolute(agentDir), 'custom-session-files')]);
-  if (!found.length) fail(AUTO_ERRORS[2]);
-  deps.progress?.(`Found ${found.length} saved OMP ${found.length === 1 ? 'session' : 'sessions'}.`);
   const requested = absolute(options.root || defaultRootBase(deps));
   if (requested.startsWith('\\\\')) fail('automatic setup requires a local Windows folder');
   if (inside(requested, CHECKOUT)) fail(AUTO_ERRORS[5]);
@@ -629,6 +654,23 @@ async function installOnce(options, deps) {
   // A repeat run works without OMP on PATH: an existing install's own recorded OMP is used when PATH has none.
   const executable = await deps.locate() ?? await recordedOmp(root); if (!executable) fail(MESSAGES.noOmp);
   const host = await requireHost(deps.detect, executable);
+  // A list that is already there is kept as it is: an upgrade or repeat run reads only its lanes' own saved sessions and adds no old or closed one.
+  const listFolder = path.join(root, 'connections');
+  const listed = !options.session && !options.sessionDir && await exists(path.join(listFolder, 'connections.json')) ? (await readConnections(listFolder)).connections : [];
+  const keepList = listed.length > 0;
+  let found;
+  if (options.session) found = [{ file: await fs.realpath(absolute(options.session)), ...await sessionIdentity(absolute(options.session)) }];
+  else if (keepList) {
+    deps.progress?.('Reading the saved sessions of the lanes on your list...');
+    found = await readSessions(listed.map(row => row.binding.sessionFile), deps.progress);
+    // Searching all saved sessions instead would connect old and closed ones.
+    if (!found.length) fail(LISTED_UNREADABLE);
+  } else {
+    deps.progress?.('Reading your saved OMP sessions. With many of them this can take several minutes...');
+    found = await discoverSessions(options.sessionDir ? [absolute(options.sessionDir)] : [path.join(absolute(agentDir), 'sessions'), path.join(absolute(agentDir), 'custom-session-files')], deps.progress);
+  }
+  if (!found.length) fail(AUTO_ERRORS[2]);
+  deps.progress?.(`Found ${found.length} saved OMP ${found.length === 1 ? 'session' : 'sessions'}.`);
   // The install folder cannot be inside a project folder; such a session is left out (an explicitly named one is an error).
   const usable = found.filter(row => !inside(root, row.cwd));
   if (!usable.length || (options.session && usable.length !== found.length)) fail(AUTO_ERRORS[5]);
@@ -704,8 +746,8 @@ async function installOnce(options, deps) {
     const known = new Set(registered.map(row => row.binding.sessionId));
     // A place belongs to one project, so a second saved copy of it takes none.
     // A session named with --session is always taken, and a lane already on the list stays.
-    const scratch = new Set(options.session ? [] : usable.filter(row => !known.has(row.sessionId) && scratchFolder(row.cwd, deps.env)).map(row => row.sessionId));
-    const fresh = await nextInLine(connectionsFolder, usable.filter(row => !known.has(row.sessionId) && !scratch.has(row.sessionId))), waiting = [...new Set(fresh.map(row => row.sessionId))];
+    const scratch = new Set(options.session || keepList ? [] : usable.filter(row => !known.has(row.sessionId) && scratchFolder(row.cwd, deps.env)).map(row => row.sessionId));
+    const fresh = keepList ? [] : await nextInLine(connectionsFolder, usable.filter(row => !known.has(row.sessionId) && !scratch.has(row.sessionId))), waiting = [...new Set(fresh.map(row => row.sessionId))];
     const places = new Set(waiting.splice(0, Math.max(0, MAX_CONNECTIONS - registered.length)));
     const chosen = options.session ? usable : [...usable.filter(row => known.has(row.sessionId)), ...fresh.filter(row => places.has(row.sessionId))];
     const notBound = options.session ? 0 : waiting.length;
@@ -731,7 +773,8 @@ async function installOnce(options, deps) {
       try { bound.push(await bindSession(context, selected)); }
       catch (e) {
         if (options.session) throw e;
-        firstError ??= e; skipped.push({ project: selected.cwd, reason: plainReason(diagnostic(e, new Set([...Object.values(MESSAGES), ...AUTO_ERRORS, ...CONNECTION_ERRORS, ...CONTROLLER_ERRORS]))) });
+        firstError ??= e; skipped.push({ project: selected.cwd, reason: plainReason(diagnostic(e, new Set([...Object.values(MESSAGES), ...AUTO_ERRORS, ...CONNECTION_ERRORS, ...CONTROLLER_ERRORS]))),
+          ...(known.has(selected.sessionId) || options.session ? {} : { unlisted: true }) });
       }
     }
     if (!bound.length) throw firstError ?? new Error(AUTO_ERRORS[2]);
@@ -890,8 +933,8 @@ async function rollBack(undo) {
   return left;
 }
 
-// The assistant adapter calls this (at most every 30 seconds) so a session saved after Setup is connected without a new
-// Setup run: only a session the registry does not have yet, newest first, up to the registry limit, and only with the
+// The assistant adapter calls this (at most every 30 seconds) so a session started after the last Setup run is connected without
+// a new one: only a session the registry does not have yet and never had taken off, newest first, up to the registry limit, and only with the
 // controller credential the adapter already holds. A session that cannot be connected is left out and tried again later.
 export async function syncSessions({ connectionsFolder, credentialFile, env, home, detect }) {
   const root = path.dirname(connectionsFolder);
@@ -900,8 +943,12 @@ export async function syncSessions({ connectionsFolder, credentialFile, env, hom
   if (room <= 0) return 0;
   const agentDir = env.PI_CODING_AGENT_DIR || path.join(home, '.omp/agent');
   const known = new Set(registered.map(row => row.binding.sessionId));
-  const fresh = await nextInLine(connectionsFolder, (await discoverSessions([path.join(absolute(agentDir), 'sessions'), path.join(absolute(agentDir), 'custom-session-files')]))
-    .filter(row => !known.has(row.sessionId) && !inside(root, row.cwd) && !scratchFolder(row.cwd, env)));
+  // Setup writes these on each run: a session from before that is an old one, and Setup left it off on purpose.
+  const since = Math.max(0, ...await Promise.all(['uninstall-record.json', 'local-setup.json'].map(name => fs.stat(path.join(root, name)).then(stat => stat.mtimeMs, () => 0))));
+  const off = await removedSessions(connectionsFolder), fresh = [];
+  for (const row of newestFirst(await discoverSessions([path.join(absolute(agentDir), 'sessions'), path.join(absolute(agentDir), 'custom-session-files')]))) {
+    if (!known.has(row.sessionId) && !off.has(row.sessionId) && !inside(root, row.cwd) && !scratchFolder(row.cwd, env) && await startedAt(row.file).catch(() => 0) >= since) fresh.push(row);
+  }
   if (!fresh.length) return 0;
   let executable;
   for (const row of registered) { try { executable = (await loadConnection(row)).launch.executable; break; } catch { /* a dead connection is skipped, never a reason to connect nothing */ } }
@@ -996,7 +1043,8 @@ export const NOTHING_LEFT = 'Nothing else to do.';
 const USE_IT = 'Next: to let your assistant work in a project, open that project with its Pi on the Side launcher (pots install --details lists them).';
 export function resultMessage(result) {
   const todo = result.assistants.needsYou.find(row => row.action), skipped = projectCount(result.skipped);
-  const retry = projectCount(result.skipped.filter(row => MAY_PASS.has(row.reason)));
+  // Only a lane already on the list is tried again by another run.
+  const retry = projectCount(result.skipped.filter(row => MAY_PASS.has(row.reason) && !row.unlisted));
   let next = todo ? `Next: ${todo.fix}` : retry ? `Next: run pots install again to try ${skipped === 1 ? 'the skipped project' : retry === skipped ? 'the skipped projects' : `${retry} of the skipped projects`}.`
     : result.upgrade.kind === 'fresh' ? USE_IT : NOTHING_LEFT;
   const many = count => count === 1 ? 'one saved project was' : `${count} saved projects were`, left = result.notBound;

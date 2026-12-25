@@ -435,7 +435,9 @@ test('removing the settings also deletes what earlier uninstalls saved, but noth
   assert.ok(removed.out.includes(`These could not be deleted, so delete them yourself: ${saved} (2).`), removed.out);
   assert.deepEqual(await fs.readdir(saved + ' (2)'), ['mine.txt'], 'a file the person added to a saved folder stays');
   assert.deepEqual(await fs.readdir(own), ['mine.txt'], 'a folder Setup did not make stays');
-  for (const gone of [saved, path.join(w.base, 'Pi on the Side handoff.md'), path.join(w.base, 'Pi on the Side Recovery')]) await assert.rejects(fs.stat(gone), { code: 'ENOENT' });
+  for (const gone of [saved, path.join(w.base, 'Pi on the Side Recovery')]) await assert.rejects(fs.stat(gone), { code: 'ENOENT' });
+  assert.equal(await fs.readFile(path.join(w.base, 'Pi on the Side handoff.md'), 'utf8'), 'an earlier copy', 'nothing shows Setup made it, so it is not deleted unasked');
+  assert.match(removed.out, /Delete them if you do not need them: .*Pi on the Side handoff\.md/);
 });
 
 test('the saved API key is deleted only on a yes or --remove-api-key, the deletion is checked, and otherwise it is left and said so', async t => {

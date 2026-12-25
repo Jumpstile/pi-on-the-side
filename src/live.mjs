@@ -15,10 +15,11 @@ export async function windowsProcesses(env = process.env, { exec } = {}) {
   return rows;
 }
 
-// Sample only numbers. Creation time guards against reused process IDs.
+// Sample only numbers. Creation time guards against reused process IDs. A busy PC, which is when a long job runs, often needs
+// more than 5 seconds to answer; a restart must neither be decided nor left half done for lack of an answer.
 async function processRows(env, exec) {
-  const script = "$ErrorActionPreference='Stop';$p=@(Get-CimInstance Win32_Process -Property ProcessId,ParentProcessId,CreationDate,KernelModeTime,UserModeTime|Where-Object CreationDate|ForEach-Object{@{id=[int]$_.ProcessId;parent=[int]$_.ParentProcessId;born=([DateTimeOffset]$_.CreationDate).ToUnixTimeMilliseconds();cpu=[double]$_.KernelModeTime+[double]$_.UserModeTime}});ConvertTo-Json -InputObject $p -Compress";
-  return new Map(JSON.parse(await runPowerShell('check the lane and its tools', script, { env, exec, timeout: 5000 })).map(row => [row.id, row]));
+  const script = "$ErrorActionPreference='Stop';$p=@(Get-CimInstance Win32_Process -Property ProcessId,ParentProcessId,Name,CreationDate,KernelModeTime,UserModeTime|Where-Object CreationDate|ForEach-Object{@{id=[int]$_.ProcessId;parent=[int]$_.ParentProcessId;name=$_.Name;born=([DateTimeOffset]$_.CreationDate).ToUnixTimeMilliseconds();cpu=[double]$_.KernelModeTime+[double]$_.UserModeTime}});ConvertTo-Json -InputObject $p -Compress";
+  return new Map(JSON.parse(await runPowerShell('check the lane and its tools', script, { env, exec, timeout: 30000 })).map(row => [row.id, row]));
 }
 function descendants(rows, pid) {
   const found = [];
@@ -33,10 +34,12 @@ function descendants(rows, pid) {
   }
   return found;
 }
-export async function laneChildCpu(pid) {
+// OMP runs the lane in a second process of its own program, a direct child of the one that was started. It is marked ':omp'
+// so that the watcher can tell the lane itself from the tools it runs.
+export async function laneChildCpu(pid, { exec } = {}) {
   if (process.platform !== 'win32') return new Map();
-  const rows = await processRows(withoutControllerSecret(process.env));
-  return new Map(descendants(rows, pid).map(row => [`${row.id}:${row.born}`, row.cpu]));
+  const rows = await processRows(withoutControllerSecret(process.env), exec), own = rows.get(pid)?.name;
+  return new Map(descendants(rows, pid).map(row => [`${row.id}:${row.born}${row.parent === pid && row.name === own ? ':omp' : ''}`, row.cpu]));
 }
 export async function stopLaneTree(pid, current, { exec } = {}) {
   if (process.platform !== 'win32') return false;

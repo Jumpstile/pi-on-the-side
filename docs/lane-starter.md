@@ -220,7 +220,7 @@ When the advisor is off, the first bullet and the last sentence are left out. A 
 
 If your Claude plan includes an API credit, a lane can use that credit first and your normal login when the credit is empty. It is off until you turn it on, and it only works on Windows. On other systems every credit option says it is not available and `pots lane new` works as before.
 
-- **Turn it on.** Run `pots credit setup` once (it saves your key, tests it and checks the `api` profile; see [credit-first](credit-first.md)). Then `pots credit on` and `pots credit off` change the setting for every lane, and `pots credit status` shows it. For one lane, add `--credit-first` (or `--no-credit-first` to start one lane on your normal login). A flag beats the setting. The setting is the file `<install folder>\lane-starter\credit.json`, `{ "version": 1, "creditFirst": true }`; a missing file means off. It is separate from `settings.json`, so that file does not change.
+- **Turn it on.** Run `pots credit setup` once (it saves your key, tests it and checks the `api` profile; see [credit-first](credit-first.md)). Then `pots credit on` and `pots credit off` change the setting for every lane, and `pots credit status` shows it. For one lane, add `--credit-first` (or `--no-credit-first` to start that lane without credit-first, as if it were off). A flag beats the setting. The setting is the file `<install folder>\lane-starter\credit.json`, `{ "version": 1, "creditFirst": true }`; a missing file means off. It is separate from `settings.json`, so that file does not change.
 - **The key.** Pi on the Side reads your API key from the Windows credential store (the entry `OMP-Anthropic-API`, user `api`). It is read only by the Windows PowerShell that comes with Windows (version 5.1), because PowerShell 7 cannot open that store. It makes no difference which shell you type `pots` in. The key is never printed, never saved in a file or in the log, and never passed on a command line. It is set only in the lane window's environment, together with the OMP profile `api`. Programs the lane runs can read their own environment, so the lane's rules tell it never to print or save environment variables.
 - **The check.** Before the lane is made, one very small request is sent to Anthropic with your key. The writer and the advisor (if it is on) must be Anthropic models; otherwise the lane starts on your normal login and says which model is the reason.
 
@@ -233,8 +233,8 @@ If your Claude plan includes an API credit, a lane can use that credit first and
 A check that does not work never stops the lane, and it never charges a lane to the wrong account: a lane that falls back to your normal login is started without `OMP_PROFILE` and `ANTHROPIC_API_KEY`, even if your shell had them. `--dry-run` makes no request.
 
 - **The `api` profile.** A lane on the credit runs in a separate OMP profile named `api`. It should hold no saved login, because a saved login there could be used instead of your key; `pots credit setup` and `pots credit on` check this, a lane start does not. Your model roles are copied into the lane, but other OMP settings are not.
-- **The log.** `<install folder>\credit-log.txt` gets one line per lane start, such as `2026-12-20 10:42 docs-fix | credit available`. The last line of a lane tells what it started on. If the line cannot be written, the lane starts on your normal login.
-- **Restore.** `pots lane restore <name>` on a lane whose last line says `credit available` starts it on your normal login, says so, and adds `plan login (restored)`. A restore after the credit ran out would fail the same way, so a restore never uses the credit.
+- **The log.** `<install folder>\credit-log.txt` gets one line per lane start, such as `2026-12-20 10:42 docs-fix | credit available`. The last line of a lane tells what it started on; a `not started` line means its window could not be opened. If the line cannot be written, the lane starts on your normal login.
+- **Restore.** `pots lane restore <name>` on a lane whose last line (not counting `not started` lines) says `credit available` starts it on your normal login, says so, and adds `plan login (restored)`. A restore after the credit ran out would fail the same way, so a restore never uses the credit. [Automatic recovery](lane-watch.md#recovery-by-itself) that closes and restores such a lane does the same.
 - **Not part of this release:** a watcher for a credit that runs out while a lane is already running. It is a separate, later step. Until then nothing checks the credit while a lane runs. If a lane that started on the credit stops, `pots lane restore <name>` continues it on your normal login.
 - **Not yet confirmed with a real account:** the exact words Anthropic uses for an empty credit (a check that gets another answer falls back to your normal login and logs a short, cleaned-up part of it), that a lane started this way runs correctly under the `api` profile, and that a restored lane then runs on your normal login.
 
@@ -253,7 +253,7 @@ A check that does not work never stops the lane, and it never charges a lane to 
 | `--advisor <model>` | the `advisor` setting, else OMP's `advisor` model | The advisor model. | `--advisor test/advisor-b` |
 | `--no-advisor` | off (the advisor is on) | Starts the lane with the advisor off. Cannot be used with `--advisor`. | `--no-advisor` |
 | `--credit-first` | the credit-first setting (off) | Checks your API credit before the lane starts and uses it first. If the credit is empty, the key is missing or the check fails, the lane uses your normal login. Only with Anthropic writer and advisor models. Windows only. | `--credit-first` |
-| `--no-credit-first` | off | Starts this one lane on your normal login. Cannot be used with `--credit-first`. | `--no-credit-first` |
+| `--no-credit-first` | off | Starts this one lane without the credit check, as with credit-first off: an `ANTHROPIC_API_KEY` or `OMP_PROFILE` set in your terminal is kept. Cannot be used with `--credit-first`. | `--no-credit-first` |
 | `--warn-cost <dollars>` | the `warnCost` setting, else none | A cost at which OMP warns. | `--warn-cost 2.5` |
 | `--max-cost <dollars>` | the `maxCost` setting, else none | A cost at which OMP stops the lane. | `--max-cost 10` |
 | `--max-time <time>` | the `maxTime` setting, else none | A time at which OMP stops the lane. | `--max-time 2h` |
@@ -263,7 +263,7 @@ A check that does not work never stops the lane, and it never charges a lane to 
 
 A flag used twice, a flag without its value, or a flag that does not exist prints the usage line and exits with code 2.
 
-Exit codes: `0` the lane started and the task was sent; `1` a check failed or something went wrong (the message says what); `2` the command line was wrong; `3` the lane was set up and its window was started, but Pi on the Side could not confirm within a minute that OMP is ready, so the task was not sent.
+Exit codes: `0` the lane started and the task was sent; `1` a check failed or something went wrong (the message says what); `2` the command line was wrong; `3` the lane was set up, but its window could not be opened or Pi on the Side could not confirm within a minute that OMP is ready, so the task was not sent.
 
 ## When something is off or missing
 
@@ -347,6 +347,12 @@ If OMP did save a session but it was not used, the message starts with `The lane
 - **What you see:** `Lane docs-fix was set up and its window was started. Pi on the Side could not confirm within a minute that OMP is ready, so the task was not sent. Run pots lane list to see if the lane is running. Next: when the window shows OMP waiting, send it with: pots lane send docs-fix "<first message>"` and exit code 3. The real command is printed with the full first message.
 - **Why:** OMP was slow to start in the new window, or it is waiting for something (a sign-in, a question), or it did not start there. Pi on the Side only sees that OMP did not report ready, so it cannot tell which.
 - **What to do:** run `pots lane list` to see if the lane is running. When OMP waits for input in the window, run the printed `pots lane send` command. The lane is complete and on your lane list.
+
+### Lane <name> was set up, but its window could not be opened
+
+- **What you see:** `Lane docs-fix was set up, but its window could not be opened, so it is not running and the task was not sent. Next: open a PowerShell window yourself and run pots lane restore docs-fix there, then send the task with: pots lane send docs-fix "<first message>"` and exit code 3. For a lane that was to start on your API credit, two sentences about the saved key are added.
+- **Why:** Windows did not start the new window, or, for a lane on your API credit, the window could not read your saved key.
+- **What to do:** open a PowerShell window yourself, run the printed `pots lane restore` command (it uses your normal login, never the credit), then send the task with the printed command.
 
 ### The writer model could not be confirmed
 
@@ -434,7 +440,7 @@ The help does not say whether a saved login or an API key wins when both are in 
 
 What Pi on the Side does with your environment:
 
-- `pots lane new` and `pots lane restore` open the lane's window with the environment of the terminal where you ran them. In both cases only Pi on the Side's own controller secret is left out. The one exception is credit-first (see [Use your API credit first](#use-your-api-credit-first-windows)): a lane that falls back to your normal login, and a restore of a lane that was started on the credit, are also started without `ANTHROPIC_API_KEY` and `OMP_PROFILE`, even if your terminal had them. So set the key in that terminal first, then start the lane:
+- `pots lane new` and `pots lane restore` open the lane's window with the environment of the terminal where you ran them. In both cases only Pi on the Side's own controller secret is left out. The one exception is credit-first (see [Use your API credit first](#use-your-api-credit-first-windows)): a lane that falls back to your normal login, and a restore of a lane that was started on the credit, are also started without `ANTHROPIC_API_KEY` and `OMP_PROFILE`, even if your terminal had them. With credit-first off, or with `--no-credit-first`, they are kept. So set the key in that terminal first, then start the lane:
 
 ```powershell
 $env:ANTHROPIC_API_KEY = '<your key>'
@@ -450,7 +456,7 @@ pots lane new <name> --task <file>
 
 - A start that fails while it copies `--source` deletes nothing: it leaves its private staging folder and names it (only an empty folder this run had just made is removed, with a plain remove). Once the lane's folder is in place, Pi on the Side never deletes anything in it: not after a failed start, not with `pots lane close`, not when you uninstall.
 - It never edits your OMP settings; the per-lane advisor choice lives in the lane's own private files in the install folder. The separate command `pots doctor --fix-advisor --yes` is the only command that edits a file in OMP's folder, and only when you run it. (`pots lane new` makes OMP write its own session there, as any OMP run does.)
-- It never reads OMP's credentials. It reads only OMP's list of models and its model roles, and from OMP's advisor record only the role, the provider, the model and the time, plus whether an answer failed and its error text (to recognize a usage limit). The one other secret it handles is the API key you save for credit-first, which only Windows PowerShell reads from the Windows credential store (see [Use your API credit first](#use-your-api-credit-first-windows)). `pots doctor` also reads OMP's advisor list file `WATCHDOG.yml`, and nothing else in OMP's folder.
+- It never reads OMP's credentials. It reads OMP's list of models and its model roles, the advisor list `WATCHDOG.yml` when the advisor is on (to say when it pins another model), the header line of saved sessions (to find the one it made), and from OMP's advisor record only the role, the provider, the model and the time, plus whether an answer failed and its error text (to recognize a usage limit). The one other secret it handles is the API key you save for credit-first, which only Windows PowerShell reads from the Windows credential store (see [Use your API credit first](#use-your-api-credit-first-windows)). `pots doctor` also reads OMP's advisor list file `WATCHDOG.yml`, and nothing else in OMP's folder.
 - It does not pick models for you by price or quota; you choose, or OMP's own defaults are used.
 - It does not add an assistant tool: starting a lane opens a window and spends money, so it stays a command that you, or your assistant's terminal, type.
 

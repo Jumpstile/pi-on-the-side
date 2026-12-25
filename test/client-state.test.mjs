@@ -45,7 +45,8 @@ async function fixture(t, { record = {} } = {}) {
   f.asked = asked;
   f.run = async (command, programs = []) => {
     out.length = 0;
-    const code = await main([command], { env: { PI_CODING_AGENT_DIR: f.agent, LOCALAPPDATA: f.local, APPDATA: f.roaming }, home: base, managed: f.managed, openSessions: async () => 0, tasks: undefined,
+    // No OMP: without this `doctor` finds and starts the real omp, which writes into the real profile.
+    const code = await main([command], { env: { PI_CODING_AGENT_DIR: f.agent, LOCALAPPDATA: f.local, APPDATA: f.roaming }, home: base, managed: f.managed, openSessions: async () => 0, tasks: undefined, locate: async () => null,
       selfTest: async () => PASS, stdout: text => out.push(text), stderr: text => out.push(text),
       appProcesses: async () => { asked.push(command); if (programs instanceof Error) throw programs; return programs; }, claudeDataDirs: async () => [] });
     return { code, out: out.join('\n'), lines: out.join('\n').split('\n') };

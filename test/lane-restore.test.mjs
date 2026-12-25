@@ -394,7 +394,7 @@ test('restoring a lane whose last credit-log line says credit available uses the
   const restored = await w.run(['lane', 'restore', 'alpha']);
   assert.equal(restored.code, 0, restored.err);
   assert.ok(!('OMP_PROFILE' in restored.calls[0].env) && !('ANTHROPIC_API_KEY' in restored.calls[0].env));
-  assert.match(restored.err, /Lane alpha was started on your API credit; it is restored on your normal login\./);
+  assert.match(restored.err, /Lane alpha was set up to use your API credit; it is restored on your normal login\./);
   const lines = (await fs.readFile(file, 'utf8')).trimEnd().split('\n');
   assert.deepEqual(lines.map(line => line.replace(/^\S+ \S+ /, '')), ['alpha | credit available', 'beta | credit available', 'alpha | plan login (restored)']);
   await w.run(['lane', 'restore', 'alpha']);

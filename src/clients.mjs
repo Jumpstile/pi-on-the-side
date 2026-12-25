@@ -184,7 +184,9 @@ const foreignEntry = (ctx, client, file) => blocked(ctx, client, 'connection',
 const failedItem = (ctx, client, what, file, left = []) => {
   const message = 'Setup could not finish connecting ' + client + ', so the change was not kept.' + (left.length ? ' ' + left.join(' ') : '');
   item(ctx, client, what, 'failed', message, file);
-  ctx.needsYou.push({ client, message, fix: 'Close ' + client + ' and run pots install again. Pi on the Side itself is installed and works; only this connection is missing.', action: 'connect-again' });
+  // Claude Code is easily taken for the Claude desktop app: say which program is meant and where it was found.
+  const which = client === CC && ctx.claudeExe ? ' Claude Code is the command-line program found at ' + ctx.claudeExe + ', not the Claude desktop app; if you do not use it, you can leave this.' : '';
+  ctx.needsYou.push({ client, message, fix: 'Close ' + client + ' and run pots install again. Pi on the Side itself is installed and works; only this connection is missing.' + which, action: 'connect-again' });
 };
 
 // What this run is about to write that was not there before. Only this is recorded as created, so only this can ever be deleted by uninstall.
@@ -713,6 +715,7 @@ export async function configureAssistants(options, deps) {
   };
 
   const exe = wantClaude ? await find(['claude.exe', 'claude.cmd']) : null;
+  ctx.claudeExe = exe;
   const desktops = wantClaude ? await claudeSettingsFiles(ctx.deps) : [];
   const codexFolder = wantChat ? await dirState(codexHome(ctx.deps)) : 'absent';
   const codexExe = wantChat && codexFolder === 'absent' ? await find(['codex.exe', 'codex.cmd']) : null;
@@ -812,7 +815,7 @@ export async function configureAssistants(options, deps) {
 
 // A scheduled task is how something keeps running across log-ins and crashes without a window or a Startup file. Every task this
 // installer makes carries a marker in its description; only a task that still carries it is ever removed.
-const schtasks = args => new Promise(resolve => execFile('schtasks.exe', args, { windowsHide: true, timeout: 30000 },
+const schtasks = args => new Promise(resolve => execFile('schtasks.exe', args, { windowsHide: true, timeout: 120000 },
   (error, stdout) => resolve({ code: error ? (Number.isInteger(error.code) ? error.code : 1) : 0, stdout: String(stdout) })));
 export function windowsTasks({ run = schtasks, folder = os.tmpdir() } = {}) {
   // The task's XML; null only when a working task list shows it does not exist. A failed query alone is not "absent": it fails for

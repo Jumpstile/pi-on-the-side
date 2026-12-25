@@ -46,7 +46,7 @@ function declaredFiles(data) {
 }
 const NODE_FLOOR = 22;
 const POINTER = 'current.json', LAUNCHER_FILE = 'bridge.mjs', VERSIONS = 'versions', STAGING = 'staging', BUSY = 'activate.lock';
-// A cut-off write leaves `<name>.<id>.tmp`; it is harmless and must not stop an update or an update check. Install (prepareManagedRuntime) stays strict: it moves such a folder aside and rebuilds it.
+// A cut-off write leaves `<name>.<id>.tmp`; it is harmless and must not stop an update or an update check. `pots install` stays strict: prepareManagedRuntime refuses such a folder, and installRuntime (autosetup.mjs) moves it aside and rebuilds it.
 const STRAY_TMP = /^[A-Za-z0-9._-]+\.[0-9a-f-]{36}\.tmp$/;
 const RECORD = 'release.json';
 const ROOT_ENTRIES = [LAUNCHER_FILE, POINTER, STAGING, VERSIONS].sort().join('/');
@@ -515,7 +515,7 @@ export const UPGRADE_ERRORS = Object.freeze({
   kept: 'An earlier update could not put the version pointer back and left its lock, so nothing was changed. Next: in the folder runtime/current inside the install folder, check that current.json names a folder that exists inside versions (fix the name if it does not), then delete only the file activate.lock there and run the same command again. The steps are in docs/update.md under Rollback and recovery.',
 });
 
-async function localRelease() {
+export async function localRelease() {
   const files = new Map();
   for (const name of RELEASE_FILES) {
     const file = path.join(CHECKOUT, ...name.split('/')); await plain(file);
@@ -578,7 +578,7 @@ const sameContent = (record, local) => sameNames(Object.keys(record.files), loca
 // The check runs the new copy's own entry points in child processes: the CLI
 // must print its usage (so every module it imports loads on this Node) and the
 // MCP server must answer an initialize request. Nothing is queued, bound or written.
-export function startCheck(dir, { node = process.execPath, timeout = 60000 } = {}) {
+export function startCheck(dir, { node = process.execPath, timeout = 180000 } = {}) {
   const child = (args, input) => new Promise(resolve => {
     const env = withoutControllerSecret(process.env);
     for (const name of ['OMP_BRIDGE_CONFIG', 'OMP_BRIDGE_STATE', 'NODE_OPTIONS']) delete env[name];
@@ -610,10 +610,10 @@ const asError = async body => {
 
 // `backup.file(name, bytes)` stores a copy of what this call is about to
 // change (only the pointer file here) and must not return before it is on disk.
-export async function prepareManagedRuntime(target, { probe = startCheck, backup, io = fs } = {}) {
+export async function prepareManagedRuntime(target, { probe = startCheck, backup, io = fs, release } = {}) {
   const root = path.resolve(target);
   if (inside(root, CHECKOUT) || await insideStateFolder(root)) fail(MESSAGES.outside);
-  const local = await localRelease();
+  const local = release ?? await localRelease();
   const launcher = path.join(root, LAUNCHER_FILE), dir = version => path.join(root, VERSIONS, version);
   const noop = (kind, install) => ({ kind, created: false, upgraded: false, from: install.pointer.current, to: install.pointer.current,
     target: dir(install.pointer.current), launcher, previous: install.pointer.previous, commit: async () => {}, rollback: async () => ({ left: [] }) });

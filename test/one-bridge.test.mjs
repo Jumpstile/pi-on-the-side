@@ -83,10 +83,10 @@ test('a session saved after Setup is connected by the adapter itself, with its o
   const more = await w.save('even-later');
   assert.equal((await readOnly.names()).length, 2, 'a read-only adapter does not connect sessions');
   assert.ok(!(await readConnections(report.connectionsFolder)).connections.some(c => c.binding.sessionId === more.sessionId));
-  // Running Setup again connects it; the adapter that is already running sees it without a restart.
+  // Running Setup again keeps the list as it is; it does not add the session.
   const again = await w.install();
-  assert.equal(again.sessions.length, 3);
-  assert.equal((await readOnly.names()).length, 3);
+  assert.equal(again.sessions.length, 2);
+  assert.equal((await readOnly.names()).length, 2);
 });
 
 test('the adapter connects nothing by itself unless it holds the controller credential', async () => {

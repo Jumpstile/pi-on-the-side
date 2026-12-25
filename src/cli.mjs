@@ -6,10 +6,10 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { config, initialize, isStaleLock, planStepText, readJson, Store, plain, unlinkRetry, writeJson, QUEUE_LIMIT_MS } from './control.mjs';
-import { hasSavedUserTurn, LANE_ERRORS, laneBriefs, laneSessionRunning, lanesStatus, NOT_RUNNING_NOTE, NOT_RUNNING_WARNING, planBusy, readDiagnostic, requireModelProven, startLaneTask, switchModel, unstartedPlans, UNSTARTED_TEXT } from './lane-status.mjs';
+import { hasReplySince, hasSavedUserTurn, LANE_ERRORS, laneBriefs, laneSessionRunning, lanesStatus, NOT_RUNNING_NOTE, NOT_RUNNING_WARNING, planBusy, readDiagnostic, requireModelProven, startLaneTask, switchModel, unstartedPlans, UNSTARTED_TEXT } from './lane-status.mjs';
 import { ADVISOR_LOOK_MS, advisorNext, advisorStateFor, advisorStep, readAdvisorModel, readAdvisorState, readAdvisorView, readStarterRecord, writeAdvisorState } from './lane-advisor.mjs';
 import { followUpText, newLane, openLaneWindow, starterArgs, defaultRun } from './lane-new.mjs';
-import { appendCreditLog, lastCreditNote, planEnv } from './credit.mjs';
+import { appendCreditLog, CREDIT_PROFILE, lastCreditNote, planEnv } from './credit.mjs';
 import { advisorRows, applyFix, checkAdvisor, previewText, ROSTER_MESSAGES } from './advisor-roster.mjs';
 import { validateSavedSession } from './transcript.mjs';
 import { detectHost } from './host.mjs';
@@ -202,7 +202,8 @@ async function status(flags, deps) {
   const NAMES = { 'claude-desktop': 'Claude Desktop', codex: 'Codex', 'claude-skill': 'Claude skill' };
   const assistants = [...new Set([...(record.claudeCode ? ['Claude Code'] : []), ...(record.assistants ?? []).filter(row => NAMES[row.kind]).map(row => NAMES[row.kind])])];
   const open = await (deps.openSessions?.() ?? 0).catch(() => 0);
-  const capped = connected.length >= MAX_CONNECTIONS && found > connected.length, missing = connected.length < found && !capped;
+  // Sessions that are not on the list are no fault: an install over an existing list adds none, so there is no next step for them.
+  const capped = connected.length >= MAX_CONNECTIONS && found > connected.length;
   const lost = unavailable.filter(row => !row.kept), folderRows = unavailable.filter(row => row.kept);
   const gone = (dropped.length ? ` Removed ${dropped.length === 1 ? 'one connection' : `${dropped.length} connections`} whose saved OMP session was deleted (${dropped.join(', ')}); nothing else was touched.` : '') + (lost.length ? ` ${lost.length === 1 ? 'One more connection' : `${lost.length} more connections`} cannot be used any more because the saved OMP session was deleted or changed (${lost.map(row => row.name).join(', ')}).` : '') + folderRows.map(row => ` ${row.name}: ${row.problem}`).join('');
   const health = deps.tasks ? await resumeHealth({ root, tasks: deps.tasks, env: deps.env }).catch(() => [{ ok: false, text: 'It could not be checked.' }]) : [], wake = health.filter(row => !row.ok), wakeOff = health.some(row => row.key === 'off'), wakeOld = health.find(row => row.key === 'off-old' || row.key === 'cloud-only');
@@ -210,7 +211,7 @@ async function status(flags, deps) {
   const stopped = (await lanesStatus(loadedRows).catch(() => ({ lanes: [] }))).lanes.filter(row => row.stopped);
   const lines = await appLines(deps, root, record);
   // A closed Claude app is only a note for the next time it is opened, so it does not stop the "nothing else to do" endings; a restart note or a problem does.
-  const next = stopped.length ? stopped.map(row => `${row.connection}: ${row.next}`).join(' ') : lost.length ? 'Next: run pots install to remove the connections that cannot be used.' : folderRows.length ? 'Next: fix the folder or link named above, then run pots status again.' : missing ? 'Next: run pots install to connect the rest. If the number stays the same, pots install --details says which project was skipped and why.' : lines.some(row => row.action) ? '' : capped ? `Nothing else to do for the ${MAX_CONNECTIONS} that are connected.` : NOTHING_LEFT;
+  const next = stopped.length ? stopped.map(row => `${row.connection}: ${row.next}`).join(' ') : lost.length ? 'Next: run pots install to remove the connections that cannot be used.' : folderRows.length ? 'Next: fix the folder or link named above, then run pots status again.' : lines.some(row => row.action) ? '' : capped ? `Nothing else to do for the ${MAX_CONNECTIONS} that are connected.` : NOTHING_LEFT;
   deps.stdout(`Pi on the Side ${pointer.current} is installed in ${root}. ${connected.length} of ${found} saved OMP sessions are connected${capped ? ` (${MAX_CONNECTIONS} is the most it connects at once, so the rest are left out)` : ''}.${gone}${unstartedText} Assistants set up: ${assistants.length ? assistants.join(', ') : 'none'}.${deps.tasks ? (wake.length ? ` Wake-ups: NOT WORKING. ${wake[0].text} Run pots doctor for the whole list.` : wakeOld ? ` ${wakeOld.text}` : wakeOff ? ` Wake-ups: off by your choice.${health.some(row => row.text.endsWith(WAKEUPS_ON_AGAIN)) ? ' ' + WAKEUPS_ON_AGAIN : ''}` : ' Wake-ups: working.') : ''}${next ? ' ' + next : ''}`);
   if (lines.length) deps.stdout(lines.map(row => row.text).join('\n'));
   if (flags.includes('--details')) {
@@ -309,7 +310,7 @@ async function removeAll(deps, flags = []) {
   let choice = flags.includes('--keep-settings') ? 'keep' : flags.includes('--remove-settings') ? 'remove' : undefined;
   let extras = extraFlags(flags);
   if (confirmOffline && !choice) {
-    const asked = await chooseSettings(root, deps);
+    const asked = await askSettings(root, all, deps);
     if (!asked.choice) { deps.stdout(asked.say); return asked.code; }
     choice = asked.choice;
     const listed = all ? await deps.uninstallDeps.registry.list().catch(() => []) : [];
@@ -339,6 +340,24 @@ async function removeAll(deps, flags = []) {
   const next = [why.note ?? WHY[reason] ?? 'Close OMP and your assistants, then run pots uninstall again.', ...failed.filter(row => row !== why && row.note).map(row => row.note)].join(' ');
   deps.stdout(`${lead} ${shimGone ? next.replaceAll('run pots uninstall again', 'uninstall again from Settings > Apps > Installed apps (Pi on the Side!)') : next}${typeof why.recovery === 'string' ? ` The files are in ${why.recovery}.` : ''}${result.extras ? `\n${uninstallNotes(result, choice)}` : ''}${flags.includes('--details') ? `\nDetails: ${reason}${items.length ? ` (${items.join(', ')})` : ''}${typeof why.detail === 'string' ? `; ${why.detail}` : ''}` : ''}`);
   return 1;
+}
+// The keep-or-remove question speaks of one install. With `--all`, and for the leftover entry of an install whose folder is
+// gone, Remove also deletes what belongs to those others, so they and their saved settings are named too.
+async function askSettings(root, all, deps) {
+  const others = [];
+  for (const other of await deps.uninstallDeps.registry.list().catch(() => []))
+    if (other && path.isAbsolute(other) && path.relative(other, root) !== '' && (all || !await exists(other))) others.push(other);
+  const folders = [];
+  for (const parent of new Set(others.map(other => path.dirname(other))))
+    for (const saved of await savedSettings(parent)) if (typeof saved.root === 'string' && others.some(other => path.relative(other, saved.root) === '')) folders.push(saved.folder);
+  const also = said => {
+    const unnamed = folders.filter(folder => !said.includes(folder));
+    const theirs = unnamed.length ? `what earlier uninstalls saved for ${all ? 'them' : 'removed installs'} (${unnamed.join(', ')})` : '';
+    if (all && others.length) return ` With --all, the installs in ${others.join(', ')} are removed too, with either answer. Remove also deletes their settings and handoff notes${theirs ? `, and ${theirs}` : ''}.`;
+    return theirs ? ` Remove also deletes ${theirs}.` : '';
+  };
+  const asked = await chooseSettings(root, { ...deps, ask: question => deps.ask(question.replace(' Type keep or remove', () => `${also(question)} Type keep or remove`)) });
+  return asked.code ? { ...asked, say: asked.say + also(asked.say) } : asked;
 }
 const usage = () => { throw new Error(USAGE); };
 const UPDATE_FLAGS = { check: [0, ['--prerelease']], install: [1, ['--prerelease']], apply: [1, ['--confirm-offline', '--prerelease']],
@@ -399,8 +418,13 @@ const DEFAULTS = {
   // Set only by a managed install's launcher (never by argv or environment).
   managed: undefined,
   // After an upgrade the new version finishes its own setup (scheduled task, assistant connections, self-test): the same install command, on the new code.
-  reinstall: managed => new Promise(resolve => execFile(process.execPath, [path.join(managed, 'bridge.mjs'), 'install'], { windowsHide: true, timeout: 600000, maxBuffer: 1 << 20 },
-    (error, stdout, stderr) => resolve({ ok: !error, text: String(stdout).trim() || String(stderr).trim() }))),
+  // The new version's progress lines are passed on as they come, so a long upgrade does not look frozen.
+  reinstall: managed => new Promise(resolve => {
+    const shown = process.stderr.isTTY;
+    const child = execFile(process.execPath, [path.join(managed, 'bridge.mjs'), 'install'], { windowsHide: true, timeout: 3600000, maxBuffer: 1 << 20, env: Object.assign({}, process.env, shown ? { POTS_PROGRESS: '1' } : {}) },
+      (error, stdout, stderr) => resolve({ ok: !error, text: String(stdout).trim() || (shown ? '' : String(stderr).trim()) }));
+    if (shown) child.stderr.pipe(process.stderr, { end: false });
+  }),
   modelWaitMs: 60000,
   modelTries: 6,
   modelRetryMs: 1000,
@@ -496,7 +520,7 @@ async function start(target, confirm, deps, { restore = false, limits: given = [
   const argsFor = restoring => ['--no-extensions', '--extension', EXTENSION, ...extra.files.flatMap(file => ['--extension', file]), ...starter, restoring ? '--restore' : '--resume', launch.sessionFile, ...limits];
   const args = argsFor(restore);
   const environment = { OMP_BRIDGE_CONFIG: current.configFile, ...(restore ? { OMP_BRIDGE_RESTORED: '1' } : {}) };
-  // A lane that was started on the API credit is restored on the normal login: no api profile and no key (docs/lane-starter.md, "Use your API credit first").
+  // A lane that was set up for the API credit is restored on the normal login: no api profile and no key (docs/lane-starter.md, "Use your API credit first").
   const onCredit = Boolean(restore && laneName && await lastCreditNote(installRoot(deps), laneName) === 'credit available');
   if (!confirm) {
     deps.stdout(JSON.stringify({ started: false, foreground: true, sessionId: settings.sessionId, sessionFile: launch.sessionFile,
@@ -517,7 +541,7 @@ async function start(target, confirm, deps, { restore = false, limits: given = [
   if (extra.files.length) deps.stderr(`Extra OMP extensions added to this lane: ${extra.files.join(', ')}.`);
   for (const note of extra.notes) deps.stderr(note);
   if (!restore || given.length) await writeJson(limitsFile(settings), { version: 1, limits }).catch(() => deps.stderr(LIMITS_NOT_SAVED));
-  if (onCredit) { deps.stderr(`Lane ${laneName} was started on your API credit; it is restored on your normal login.`); await appendCreditLog(installRoot(deps), laneName, 'plan login (restored)'); }
+  if (onCredit) { deps.stderr(`Lane ${laneName} was set up to use your API credit; it is restored on your normal login.`); await appendCreditLog(installRoot(deps), laneName, 'plan login (restored)'); }
   deps.stderr(restore ? "Continuing the stopped lane in this terminal. Use OMP's own controls to interrupt or exit." : "Starting OMP in this terminal. Use OMP's own controls to interrupt or exit; queue from another terminal.");
   // Automatic recovery queues "continue" the same way `pots queue` does, from this wrapper (never from the lane's OMP, which is refused).
   // The one process that is ever closed is the one started just below, with this lane's session file in its arguments.
@@ -527,10 +551,23 @@ async function start(target, confirm, deps, { restore = false, limits: given = [
   const recoveryHold = async () => {
     const model = await store.modelHold().catch(() => ({ state: 'unreadable' }));
     if (model?.state === 'pending' || await store.commandHold().catch(() => true)) return { ok: false, held: true };
-    return model ? { ok: false } : null;
+    return model ? { ok: false, step: 'model_hold' } : null;
   };
+  // The window `pots lane new` opens on the API credit has the api profile and the key in its environment. Automatic recovery
+  // restores such a lane on the normal login, as `pots lane restore` does. An empty name: it could not be told, so the key is not used.
+  let planLogin = onCredit;
+  const creditLane = async () => {
+    if (planLogin || !deps.managed || !process.env.ANTHROPIC_API_KEY || process.env.OMP_PROFILE !== CREDIT_PROFILE) return null;
+    try {
+      const home = installRoot(deps), { connections } = await readConnections(path.join(home, 'connections'));
+      const name = connections.find(row => path.relative(row.root, settings.root) === '')?.name;
+      return name && await lastCreditNote(home, name) === 'credit available' ? name : null;
+    } catch { return ''; }
+  };
+  const creditName = await creditLane();
   // Queues one task and, for a lane this wrapper runs (pid given), waits until OMP has saved it as a user turn.
-  const queueAndConfirm = async (prompt, pid, active) => {
+  // `working` (after a restart): a lane that is answering again has recovered even when the queued message was not needed.
+  const queueAndConfirm = async (prompt, pid, active, working) => {
     const verify = pid !== undefined, queuedAt = Date.now();
     const id = await queuePrompt(store, prompt, deps, verify ? deps.continueWaitMs : undefined);
     if (!verify) return { ok: true };
@@ -544,13 +581,14 @@ async function start(target, confirm, deps, { restore = false, limits: given = [
     // Retire only this launcher's own task. An active receipt still blocks another queue attempt.
     await write(store, deps, () => store.abort(id));
     cancelledRecoveryIds.add(id);
-    return { ok: false };
+    return Boolean(working) && active() && await working() ? { ok: true } : { ok: false, step: 'not_confirmed' };
   };
-  const sendContinue = async (pid, active = () => true) => {
-    if (!active() || !await laneSessionRunning(store, pid) || await planBusy(store, cancelledRecoveryIds)) return { ok: false };
+  const sendContinue = async (pid, active = () => true, working) => {
+    if (!active() || !await laneSessionRunning(store, pid)) return { ok: false, step: 'not_running' };
+    if (await planBusy(store, cancelledRecoveryIds)) return { ok: false, step: 'queued_task' };
     const hold = await recoveryHold();
-    if (hold || !active()) return hold ?? { ok: false };
-    return queueAndConfirm('continue', pid, active);
+    if (hold || !active()) return hold ?? { ok: false, step: 'not_running' };
+    return queueAndConfirm('continue', pid, active, working);
   };
   // The advisor follow-up: the same guards as continue, for the one OMP this wrapper runs. `beforeQueue` runs once they have passed and before anything is queued.
   const sendFollowUp = async (text, beforeQueue) => {
@@ -561,32 +599,37 @@ async function start(target, confirm, deps, { restore = false, limits: given = [
     return queueAndConfirm(text, currentPid, () => true);
   };
   const continueWhenReady = async (pid, active) => {
-    const deadline = performance.now() + deps.restartWaitMs;
+    const since = Date.now(), deadline = performance.now() + deps.restartWaitMs;
+    const working = () => hasReplySince(launch.sessionFile, since).catch(() => false);
     while (active()) {
       if (await laneSessionRunning(store, pid) && !await planBusy(store, cancelledRecoveryIds)) {
-        const result = await sendContinue(pid, active);
+        const result = await sendContinue(pid, active, working);
         if (!result.held) return result;
       }
       const left = deadline - performance.now();
       if (left <= 0) break;
       await pause(Math.min(left, deps.recoverPollMs));
     }
-    return { ok: false };
+    // A waiting task keeps "continue" from being queued; the lane may still be at work again.
+    return active() && await working() ? { ok: true } : { ok: false, step: 'not_ready' };
   };
   const recover = async action => {
     if (action === 'continue') return sendContinue();
     const stop = stopChild;
-    if (!stop) return { ok: false };
+    if (!stop) return { ok: false, step: 'no_child' };
     const hold = await recoveryHold();
-    if (hold || stop !== stopChild) return hold ?? { ok: false };
+    if (hold || stop !== stopChild) return hold ?? { ok: false, step: 'no_child' };
     const attempt = { active: true };
     const done = new Promise(resolve => { attempt.resolve = resolve; });
-    const timer = setTimeout(() => attempt.resolve({ ok: false }), deps.restartWaitMs);
-    attempt.exited = () => clearTimeout(timer);
+    let timer, left = false;
+    attempt.exited = () => { left = true; clearTimeout(timer); };
     pendingRestart = attempt;
     try {
       attempt.stopped = Promise.resolve(stop()).catch(() => false);
-      return await attempt.stopped ? await done : { ok: false };
+      if (!await attempt.stopped) return { ok: false, step: 'close' };
+      // The wait for the closed OMP to end starts only now: on a busy PC the close and its check alone can take longer.
+      if (!left) timer = setTimeout(() => attempt.resolve({ ok: false, step: 'no_exit' }), deps.restartWaitMs);
+      return await done;
     } finally {
       attempt.exited();
       attempt.active = false;
@@ -633,15 +676,15 @@ async function start(target, confirm, deps, { restore = false, limits: given = [
   try {
     for (;;) {
       code = await deps.launch({ executable: launch.executable, args: attempt ? argsFor(true) : args, cwd: settings.cwd,
-        env: { ...withoutControllerSecret(onCredit ? planEnv(process.env) : process.env), ...environment, ...(attempt ? { OMP_BRIDGE_RESTORED: '1' } : {}) }, onSpawn: (pid, stop) => {
+        env: { ...withoutControllerSecret(planLogin ? planEnv(process.env) : process.env), ...environment, ...(attempt ? { OMP_BRIDGE_RESTORED: '1' } : {}) }, onSpawn: (pid, stop) => {
           watch.setChildPid(pid, Boolean(attempt)); stopChild = stop; currentPid = Number.isSafeInteger(pid) ? pid : undefined;
           if (attempt && Number.isSafeInteger(pid)) {
             const currentAttempt = attempt;
-            followUp = continueWhenReady(pid, () => currentAttempt.active).catch(() => ({ ok: false })).then(currentAttempt.resolve);
+            followUp = continueWhenReady(pid, () => currentAttempt.active).catch(() => ({ ok: false, step: 'exception' })).then(currentAttempt.resolve);
           }
         } });
       stopChild = null; currentPid = undefined;
-      if (attempt) { attempt.active = false; await followUp; attempt.resolve({ ok: false }); }
+      if (attempt) { attempt.active = false; await followUp; attempt.resolve({ ok: false, step: 'exited' }); }
       // Only the child the watcher asked to close is put back.
       attempt = pendingRestart;
       pendingRestart = null;
@@ -655,11 +698,15 @@ async function start(target, confirm, deps, { restore = false, limits: given = [
       try { for (let tries = 0; ; tries++) { try { await freeForRestore(root, deps); await checkTarget(root, deps.now); break; } catch (e) { if (tries >= 4 || !attempt.active) throw e; await pause(deps.recoverPollMs); } } }
       catch { return code; }
       if (!attempt.active) return code;
+      if (creditName !== null && !planLogin) {
+        planLogin = true;
+        if (creditName) { deps.stderr(`Lane ${creditName} was set up to use your API credit; it is restored on your normal login.`); await appendCreditLog(installRoot(deps), creditName, 'plan login (restored)'); }
+      }
     }
   } finally {
     if (attempt) attempt.active = false;
     await followUp;
-    attempt?.resolve({ ok: false }); pendingRestart?.resolve({ ok: false });
+    attempt?.resolve({ ok: false, step: 'restore' }); pendingRestart?.resolve({ ok: false, step: 'restore' });
     await watch.stop({ exitCode: code }).catch(() => {});
   }
 }
@@ -800,7 +847,7 @@ async function dispatch(argv, deps) {
       return 1;
     }
     // command-typing: typing commands into the lane window is off until the check below has passed for this OMP version.
-    const version = await deps.detect(loaded.loaded.launch.executable), proofFile = path.join(installRoot(deps), 'typed-commands-proof.json');
+    const version = await deps.detect(loaded.loaded.launch.executable).catch(() => null), proofFile = path.join(installRoot(deps), 'typed-commands-proof.json');
     const record = await store.typedCommands(), setTyping = (enabled, reason) => write(store, deps, () => store.setTypedCommands(enabled, version ?? record.ompVersion ?? '', reason));
     if (options[0] === 'off') { await setTyping(false, 'owner'); deps.stdout(`Typing is off for lane ${name}.`); return 0; }
     const proof = await readJson(proofFile).catch(() => null), proven = Boolean(version) && proof?.version === 1 && proof.ompVersion === version &&
@@ -856,7 +903,7 @@ async function dispatch(argv, deps) {
     const [root,...flags]=argv.slice(1);if(!root||root.startsWith('--')||flags.some(f=>!['--all','--confirm-offline','--keep-settings','--remove-settings',...EXTRA_FLAGS].includes(f))||new Set(flags).size!==flags.length||flags.includes('--keep-settings')&&flags.includes('--remove-settings')||flags.includes('--keep-changed-files')&&flags.includes('--remove-changed-files'))usage();
     let settings=flags.includes('--keep-settings')?'keep':flags.includes('--remove-settings')?'remove':undefined;const confirmOffline=flags.includes('--confirm-offline');
     let extras=extraFlags(flags);
-    if(confirmOffline&&!settings){const asked=await chooseSettings(path.resolve(root),deps);if(!asked.choice){deps.stdout(asked.say);return asked.code;}settings=asked.choice;extras=await askExtrasInTerminal([path.resolve(root)],extras,deps.uninstallDeps,deps.ask);}
+    if(confirmOffline&&!settings){const asked=await askSettings(path.resolve(root),flags.includes('--all'),deps);if(!asked.choice){deps.stdout(asked.say);return asked.code;}settings=asked.choice;extras=await askExtrasInTerminal([path.resolve(root)],extras,deps.uninstallDeps,deps.ask);}
     const result=await uninstall(path.resolve(root),{all:flags.includes('--all'),confirmOffline,settings,...extras},deps.uninstallDeps);deps.stdout(JSON.stringify(result,null,2));return ['preview','uninstalled'].includes(result.status)?0:1;
   }
   if (command === 'setup-auto') {

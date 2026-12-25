@@ -6,7 +6,7 @@ import os from 'node:os';
 import crypto from 'node:crypto';
 import { main, shownText } from '../src/cli.mjs';
 import { UNINSTALL_ERRORS, registerInstallation, uninstallNotes, uninstall, uninstallDefaults } from '../src/uninstall.mjs';
-import { CONNECTION_ERRORS, closeConnection } from '../src/connections.mjs';
+import { CONNECTION_ERRORS, closeConnection, dropUnavailableConnections } from '../src/connections.mjs';
 import { WATCH_ERRORS } from '../src/lane-watch.mjs';
 import { MESSAGES as UPDATE_MESSAGES, RELEASE_FILES } from '../src/update.mjs';
 import { autoSetup, autoDefaults, resultMessage, resultDetails, syncSessions } from '../src/autosetup.mjs';
@@ -110,9 +110,9 @@ test('without OMP on PATH a repeat run uses the OMP the install already records,
 });
 
 test('a saved project that Setup has to skip is explained in words, never as a system code', async t => {
-  const f = await fixture(t), gone = path.join(f.root, 'agent', 'sessions', 'saved-1.jsonl'); let first = true;
-  // The saved file disappears after Setup found it and before it connects it.
-  const result = await install(f, { detect: async () => { if (first) { first = false; await fs.rm(gone); } return 'omp/18.8.6'; } });
+  const f = await fixture(t), gone = path.join(f.root, 'agent', 'sessions', 'saved-1.jsonl'); let looks = 0;
+  // The saved file disappears after Setup found it and before it connects it (the first look at OMP comes before the reading).
+  const result = await install(f, { detect: async () => { if (++looks === 2) await fs.rm(gone); return 'omp/18.8.6'; } });
   assert.equal(result.sessions.length, 1); assert.equal(result.skipped.length, 1);
   assert.ok(result.summary.some(line => line.includes('skipped (its saved file or folder is gone)')), result.summary.join('\n'));
   assert.ok(!/ENOENT/.test(result.summary.join('\n') + result.message + result.skipped[0].reason));
@@ -143,6 +143,7 @@ test('install shows progress, leaves temporary and package-cache sessions out, a
   assert.deepEqual(result.sessions.map(row => row.project).sort(), [...f.projects].sort());
   assert.ok(result.summary.includes('2 saved sessions in temporary or package-cache folders were not counted as projects and not connected.'), result.summary.join('\n'));
   assert.ok(lines.includes('Copying the program files...') && lines.includes('Connecting 2 saved sessions...'), lines.join('\n'));
+  assert.ok(lines.indexOf('Reading your saved OMP sessions. With many of them this can take several minutes...') === 0, lines.join('\n'));
   const saved = 'Your saved settings were used, and their folder was removed.', skip = { project: 'C:\\gone', reason: 'its saved file or folder is gone' };
   const details = resultDetails({ ...result, savedNote: saved, summary: [...result.summary, saved], skipped: Array(25).fill(skip) });
   assert.ok(!details.includes(saved), 'the message above the details already says it');
@@ -165,7 +166,7 @@ test('uninstall names assistant settings entries only when it took one out', asy
   }
 });
 
-test('a left-out saved copy takes none of the 64 places, and a place freed with lane close goes to a project that was not connected', async t => {
+test('a left-out saved copy takes none of the 64 places, and a later install or the assistant adds no old or closed session', async t => {
   const f = await fixture(t, { saved: 66 }), sessions = path.join(f.root, 'agent', 'sessions'), start = Date.now() / 1000;
   const age = (name, seconds) => fs.utimes(path.join(sessions, name), start - seconds, start - seconds);
   // saved-0 is the newest project; it is also saved in a second copy, the next newest file.
@@ -175,20 +176,31 @@ test('a left-out saved copy takes none of the 64 places, and a place freed with 
   // One project is busy this once (the fourth look at OMP: the check at the start, saved-0, its copy, then saved-1).
   let looks = 0;
   const first = await install(f, { detect: async () => { if (++looks === 4) throw new Error('not now'); return 'omp/18.8.6'; } });
-  // It keeps its place, so that running again can connect it; the copy takes none.
+  // The copy takes none of the places.
   assert.equal(first.sessions.length, 63); assert.equal(first.skipped.length, 2); assert.equal(first.notBound, 2);
-  const again = await install(f);
-  assert.equal(again.sessions.length, 64); assert.ok(connected(again).has(f.projects[1])); assert.equal(again.notBound, 2);
-  // The person follows the advice: close a lane, then run pots install again.
-  await closeConnection(again.connectionsFolder, again.sessions.find(row => row.project === f.projects[2]).name);
-  const after = await install(f), now = connected(after);
-  assert.equal(after.sessions.length, 64);
-  assert.ok(now.has(f.projects[64]) && !now.has(f.projects[2]), after.message);
-  // The assistant's own 30-second connect does not take a closed lane straight back either.
-  await closeConnection(after.connectionsFolder, after.sessions.find(row => row.project === f.projects[3]).name);
-  assert.equal(await syncSessions({ connectionsFolder: after.connectionsFolder, credentialFile: after.credentialFile, env: f.deps.env, home: f.deps.home, detect: f.deps.detect }), 1);
-  const list = JSON.parse(await fs.readFile(path.join(after.connectionsFolder, 'connections.json'), 'utf8')).connections.map(row => row.binding.cwd);
-  assert.ok(list.includes(f.projects[65]) && !list.includes(f.projects[3]));
+  assert.doesNotMatch(resultMessage({ ...first, assistants: { needsYou: [] } }), /run pots install again/);
+  await closeConnection(first.connectionsFolder, first.sessions.find(row => row.project === f.projects[2]).name);
+  const lines = [], again = await install(f, { progress: text => lines.push(text) });
+  assert.equal(again.sessions.length, 62); assert.ok(!connected(again).has(f.projects[2]) && !connected(again).has(f.projects[1]));
+  assert.ok(lines.includes('Reading the saved sessions of the lanes on your list...') && lines.includes('Found 62 saved OMP sessions.'), lines.join('\n'));
+  // The assistant's own 30-second connect adds nothing that is old or was closed either.
+  assert.equal(await syncSessions({ connectionsFolder: again.connectionsFolder, credentialFile: again.credentialFile, env: f.deps.env, home: f.deps.home, detect: f.deps.detect }), 0);
+});
+
+test('a repeat install that can read no listed session changes nothing, and a session taken off the list never comes back by itself', async t => {
+  const f = await fixture(t, { saved: 3 }), first = await install(f), list = path.join(first.connectionsFolder, 'connections.json');
+  await closeConnection(first.connectionsFolder, first.sessions.find(row => row.project === f.projects[2]).name);
+  // Both listed projects were renamed: nothing on the list can be read, and the closed lane is not connected in their place.
+  const before = await fs.readFile(list, 'utf8');
+  for (const project of f.projects.slice(0, 2)) await fs.rename(project, project + '-moved');
+  await assert.rejects(install(f), /^Error: Setup could not read the saved session of any lane on your list, so nothing was changed\./);
+  assert.equal(await fs.readFile(list, 'utf8'), before);
+  // The listed sessions are deleted and their rows dropped (what an assistant does), so there is no list any more: a later install still leaves the closed one off.
+  for (const n of [0, 1]) await fs.unlink(path.join(f.root, 'agent', 'sessions', `saved-${n}.jsonl`));
+  assert.equal((await dropUnavailableConnections(first.connectionsFolder, { onlyDeleted: true })).length, 2);
+  const cwd = path.join(f.root, 'project-new'); await fs.mkdir(cwd);
+  await fs.writeFile(path.join(f.root, 'agent', 'sessions', 'new.jsonl'), JSON.stringify({ type: 'session', version: 3, id: crypto.randomUUID(), cwd }) + '\n');
+  assert.deepEqual((await install(f)).sessions.map(row => row.project), [cwd]);
 });
 
 test('the result sentence says what happened: installed, unchanged, upgraded (also while a session is open)', async t => {

@@ -8,7 +8,7 @@ import crypto from 'node:crypto';
 import { main, QUEUE_REFUSED } from '../src/cli.mjs';
 import { createCredential, acquireController } from '../src/controller.mjs';
 import { Store, readJson } from '../src/control.mjs';
-import { locateOmp, loadSetup } from '../src/setup.mjs';
+import { locateOmp, loadSetup, MESSAGES } from '../src/setup.mjs';
 const FIXTURE_HOST = 'omp/1.2.3';
 
 // Drives the CLI module with injected host probe/launcher. Production (bin/)
@@ -20,7 +20,7 @@ const NOW = 1800000000000;
 const sessionId = '00000000-0000-4000-8000-000000000011';
 const otherId = '00000000-0000-4000-8000-000000000012';
 const NO_OMP = 'OMP executable not found on PATH';
-const HOST = 'unrecognized OMP executable or version response';
+const HOST = MESSAGES.host;
 const INCOMPLETE = 'not a complete bridge setup folder';
 const MISMATCH = 'existing bridge setup does not match this session or OMP';
 const OUTSIDE = 'state folder must be outside the bridge checkout and session project';
@@ -134,6 +134,7 @@ test('missing OMP, unsupported OMP host and old Node refuse before creating stat
     [{ detect: async () => null }, HOST],
     [{ detect: async () => 'not-omp/18.8.0' }, HOST],
     [{ detect: async () => { throw new Error('probe failed'); } }, HOST],
+    [{ detect: async () => { throw Object.assign(new Error('slow'), { timedOut: true }); } }, MESSAGES.hostSlow],
     [{ nodeVersion: '20.18.0' }, 'unsupported Node.js; requires 22+'],
   ]) {
     const f = await fixture(t, overrides);

@@ -10,7 +10,7 @@ import { exists, locateOmp } from './setup.mjs';
 import { readDiagnostic, startLaneTask } from './lane-status.mjs';
 import { ADVISOR_FINISH_LINE, MAX_FOLLOW_UPS, readStarterRecord, starterFolder } from './lane-advisor.mjs';
 import { findAgentFolder, pinnedAdvisor } from './advisor-roster.mjs';
-import { checkCredit, creditPlan, CREDIT_PROFILE, keyScript, logCredit, planEnv, readCreditFirst } from './credit.mjs';
+import { appendCreditLog, cheapestAnthropic, checkCredit, creditPlan, CREDIT_PROFILE, keyScript, logCredit, NOT_STARTED, planEnv, readCreditFirst } from './credit.mjs';
 import { powerShellExe } from './uninstall.mjs';
 
 // `pots lane new` (docs/lane-starter.md): checks everything, makes the lane's folder, creates and binds an OMP session, saves the lane's
@@ -28,6 +28,7 @@ export const LANE_NEW_MESSAGES = Object.freeze({
   SESSION_NOT_FOUND: 'OMP did not save a new session for the lane, so no lane was started.<OMP result> <cleanup sentence> Next: run omp in a terminal to see what OMP says, then start again.',
   SESSION_NOT_USED: 'The lane could not start: OMP saved a session, but it was not used.<OMP result> <cleanup sentence> Next: run omp in a terminal to see what OMP says, then start again.',
   NOT_READY: 'Lane <name> was set up and its window was started. Pi on the Side could not confirm within a minute that OMP is ready, so the task was not sent. Run pots lane list to see if the lane is running. Next: when the window shows OMP waiting, send it with: pots lane send <name> "<first message>"',
+  WINDOW_FAILED: 'Lane <name> was set up, but its window could not be opened, so it is not running and the task was not sent.<credit> Next: open a PowerShell window yourself and run pots lane restore <name> there, then send the task with: pots lane send <name> "<first message>"',
   ROMS: 'Pi on the Side does not create lanes in or copy from a folder named ROMS, so no lane was started.',
   ROMS_INSIDE: 'The folder <source> holds a folder named ROMS, and Pi on the Side never copies one, so no lane was started. Next: pick a --source that has no folder named ROMS in it.',
   TOO_BIG: 'The folder <source> is too big to copy for a lane (more than 50,000 files or 20 GB). No lane was started.',
@@ -137,15 +138,12 @@ export async function readOmpModels(executable, run = defaultRun) {
   try {
     const listed = await run(executable, ['models', '--json']), roles = await run(executable, ['config', 'get', 'modelRoles', '--json']);
     if (listed.code !== 0 || roles.code !== 0) throw new Error('omp');
-    const models = new Map(); let cheapest = '', price = Infinity; // the cheapest Anthropic chat model, for the credit check
-    for (const row of JSON.parse(listed.stdout).models ?? []) if (row?.kind === 'chat' && typeof row.selector === 'string' && SELECTOR.test(row.selector)) {
-      models.set(row.selector, String(row.id ?? ''));
-      if (row.provider === 'anthropic' && row.cost?.input < price) { price = row.cost.input; cheapest = String(row.id ?? ''); }
-    }
+    const models = new Map(), rows = JSON.parse(listed.stdout).models ?? [];
+    for (const row of rows) if (row?.kind === 'chat' && typeof row.selector === 'string' && SELECTOR.test(row.selector)) models.set(row.selector, String(row.id ?? ''));
     const answer = JSON.parse(roles.stdout);
     if (!models.size || answer.key !== 'modelRoles' || !answer.value || typeof answer.value !== 'object' || Array.isArray(answer.value) || Object.keys(answer.value).length > 64 ||
         Object.entries(answer.value).some(([key, value]) => !/^[a-zA-Z0-9_-]{1,64}$/.test(key) || (value !== '' && !(typeof value === 'string' && SELECTOR.test(value))))) throw new Error('omp');
-    return { models, roles: answer.value, cheapest };
+    return { models, roles: answer.value, cheapest: cheapestAnthropic(rows) };
   } catch { throw stop(LANE_NEW_MESSAGES.MODELS_UNREADABLE); }
 }
 
@@ -315,10 +313,16 @@ export async function newLane(argv, deps, host) {
     left.length = 0; acted = false;
     // 3. The window, then the first task.
     const limits = limitFlags;
-    // The log line is written just before the window opens. A lane that is not on the credit gets an environment without the api profile and key, even when the shell had them.
+    // The log line is written just before the window opens. A lane that fell back from the credit gets an environment without the api profile and key, even when the shell had them;
+    // with credit-first off (or --no-credit-first) the shell's environment is kept.
     billing = await logCredit(host.root, flags.name, billing, new Date((deps.now ?? Date.now)()));
-    (deps.laneOpen ?? openLaneWindow)({ node: process.execPath, cli: host.cli, state: row.stateFolder, limits, env: billing && !billing.use ? planEnv(env) : env, credit: billing?.use === true });
+    const opened = await (deps.laneOpen ?? openLaneWindow)({ node: process.execPath, cli: host.cli, state: row.stateFolder, limits, env: billing && !billing.use ? planEnv(env) : env, credit: billing?.use === true });
     const first = firstMessage(flags.name, row.stateFolder), store = await host.storeFor(row.stateFolder);
+    if (!opened) {
+      if (billing?.use) await appendCreditLog(host.root, flags.name, `${NOT_STARTED}: the window could not be opened`, new Date((deps.now ?? Date.now)()));
+      deps.stderr(fill(LANE_NEW_MESSAGES.WINDOW_FAILED, { name: flags.name, 'first message': first, credit: billing?.use ? ' The window reads your saved API key first; pots credit status shows whether it can. Restoring uses your normal login, not the credit.' : '' }));
+      return 3;
+    }
     if (!await waitReady(store, deps)) { deps.stderr(fill(LANE_NEW_MESSAGES.NOT_READY, { name: flags.name, 'first message': first })); return 3; }
     const started = await (deps.laneStartTask ?? startLaneTask)({ store, model: chosen.writer, enqueue: () => host.queue(store, first), env: host.writeEnv,
       tries: deps.modelTries, retryDelayMs: deps.modelRetryMs, modelWaitMs: deps.modelWaitMs, modelPollMs: deps.modelPollMs });

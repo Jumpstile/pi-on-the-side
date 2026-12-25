@@ -19,7 +19,7 @@ export const REVIEW='private permissions require local review';
 // The plain words for REVIEW, shown by `pots install` and `pots uninstall` (`command` is the one the person ran).
 export const reviewText=command=>`${command} stopped because a file or folder in the install folder is not private to you, or it is a link, and it does not follow links. Next: if you made a link inside the install folder, delete the link itself (not the folder it points to), then run ${command} again. If you did not, send the Details to support.\nDetails: ${REVIEW}`;
 // Progress lines go to the error stream, and only when a person is at the window: standard output (sentences and JSON) and captured runs stay as they were.
-export const showProgress=text=>{if(process.stderr.isTTY)process.stderr.write(text+'\n');};
+export const showProgress=text=>{if(process.stderr.isTTY||process.env.POTS_PROGRESS)process.stderr.write(text+'\n');};
 export const UNINSTALL_ERRORS=["uninstall refused: linked or foreign path","uninstall refused: invalid installation root","uninstall refused: oversized ownership record","uninstall refused: inventory limit","private permission setup failed",REVIEW,"private recovery verification failed; moved files retained for local recovery","uninstall refused: installation ownership missing","uninstall refused: host registration ownership unavailable","uninstall refused: foreign registry entry","uninstall refused: unverified install file","uninstall registration failed; setup retained, rerun setup to repair","uninstall refused: invalid release ownership",BROKEN_RUNTIME,"uninstall requires Windows","uninstall refused: process ownership unavailable","uninstall refused: unverified recovery archive",DAMAGED,"uninstall usage: <installation-root> [--all] [--confirm-offline] [--keep-settings | --remove-settings] [--remove-api-key] [--keep-changed-files | --remove-changed-files] [--restore-advisor-line] [--remove-edited]"];
 const MARKER={version:1,type:'omp-session-bridge-local'};
 const ICON='pots.ico', RECORD='uninstall-record.json', RECORD_MAX=1048576, HELPER='uninstall.mjs';
@@ -31,6 +31,8 @@ const ownHelper=async name=>{const bytes=await helperBytes(name);return bytes&&h
 const uuid='[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}';
 // Everything the product writes that is not software. A cut-off write leaves `<name>.<uuid>.tmp`, and a cut-off watchdog start leaves its lock as `watchdog.lock.new-<uuid>` or `.dead-<uuid>`.
 const lockFolder=`watchdog\\.lock(\\.(new|dead)-${uuid})?`,lockPattern=new RegExp(`^coordinator-resume/control/${lockFolder}$`);
+// The lock files Pi on the Side makes in an install. Only these are judged as locks; any other file named *.lock is checked like every other file.
+const ownLock=new RegExp(`^(setup\\.lock|connections/connections\\.lock|runtime/[^/]+/activate\\.lock|sessions/${uuid}/((supervisor|controller)-${uuid}|control/(command-${uuid}|trace-write|lane-events|lane-watch-gone))\\.lock)$`);
 // Written with temp + rename (writeJson): a cut-off write leaves `<name>.<uuid>.tmp`.
 const tmp=`\\.${uuid}\\.tmp`;
 // Appended to, renamed or written in place: never a temp name.
@@ -71,7 +73,7 @@ export class HelperFailure extends Error{constructor(plain,detail,kind){super(pl
 // Windows PowerShell wraps what it writes to stderr in CLIXML when stdout is redirected; keep only the error text.
 const stderrText=t=>{const s=String(t??'');if(!s.startsWith('#< CLIXML'))return s;return [...s.matchAll(/<S S="Error">([\s\S]*?)<\/S>/g)].map(m=>m[1]).join(' ').replace(/_x[0-9A-Fa-f]{4}_/g,' ').replace(/&lt;/g,'<').replace(/&gt;/g,'>').replace(/&quot;/g,'"').replace(/&amp;/g,'&');};
 const clip=(t,n=300)=>{const s=String(t??'').replace(/\s+/g,' ').trim();return s.length>n?s.slice(0,n)+'...':s;};
-export function runWindowsHelper(step,exe,args,{env=process.env,timeout=20000,maxBuffer=1048576,exec=execFile}={}){
+export function runWindowsHelper(step,exe,args,{env=process.env,timeout=60000,maxBuffer=1048576,exec=execFile}={}){
  return new Promise((resolve,reject)=>{
   const bad=(kind,plain,detail)=>reject(new HelperFailure(plain,`${step}: ${detail}`,kind));
   try{exec(exe,args,{env,windowsHide:true,shell:false,timeout,maxBuffer},(e,out,err)=>{
@@ -85,14 +87,14 @@ export function runWindowsHelper(step,exe,args,{env=process.env,timeout=20000,ma
 }
 // The Windows folder's own Windows PowerShell 5.1, never a bare name and never PowerShell 7 (which cannot open the Windows credential store).
 export const powerShellExe=system=>path.join(system,'System32/WindowsPowerShell/v1.0/powershell.exe');
-export function runPowerShell(step,script,{env=process.env,system=env.SystemRoot||env.SYSTEMROOT,timeout=20000,maxBuffer=1048576,exec}={}){
+export function runPowerShell(step,script,{env=process.env,system=env.SystemRoot||env.SYSTEMROOT,timeout=60000,maxBuffer=1048576,exec}={}){
  if(!system)return Promise.reject(new HelperFailure(`Setup could not find the Windows folder it needs to ${step}.`,`${step}: SystemRoot is not set`,'start'));
  const exe=powerShellExe(system);
  // Windows PowerShell 5 must load its own OS modules, not inherited PowerShell 7 modules. This child-only environment change
  // does not alter any ACL policy. Progress output would only add noise to stderr.
  return runWindowsHelper(step,exe,['-NoProfile','-NonInteractive','-Command',"$ProgressPreference='SilentlyContinue';"+script],{env:{...env,PSModulePath:path.join(path.dirname(exe),'Modules')},timeout,maxBuffer,exec});
 }
-const psRun=(script,env={},timeout=20000,step='show a Windows window',options={})=>runPowerShell(step,script,{env:{...process.env,...env},timeout,...options});
+const psRun=(script,env={},timeout=60000,step='show a Windows window',options={})=>runPowerShell(step,script,{env:{...process.env,...env},timeout,...options});
 const answer=(step,out)=>{try{return JSON.parse(out);}catch{throw new HelperFailure(`Windows gave an answer Setup could not read when it tried to ${step}.`,`${step}: not valid JSON: ${clip(out)}`,'script');}};
 const registryBase='HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\';
 export function windowsRegistry({exec}={}){const run=(script,env,timeout,step)=>psRun(script,env,timeout,step,{exec});return {
@@ -143,7 +145,7 @@ export function windowsPermissions(env = process.env) {
       const script = "$ErrorActionPreference='Stop';$s=[Security.Principal.WindowsIdentity]::GetCurrent().User;$skip=Join-Path $env:OMP_BRIDGE_ACL_TARGET 'coordinator-resume\\control\\disabled';$todo=New-Object System.Collections.Stack;$todo.Push((Get-Item -LiteralPath $env:OMP_BRIDGE_ACL_TARGET -Force));while($todo.Count){$f=$todo.Pop();if($f.Attributes -band [IO.FileAttributes]::ReparsePoint){if($f.FullName -ieq $skip){continue};throw 'linked'};$a=Get-Acl -LiteralPath $f.FullName;$r=@($a.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier]));if($r.Count -ne 1 -or $r[0].IdentityReference -ne $s -or $r[0].AccessControlType -ne 'Allow' -or $r[0].FileSystemRights -ne 'FullControl'){throw 'access'};if($f.PSIsContainer){foreach($c in @(Get-ChildItem -LiteralPath $f.FullName -Force)){$todo.Push($c)}}};'verified'";
       // A helper that could not run says so (timeout, too much output); only the script's own refusal means the folders need review.
       let out;
-      try { out = await runPowerShell('check the private permissions of every file in a Setup folder', script, { env: { ...env, OMP_BRIDGE_ACL_TARGET: root }, system, timeout: 60000 }); }
+      try { out = await runPowerShell('check the private permissions of every file in a Setup folder', script, { env: { ...env, OMP_BRIDGE_ACL_TARGET: root }, system, timeout: 180000 }); }
       catch (error) { if (error instanceof HelperFailure && error.kind !== 'script') throw error; fail(REVIEW); }
       if (out !== 'verified') fail(REVIEW);
     },
@@ -549,7 +551,7 @@ async function previewUninstall(root,deps=uninstallDefaults){
  try{await planSettings(root,record,Array.isArray(record.assistants)?record.assistants:[],deps);}catch(e){if(e.changed)return {status:'blocked',reason:'host-registration-changed',root,note:`${changedText(e.file,e.label,e.differs)} Nothing was removed. ${changedNext(e)}`};}
  const scan=await inventory(root),software=await qualifiedSoftware(root,record,scan),unknown=[],busy=[];if(await nodeCopies(root)===null)unknown.push(NODE_DIR+'/');
  // A file that is not recorded as Setup's own (including a wake-up file the person changed or made) is never moved or purged: it stops the removal and is named under --details.
- for(const f of scan.files){if(f.path.endsWith('.lock')){if(!await isStaleLock(path.join(root,f.path)))busy.push(f.path);continue;}if(f.path===RECORD||f.path==='local-setup.json'||dataPattern.test(f.path))continue; if(software.get(f.path)!==f.sha256&&!(deps.leftovers&&changeable(f.path))&&!(deps.edited&&editedProgram(software,f.path)))unknown.push(f.path);}
+ for(const f of scan.files){if(ownLock.test(f.path)){if(!await isStaleLock(path.join(root,f.path)))busy.push(f.path);continue;}if(f.path===RECORD||f.path==='local-setup.json'||dataPattern.test(f.path))continue; if(software.get(f.path)!==f.sha256&&!(deps.leftovers&&changeable(f.path))&&!(deps.edited&&editedProgram(software,f.path)))unknown.push(f.path);}
  // Unknown empty directories also matter: never recursively remove them on the
  // assumption that their parents belong to the product.
  for(const dir of scan.dirs){if(!scan.files.some(f=>f.path.startsWith(dir+'/'))&&!emptyDirs.test(dir)&&!lockPattern.test(dir))unknown.push(dir+'/');}
@@ -569,13 +571,15 @@ export async function savedSettings(parent){
   try{const v=await json(path.join(folder,SAVED_MANIFEST));if(v.version===1&&v.type===SAVED_TYPE&&Array.isArray(v.files))found.push({...v,files:v.files.filter(name=>SAVED_FILES.includes(name)),folder});}catch{/* not one of Setup's */}}
  return found.sort((a,b)=>b.savedAt-a.savedAt);
 }
+// Whether a saved folder was saved for one of these install folders. One saved for another folder belongs to that install and is left alone.
+const savedFor=roots=>saved=>typeof saved.root==='string'&&roots.some(root=>same(saved.root,root));
 // Deletes only the files the list names; a folder that holds anything else stays, and this throws.
 export async function removeSaved(saved){
  for(const name of [...saved.files,SAVED_MANIFEST])await fs.rm(path.join(saved.folder,name),{force:true});
  for(const dir of ['coordinator-resume','lane-starter'])await fs.rmdir(path.join(saved.folder,dir)).catch(()=>{});
  await fs.rmdir(saved.folder);
 }
-// Handoff copies that the permanent removal of 1.0.22 and earlier left next to the install folder.
+// Handoff copies that the permanent removal of 1.0.22 and earlier left next to the install folder. No record shows that Setup made them, so they are only removed on a yes.
 const handoffCopies=async parent=>(await listed(parent)).filter(e=>e.isFile()&&/^Pi on the Side handoff( \(\d+\))?\.md$/.test(e.name)).map(e=>path.join(parent,e.name));
 async function saveSettings(root,permissions){
  let folder;for(;;){folder=await freeSaved(path.dirname(root));try{await fs.mkdir(folder);break;}catch(e){if(e.code!=='EEXIST')throw e;}}
@@ -605,11 +609,11 @@ async function handoffOf(root,origin=root){
 }
 const handoffStays=files=>`Your handoff file ${files.join(', ')} is outside the install folder, so it stays there`;
 // The one question every uninstall asks, and what is said when nobody can be asked.
-async function settingsQuestion(root){
- const parent=path.dirname(root),earlier=[...(await savedSettings(parent)).map(saved=>saved.folder),...await handoffCopies(parent)],{inside,outside}=await handoffOf(root);
+async function settingsQuestion(root,roots=[root]){
+ const parent=path.dirname(root),earlier=(await savedSettings(parent)).filter(savedFor(roots)).map(saved=>saved.folder),{inside,outside}=await handoffOf(root);
  return `Do you want to keep your Pi on the Side settings for a later reinstall? Keep saves only the settings (assistant and wake-up choices, connection names, lane starter settings and rules, the credit-first switch, lane watcher settings${inside?' and your handoff notes':''}) in ${await freeSaved(parent)}, with no password, key or token.${earlier.length?' What an earlier uninstall saved stays where it is.':''} Remove deletes all of those${inside?', including your handoff notes':''}${earlier.length?`, and what an earlier uninstall saved (${earlier.join(', ')})`:''}. Both delete the program, its logs and any recovery copy of it.${outside?` ${handoffStays([outside])} with either answer.`:''}`;
 }
-const choiceNeeded=async root=>{const{inside,outside}=await handoffOf(root);return `Nothing was changed: ask the person, then run the same command again with --keep-settings to keep the settings${inside?' and handoff notes':''} for a later reinstall in ${await freeSaved(path.dirname(root))}, or with --remove-settings to delete them too, along with anything an earlier uninstall saved${outside?` (${handoffStays([outside]).replace('Your','your')} either way)`:''}. A saved API key is kept unless you also add --remove-api-key (other tools may use it).`;};
+const choiceNeeded=async root=>{const{inside,outside}=await handoffOf(root);return `Nothing was changed: ask the person, then run the same command again with --keep-settings to keep the settings${inside?' and handoff notes':''} for a later reinstall in ${await freeSaved(path.dirname(root))}, or with --remove-settings to delete them too, along with the settings earlier uninstalls of it saved${outside?` (${handoffStays([outside]).replace('Your','your')} either way)`:''}. A saved API key is kept unless you also add --remove-api-key (other tools may use it).`;};
 export const EXTRA_FLAGS=['--remove-api-key','--keep-changed-files','--remove-changed-files','--restore-advisor-line','--remove-edited'];
 export const extraFlags=flags=>({apiKey:flags.includes('--remove-api-key')?'remove':undefined,leftovers:flags.includes('--remove-changed-files')?'remove':flags.includes('--keep-changed-files')?'keep':undefined,
  advisorLine:flags.includes('--restore-advisor-line')?'restore':undefined,edited:flags.includes('--remove-edited')?'remove':undefined,task:flags.includes('--remove-edited')?'remove':undefined});
@@ -640,8 +644,9 @@ export function uninstallNotes(result,choice){
  if(saved.length)kept.push(`your settings${notes}, saved in ${saved.join(', ')} (pots install will ask whether to use them)`);
  if(copied.length){if(extras.asked||extras.edited)kept.push(`copies of the files you changed, in ${copied.join(', ')}`);else todo.push(`Copies of files you changed are in ${copied.join(', ')}. Delete them if you do not want them.`);}
  if(result.left?.length)todo.push(`These could not be deleted, so delete them yourself: ${result.left.join(', ')}.`);
+ if(result.otherSaved?.length)todo.push(`Settings saved for another install folder are still in ${result.otherSaved.join(', ')}. Delete them if you do not need them.`);
  if(changed.length){if(extras.asked)kept.push(`files you changed: ${changed.join(', ')}`);else todo.push(`These files were kept because they were changed after Setup wrote them. Delete them if you do not want them: ${changed.join(', ')}.`);}
- const older=[...extras.empty??[],...extras.folders??[],...extras.advisor??[],...extras.profile??[]];
+ const older=[...extras.empty??[],...extras.folders??[],...extras.outsideCopies??[],...extras.profile??[]];
  if(older.length){if(extras.asked)kept.push(older.join(', '));else todo.push(`These may have been made for you by Pi on the Side. Delete them if you do not need them: ${older.join(', ')}.`);}
  if(extras.profileKept?.length)todo.push(`The OMP profile folder that pots credit setup made holds saved sessions or history, so it was not offered for removal: ${extras.profileKept.join(', ')}.`);
  const line=result.advisorLine;
@@ -712,10 +717,11 @@ async function rosterCode(roots){
 }
 // `inside`: files in the install folder that the person changed. `copies`: their edited Start-OMP.ps1 that an install replaced and saved. `outside`: changed files elsewhere.
 // `empty`: settings files that hold nothing once our entry is out. `folders`: assistants' folders that then hold nothing. An older version may have made either.
-// `advisor`: copies `pots doctor --fix-advisor` saved. `advisorLine`: the line it removed, when it can be put back.
+// `outsideCopies`: copies made next to the files they came from (`pots doctor --fix-advisor`) or next to the install folder (handoff notes, 1.0.22 and earlier). `advisorLine`: the line doctor removed, when it can be put back.
 // `profile`: the OMP profile folder that OMP made for pots credit setup; `profileKept` while it holds a saved session.
 export async function leftovers(roots,deps=uninstallDefaults){
- const found={inside:[],copies:[],outside:[],empty:[],folders:[],advisor:[],profile:[],profileKept:[],advisorLine:null};
+ const found={inside:[],copies:[],outside:[],empty:[],folders:[],outsideCopies:[],profile:[],profileKept:[],advisorLine:null};
+ for(const parent of new Set(roots.map(root=>path.dirname(root))))found.outsideCopies.push(...await handoffCopies(parent).catch(()=>[]));
  for(const root of roots){
   try{
    const record=await readRecord(root),scan=await inventory(root),software=await qualifiedSoftware(root,record,scan);
@@ -744,7 +750,7 @@ export async function leftovers(roots,deps=uninstallDefaults){
   }catch{/* the removal itself reports what is wrong with this install */}
  }
  if(deps.agentFolder){
-  for(const e of await listed(deps.agentFolder).catch(()=>[]))if(e.isFile()&&/^WATCHDOG\.ya?ml\.pots-backup-/i.test(e.name))found.advisor.push(path.join(deps.agentFolder,e.name));
+  for(const e of await listed(deps.agentFolder).catch(()=>[]))if(e.isFile()&&/^WATCHDOG\.ya?ml\.pots-backup-/i.test(e.name))found.outsideCopies.push(path.join(deps.agentFolder,e.name));
   const code=await rosterCode(roots).catch(()=>null),plan=await code?.removedLine(deps.agentFolder).catch(()=>null);
   if(plan)found.advisorLine={...plan,putBack:code.putLineBack};
  }
@@ -778,7 +784,7 @@ export async function askExtras(roots,given,deps,yes){
  if(!out.apiKey&&await deps.credential?.has())out.apiKey=await yes(`Your Anthropic API key is saved in Windows Credential Manager (${CREDIT_RESOURCE}). Other tools on this PC may use it. Delete it too?`)?'remove':'keep';
  const found=await leftovers(roots,deps),plan=found.advisorLine;
  if(!out.leftovers){
-  const all=[...found.inside,...found.copies,...found.outside,...found.empty,...found.folders,...found.advisor,...found.profile.map(folder=>`${folder} (the OMP profile folder made for pots credit setup, with everything in it: a login or setting you added there goes too)`)];
+  const all=[...found.inside,...found.copies,...found.outside,...found.empty,...found.folders,...found.outsideCopies,...found.profile.map(folder=>`${folder} (the OMP profile folder made for pots credit setup, with everything in it: a login or setting you added there goes too)`)];
   if(all.length)out.leftovers=await yes(`These may be yours: you changed them, or they are copies, settings files or folders that may have been made for you: ${all.join(', ')}. Delete them too? (No keeps them.)`)?'remove':'keep';
  }
  if(!out.advisorLine&&plan)out.advisorLine=await yes(`pots doctor --fix-advisor removed the line "${plan.line}" from the advisor "${plan.name}" in ${plan.file}. Put it back?`)?'restore':'keep';
@@ -799,7 +805,7 @@ async function keepFiles(root,files,texts,permissions){
 }
 // Deletes what the person said yes to outside the install folder, and checks that each one is gone.
 async function removeLeftovers(found,final){
- for(const file of [...found.outside,...found.empty,...found.advisor]){
+ for(const file of [...found.outside,...found.empty,...found.outsideCopies]){
   try{
    if(await absent(file))continue;
    await plain(file);
@@ -913,7 +919,7 @@ export const listedRoots=async deps=>(await deps.registry.list()).filter(p=>type
 // again; a pause the owner wrote (Disable-Resume) is never Setup's to remove.
 export async function uninstall(root,options={},deps=uninstallDefaults){
  // The person's choice about settings is a permanent removal either way: keeping them means saving a copy first.
- if(options.settings)options={...options,purge:true,confirmPurge:true};
+ options={...options,purge:Boolean(options.settings)};
  const paused=[];
  try{return await uninstallAll(root,options,deps,paused);}
  finally{await unpause(paused);}
@@ -925,7 +931,7 @@ export async function uiPreview(root,options,resumable,deps=uninstallDefaults,as
  try{for(const target of resumable)if(await disableResume(target))paused.push(path.join(target,'coordinator-resume','control','disabled'));
   // Previewed as if every question were answered yes: what the person has not allowed stops the real removal, which says why.
   const preview=await uninstall(root,{...options,leftovers:'keep',edited:'remove'},deps);if(preview.status!=='preview'){await unpause(paused);return {preview,paused};}
-  const mode=await ask(`Remove Pi on the Side from ${preview.installations.map(p=>p.root).join(', ')}? Close your OMP windows and assistant apps first. ${await settingsQuestion(root)}`);if(mode==='cancel'){await unpause(paused);return {preview,paused,mode};}
+  const mode=await ask(`Remove Pi on the Side from ${preview.installations.map(p=>p.root).join(', ')}? Close your OMP windows and assistant apps first. ${await settingsQuestion(root,preview.installations.map(p=>p.root))}`);if(mode==='cancel'){await unpause(paused);return {preview,paused,mode};}
   return {preview,paused,mode,extras:await askExtras(preview.installations.map(p=>p.root),options,deps,yes)};}
  catch(e){await unpause(paused);throw e;}
 }
@@ -942,9 +948,9 @@ async function uninstallAll(root,options,deps,paused){
  const allowed={...deps,...(options.leftovers?{leftovers:true}:{}),...(options.edited==='remove'?{edited:true}:{})};
  const targets=unique.map(root=>({root,deps:allowed,orphan:orphanRoots.some(p=>same(p,root))})),empty=[];
  if(options.purge)for(const p of unique)for(const item of await recoveryTargets(p,deps)){if(item.empty){empty.push(item.empty);continue;}targets.push({...item,deps:{...deps,recoveryOrigin:p,registry:{read:async()=>null,remove:async()=>{},list:()=>deps.registry.list()}}});}
- if(options.confirmOffline&&(!options.purge||options.confirmPurge))for(const item of targets)if(!item.deps.recoveryOrigin&&!await absent(item.root)&&await disableResume(item.root))paused.push(path.join(item.root,'coordinator-resume','control','disabled'));
+ if(options.confirmOffline)for(const item of targets)if(!item.deps.recoveryOrigin&&!await absent(item.root)&&await disableResume(item.root))paused.push(path.join(item.root,'coordinator-resume','control','disabled'));
  const previews=[];for(const item of targets)previews.push(await previewUninstall(item.root,item.deps));if(previews.some(p=>!['ready','already-absent'].includes(p.status)))return {status:'blocked',installations:previews.map(({record,...p})=>p)};
- if(!options.confirmOffline)return {status:'preview',installations:previews.map(({record,...p})=>p),emptyRecoveryContainers:empty};if(options.purge&&!options.confirmPurge)return {status:'confirmation-required',note:'Permanent deletion includes active files and verified recovery archives, so it needs a separate confirmation.'};
+ if(!options.confirmOffline)return {status:'preview',installations:previews.map(({record,...p})=>p),emptyRecoveryContainers:empty};
  // A leftover entry was chosen because its folder was gone. If the folder is back by now (a drive or network folder that reconnected), it is a working install again and plain uninstall leaves it alone.
  // What is asked about is looked up while the install record is still there.
  const extras=options.settings?await leftovers(unique,deps):null,copies=options.settings&&!options.all?await deps.audit?.([root]).catch(()=>[])??[]:[];
@@ -957,8 +963,12 @@ async function uninstallAll(root,options,deps,paused){
  const final={status:!reason&&results.length===targets.length&&results.every(r=>['uninstalled','already-absent'].includes(r.status))?'uninstalled':'incomplete',...(reason?{reason}:{}),installations:results};
  // What the person answered applies once every install is gone, even when something of an old recovery folder stays.
  const gone=unique.every(root=>results.some(r=>same(r.root,root)&&programGone(r)));
- // Keeping nothing covers what earlier uninstalls saved, too. This comes after the removal, so a stopped uninstall loses none of it.
- if(options.settings==='remove'&&gone){final.left=[];for(const parent of new Set(unique.map(r=>path.dirname(r)))){for(const saved of await savedSettings(parent))await removeSaved(saved).catch(()=>final.left.push(saved.folder));for(const file of await handoffCopies(parent))await fs.rm(file,{force:true}).catch(()=>final.left.push(file));}}
+ // Keeping nothing covers what earlier uninstalls of these installs saved, too. This comes after the removal, so a stopped uninstall loses none of it.
+ if(options.settings==='remove'&&gone){
+  final.left=[];final.otherSaved=[];
+  for(const parent of new Set(unique.map(r=>path.dirname(r))))for(const saved of await savedSettings(parent))
+   if(savedFor(unique)(saved))await removeSaved(saved).catch(()=>final.left.push(saved.folder));else final.otherSaved.push(saved.folder);
+ }
  if(options.settings&&gone){
   final.left??=[];final.deleted=[];final.copies=copies.map(item=>item.path);
   if(options.leftovers==='remove'){
@@ -972,7 +982,7 @@ async function uninstallAll(root,options,deps,paused){
   for(const part of results)if(part.takenOver){const still=[];for(const file of part.takenOver)if(!await absent(file))still.push(file);part.takenOver=still;}
   // Saved settings must not go on claiming an OMP profile folder that was just removed.
   if(final.deleted.some(isProfile))for(const part of results)if(part.savedTo){const file=path.join(part.savedTo,'lane-starter','credit.json');await json(file).then(({ompProfileFolder,...rest})=>writeJson(file,rest)).catch(()=>{});}
-  final.extras={...(options.leftovers==='remove'?{outside:[],empty:[],folders:[],advisor:[],profile:[]}:{outside:extras.outside,empty:extras.empty,folders:extras.folders,advisor:extras.advisor,profile:extras.profile}),profileKept:extras.profileKept,asked:Boolean(options.leftovers),edited:options.edited==='remove'};
+  final.extras={...(options.leftovers==='remove'?{outside:[],empty:[],folders:[],outsideCopies:[],profile:[]}:{outside:extras.outside,empty:extras.empty,folders:extras.folders,outsideCopies:extras.outsideCopies,profile:extras.profile}),profileKept:extras.profileKept,asked:Boolean(options.leftovers),edited:options.edited==='remove'};
   const plan=extras.advisorLine;
   if(plan)final.advisorLine={file:plan.file,name:plan.name,line:plan.line,state:options.advisorLine==='restore'?(await plan.putBack(plan)?'restored':'failed'):options.advisorLine?'kept':'unasked'};
   // The API key: deleted only on a yes, and then checked.

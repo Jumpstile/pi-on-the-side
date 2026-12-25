@@ -6,6 +6,7 @@ local-config.json
 plan.private.json
 coverage/
 *.mcpb
+*.bundle
 POTS*-RESULT.md
 POTS*-HASHES.json
 POTS*-OUT/

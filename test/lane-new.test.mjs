@@ -6,7 +6,7 @@ import os from 'node:os';
 import crypto from 'node:crypto';
 import { registerInstallation, runPowerShell, uninstallDefaults } from '../src/uninstall.mjs';
 import { main } from '../src/cli.mjs';
-import { checkCredit } from '../src/credit.mjs';
+import { checkCredit, lastCreditNote } from '../src/credit.mjs';
 import { DEFAULT_RULES, openLaneWindow, firstMessage, followUpText } from '../src/lane-new.mjs';
 import { planStepText } from '../src/control.mjs';
 import { loadSetup } from '../src/setup.mjs';
@@ -35,7 +35,7 @@ async function world(t) {
   const laneRun = async (exe, args, options) => {
     calls.push(args.join(' '));
     if (args[0] === 'models') await w.race?.();
-    if (args[0] === 'models') return { code: 0, stdout: JSON.stringify({ models: ['writer-a', 'writer-b', 'advisor-a', 'advisor-b'].map(id => ({ provider: 'test', kind: 'chat', id, selector: 'test/' + id })).concat([{ provider: 'test', kind: 'embedding', id: 'vec', selector: 'test/vec' }], ['claude-a', 'claude-b'].map(id => ({ provider: 'anthropic', kind: 'chat', id, selector: 'anthropic/' + id, cost: { input: id === 'claude-a' ? 1 : 3 } }))) }), stderr: '' };
+    if (args[0] === 'models') return { code: 0, stdout: JSON.stringify({ models: ['writer-a', 'writer-b', 'advisor-a', 'advisor-b'].map(id => ({ provider: 'test', kind: 'chat', id, selector: 'test/' + id })).concat([{ provider: 'test', kind: 'embedding', id: 'vec', selector: 'test/vec' }], ['claude-a', 'claude-b'].map(id => ({ provider: 'anthropic', kind: 'chat', id, selector: 'anthropic/' + id, cost: { input: id === 'claude-a' ? 1 : 3 } })), w.moreModels ?? []) }), stderr: '' };
     if (args[0] === 'config' && args[1] === 'path') return { code: 0, stdout: (w.agentFolder ?? agent) + '\n', stderr: '' };
     if (args[0] === 'config') return { code: 0, stdout: JSON.stringify({ key: 'modelRoles', value: roles }), stderr: '' };
     const config = args.find(arg => arg.startsWith('--config='));
@@ -531,6 +531,28 @@ test('a credit that is empty, a key that is missing, rejected or unreadable, or 
     assert.equal((await w.log()).trimEnd().split('\n').at(-1).replace(/^.* \| /, ''), note);
     assert.ok(!(made.out + await w.log()).match(/SECRET1234|hunter2/), 'no key-shaped text is shown or logged');
   }
+});
+
+test('a listed Anthropic model without a usable id or price is not taken for the credit check', async t => {
+  const w = await creditWorld(t);
+  w.moreModels = [{ provider: 'anthropic', kind: 'chat', selector: 'anthropic/unnamed', cost: { input: 0 } }, { provider: 'anthropic', kind: 'chat', id: 'unpriced', selector: 'anthropic/unpriced', cost: { input: null } }];
+  const made = await w.start('docs-fix');
+  assert.equal(made.code, 0, made.err);
+  assert.match(made.out, /\n  Billing: API credit first \(credit available\)\n/);
+  assert.equal(w.seen[0].env.POTS_CREDIT_MODEL, 'claude-a');
+});
+
+test('a lane window that cannot be opened is reported as not started, with the way back, and the log does not leave the lane running on the credit', async t => {
+  const w = await creditWorld(t), shut = { laneOpen: async () => false };
+  const made = await w.start('docs-fix', [], shut);
+  assert.equal(made.code, 3);
+  assert.match(made.err, /^Lane docs-fix was set up, but its window could not be opened, so it is not running and the task was not sent\. The window reads your saved API key first;[\s\S]*pots lane restore docs-fix there/);
+  assert.match(await w.log(), /docs-fix \| credit available\n.* docs-fix \| not started: the window could not be opened\n$/);
+  assert.equal(await lastCreditNote(w.root, 'docs-fix'), 'credit available', 'a restore still starts it on the normal login');
+  const plain = await creditWorld(t, false), other = await plain.start('docs-fix', [], shut);
+  assert.equal(other.code, 3);
+  assert.match(other.err, /its window could not be opened, so it is not running and the task was not sent\. Next: open a PowerShell window yourself/);
+  assert.equal(await plain.log(), ''); assert.equal(w.tasks.length + plain.tasks.length, 0);
 });
 
 test('a writer or advisor that is not an Anthropic model, --no-credit-first, an unreadable credit.json and another system each start a normal lane without any request; setting off leaves everything as it was', async t => {

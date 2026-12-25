@@ -7,7 +7,7 @@ import { plain, writeJson } from './control.mjs';
 import { withoutControllerSecret } from './controller.mjs';
 import { runPowerShell, KEY_PROBE as PROBE, VAULT as SETUP } from './uninstall.mjs';
 import { defaultRun } from './lane-new.mjs';
-import { appendCreditLog, CHECK, creditFile, creditLogFile, CREDIT_PROFILE as PROFILE, CREDIT_RESOURCE as RESOURCE, CREDIT_USER as ACCOUNT, readCheck, readCreditSetting, redact } from './credit.mjs';
+import { appendCreditLog, CHECK, cheapestAnthropic, creditFile, creditLogFile, CREDIT_PROFILE as PROFILE, CREDIT_RESOURCE as RESOURCE, CREDIT_USER as ACCOUNT, readCheck, readCreditSetting, redact } from './credit.mjs';
 
 // `pots credit setup | status | on | off` (docs/credit-first.md): the guided helper for credit-first lanes.
 // The key is typed into, saved by and read by Windows PowerShell 5.1 only (PowerShell 7 cannot open the Windows credential store).
@@ -156,8 +156,7 @@ export async function creditCommand(args, deps, rootOf) {
   let model = '';
   try {
     const listed = await (deps.ompRun ?? defaultRun)(exe, ['models', '--json']);
-    const rows = (JSON.parse(listed.stdout).models ?? []).filter(row => row?.provider === 'anthropic' && row.kind === 'chat' && typeof row.id === 'string' && /^[A-Za-z0-9._-]{1,100}$/.test(row.id) && Number.isFinite(row.cost?.input));
-    model = rows.sort((a, b) => a.cost.input - b.cost.input)[0]?.id ?? '';
+    model = cheapestAnthropic(JSON.parse(listed.stdout).models ?? []);
   } catch { /* handled below */ }
   if (!model) return fail(M.noModel);
   const { kind, status, body } = readCheck(await ps('test the API key with one small request', CHECK, { env: { ...deps.env, POTS_CREDIT_MODEL: model }, timeout: 40000 }).catch(() => 'NOREPLY'));

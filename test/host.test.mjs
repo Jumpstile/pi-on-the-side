@@ -25,5 +25,7 @@ test('a banner line next to the version is ignored; no version line, or two diff
 });
 test('host detection fails closed for non-OMP or missing executables', async () => {
   assert.equal(await detectHost(process.execPath), null);
+  // No answer in time is told apart from a wrong answer, so the message can say the PC was slow.
+  await assert.rejects(detectHost(process.execPath, 1), { timedOut: true });
   assert.equal(await detectHost(path.join(os.tmpdir(), 'omp-bridge-missing-executable')), null);
 });

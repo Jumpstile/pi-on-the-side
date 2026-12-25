@@ -82,7 +82,7 @@ test('production start re-probes the recorded executable and refuses a non-OMP h
   const quiet = { stdout: () => {}, stderr: () => {} };
   assert.equal(await main(['setup', f.session, f.state], { ...quiet, locate: async () => process.execPath, detect: async () => FIXTURE_HOST }), 0);
   for (const args of [['start', f.state], ['start', f.state, '--confirm-offline']])
-    clean(await run(...args), 'unrecognized OMP executable or version response');
+    clean(await run(...args), 'OMP could not be recognized: `omp --version` failed or gave an answer without a version line such as omp/1.2.3. Next: run omp --version yourself; if it shows no such line, update or reinstall OMP, then try again.');
 });
 test('queue, status and cancel work on a setup folder through the real CLI without echoing prompts', async t => {
   const f = await setupFixture(t);

@@ -8,7 +8,8 @@ import { isOmpVersion } from './host.mjs';
 export const CHECKOUT = path.resolve(import.meta.dirname, '..');
 export const MESSAGES = Object.freeze({
   noOmp: 'OMP executable not found on PATH',
-  host: 'unrecognized OMP executable or version response',
+  host: 'OMP could not be recognized: `omp --version` failed or gave an answer without a version line such as omp/1.2.3. Next: run omp --version yourself; if it shows no such line, update or reinstall OMP, then try again.',
+  hostSlow: 'OMP did not answer `omp --version` in time, so it could not be checked. This PC may be very busy. Next: close programs you do not need, wait a minute, then try again.',
   node: 'unsupported Node.js; requires 22+',
   incomplete: 'not a complete bridge setup folder',
   busy: 'Another program is using a Pi on the Side setup file, so it could not be read. Nothing was changed. Next: wait a moment, then try again.',
@@ -79,7 +80,7 @@ export async function locateOmp(env) {
 // The version probe is the only readiness check: exact supported host or refuse.
 export async function requireHost(detect, executable) {
   let host = null;
-  try { host = await detect(executable); } catch { /* unknown host */ }
+  try { host = await detect(executable); } catch (e) { if (e?.timedOut) fail(MESSAGES.hostSlow); }
   if (!isOmpVersion(host)) fail(MESSAGES.host);
   return host;
 }

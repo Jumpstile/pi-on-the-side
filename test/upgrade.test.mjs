@@ -867,6 +867,41 @@ test('a runtime folder that a repair moved aside never blocks uninstall, even wh
   }
 });
 
+test('pots install run from the installed copy repairs a half-written pointer file, and a repair that fails leaves the installed copy in place', async t => {
+  const f = await fixture(t);
+  await f.run();
+  // `pots install` runs the installed copy, so the folder that has to be rebuilt is the one this code is loaded from.
+  const installed = await import(pathToFileURL(path.join(f.managed, 'versions', VERSION, 'src', 'autosetup.mjs')).href);
+  const run = over => installed.autoSetup({ root: f.root, name: 'lane' }, { ...f.deps, ...over });
+  await fs.writeFile(path.join(f.managed, 'current.json.' + crypto.randomUUID() + '.tmp'), '{"half');
+  const before = await snapshot(f.managed);
+  await assert.rejects(run({ startCheck: async () => { throw new Error(UPGRADE_ERRORS.startCheck); } }), error => error.message === UPGRADE_ERRORS.startCheck);
+  assert.deepEqual(await fs.readdir(f.runtime), ['current']);
+  assert.deepEqual(await snapshot(f.managed), before, 'the folder that was moved for the rebuild is back as it was');
+  // A file that appears in the new folder meanwhile stops the rebuild from cleaning up after itself: the old folder still comes back, and that file is kept.
+  await assert.rejects(run({ startCheck: async () => { await fs.writeFile(path.join(f.managed, 'note.txt'), 'mine'); throw new Error(UPGRADE_ERRORS.startCheck); } }), error => error.message === UPGRADE_ERRORS.startCheck);
+  assert.deepEqual(await snapshot(f.managed), before);
+  const [kept] = (await fs.readdir(f.runtime)).filter(name => name !== 'current');
+  assert.equal(await read(path.join(f.runtime, kept, 'note.txt')).then(String), 'mine');
+  assert.equal((await run()).upgrade.kind, 'fresh');
+  assert.equal(await exists(path.join(f.managed, 'bridge.mjs')), true);
+  assert.equal((await f.pointer()).current, VERSION);
+  // A program holds a file, so the old folder cannot be put back: Setup says where it is instead of claiming the old copy works, and a new install repairs it.
+  await fs.writeFile(path.join(f.managed, 'current.json.' + crypto.randomUUID() + '.tmp'), '{"half');
+  let held;
+  const seen = new Set(await fs.readdir(f.runtime));
+  const hold = async () => {
+    const aside = (await fs.readdir(f.runtime)).find(name => !seen.has(name) && name !== 'current');
+    held = await fs.open(path.join(f.runtime, aside, 'bridge.mjs'));
+    throw new Error(UPGRADE_ERRORS.startCheck);
+  };
+  try {
+    await assert.rejects(run({ startCheck: hold }), error => error.plain === true && /previous program folder could not be put back\. Its files are unchanged in runtime\\managed-[0-9a-f]+ inside the install folder/.test(error.message));
+  } finally { await held?.close(); }
+  assert.equal((await f.run()).upgrade.kind, 'fresh');
+  assert.equal(await exists(path.join(f.managed, 'bridge.mjs')), true);
+});
+
 test('a runtime folder moved aside while an earlier launcher was current is still claimed; a launcher the product never shipped is not', async t => {
   const older = '#!/usr/bin/env node\n// the launcher of an earlier build\n', olderHash = crypto.createHash('sha256').update(older).digest('hex');
   assert.ok(LAUNCHER_HASHES.has(crypto.createHash('sha256').update(LAUNCHER).digest('hex')), 'a changed launcher must add its hash and keep the old ones');

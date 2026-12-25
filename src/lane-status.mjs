@@ -135,6 +135,21 @@ export async function hasSavedUserTurn(file, text, since) {
   })) === true;
 }
 
+// Did the model answer since `since`? After a restart that is the proof the lane took up its work again, whether it went on
+// by itself or a waiting task was started: an aborted or failed reply, a tool result and startup rows are not.
+export async function hasReplySince(file, since) {
+  return (await scanSessionTail(file, lines => {
+    for (let i = lines.length - 1; i >= 0; i--) {
+      let row;
+      try { row = JSON.parse(lines[i]); } catch { continue; }
+      if (row?.type !== 'message') continue;
+      if (Date.parse(row.timestamp) < since) return false;
+      const { role, stopReason } = row.message ?? {};
+      if (role === 'assistant' && typeof stopReason === 'string' && stopReason !== 'error' && stopReason !== 'aborted') return true;
+    }
+  })) === true;
+}
+
 // What a person must be told about a lane that is running, from OMP's own state (busy: working or waiting; idle: ready for a message) and the session's newest turn.
 // stopped: idle after a model error. question: busy on a question nobody answered. silent: busy, but a message or tool result has had no reply for NO_REPLY_MS.
 export function laneNotice(busy, tail, now, toolGraceMs = Infinity) {
@@ -152,7 +167,7 @@ const clockWords = (ms, now) => {
 export function noticeWords(notice, now, lane) {
   const named = lane && lane !== 'default';
   if (notice.kind === 'question') return `waiting for your answer to a question (asked ${clockWords(notice.since, now)}, the lane's local time); answer or cancel it in the lane's window, because restoring the lane would ask it again`;
-  if (notice.kind === 'silent') return `not responding: no reply to a message since ${clockWords(notice.since, now)} (the lane's local time)` + (named ? `; if it does not recover by itself, close its window, then run pots lane restore ${lane}` : '');
+  if (notice.kind === 'silent') return `not responding: no reply to a message since ${clockWords(notice.since, now)} (the lane's local time)` + (named ? `; if it does not recover by itself, close its window (this stops any tool still running), then run pots lane restore ${lane}` : '');
   if (notice.retryAt > now) return `stopped by a rate limit; try again after ${clockWords(notice.retryAt, now)} (the lane's local time)`;
   return `stopped by ${notice.reason === 'rate_limited' ? 'a rate limit' : 'an error'}; ready to retry` + (named ? `: run pots lane retry ${lane}` : '');
 }
@@ -184,8 +199,8 @@ export async function readRecovery(root, now = Date.now()) {
 export function recoveryWords(rec, now) {
   const when = `${clockWords(rec.at, now)} (the lane's local time)`;
   if (rec.ownerNeeded) return `automatic recovery stopped after ${rec.count} tries, the last at ${when}; the owner is needed`;
-  const what = rec.ok ? (rec.action === 'restart' ? "closed the lane's OMP process, restored it and asked it to continue" : 'asked it to continue')
-    : (rec.action === 'restart' ? 'could not restart the lane and confirm it received the request to continue' : 'could not ask the lane to continue');
+  const what = rec.ok ? (rec.action === 'restart' ? "closed the lane's OMP process and restored it, and it took up its work again" : 'asked it to continue')
+    : (rec.action === 'restart' ? 'could not restart the lane and confirm it took up its work again' : 'could not ask the lane to continue');
   return `last automatic recovery: ${what} at ${when}, try ${rec.count} of ${MAX_RECOVERIES}`;
 }
 // A lane's state text with its newest automatic recovery, for `pots lane list`.
@@ -241,10 +256,10 @@ export async function laneSessionLock(store, expectedPid) {
 }
 export async function laneSessionRunning(store, expectedPid) { return await laneSessionLock(store, expectedPid) !== null; }
 // Any queued task, or one that is running: nothing more may be queued for the lane then. A task that ran out of time before it started is neither.
-export async function planBusy(store, expiredRecoveryIds) {
+export async function planBusy(store, cancelledRecoveryIds) {
   for (const id of await store.ids()) {
     const receipt = await store.receipt(id);
-    if (!receipt && (expiredRecoveryIds?.has(id) || await store.expiredUnstarted(id) !== null)) continue;
+    if (!receipt && (cancelledRecoveryIds?.has(id) || await store.expiredUnstarted(id) !== null)) continue;
     if (!receipt || ['reserved', 'submitting', 'submitted', 'waiting'].includes(receipt.state)) return true;
   }
   return false;

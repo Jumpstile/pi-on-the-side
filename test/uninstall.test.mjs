@@ -362,6 +362,14 @@ test('a lock left by a crash no longer blocks uninstall; a lock whose program st
   assert.equal(await fs.readFile(supervisor, 'utf8'), live);
 });
 
+test('an old file that is only named like a lock is not removed with the install', async t => {
+  const f = await fixture(t), note = path.join(f.root, 'notes.lock'), old = new Date(Date.now() - 2 * 3600 * 1000);
+  await fs.writeFile(note, 'mine'); await fs.utimes(note, old, old);
+  const blocked = await uninstall(f.root, { confirmOffline: true }, f.deps);
+  assert.deepEqual([blocked.status, blocked.installations[0].items], ['blocked', ['notes.lock']]);
+  assert.equal(await fs.readFile(note, 'utf8'), 'mine');
+});
+
 test('a 1.0.22 record names no settings file and its Claude Code program is gone: uninstall still takes our entry out of the file Claude Code reads now', async t => {
   const f = await fixture(t, { claude: true });
   await fs.writeFile(path.join(f.root, 'uninstall-record.json'), JSON.stringify({ ...f.record, claudeCode: { exe: f.record.claudeCode.exe } }));
@@ -412,16 +420,36 @@ test('keeping the settings saves the handoff notes next to the install folder wi
   assert.equal(await exists(notes.root), false);
   assert.equal(await exists(path.join(notes.base, 'Pi on the Side Recovery')), false);
 
-  const gone = await resumeFixture(t);
-  await fs.writeFile(path.join(gone.directory, 'handoff.md'), text);
-  for (const name of ['Pi on the Side handoff.md', 'Pi on the Side handoff (2).md']) await fs.writeFile(path.join(gone.base, name), 'an earlier copy');
-  assert.equal((await uninstall(gone.root, { confirmOffline: true, settings: 'remove' }, gone.deps)).status, 'uninstalled');
-  assert.deepEqual((await fs.readdir(gone.base)).filter(name => name.startsWith('Pi on the Side')), []);
+  // A handoff copy next to the install folder is a file nothing shows Setup made: it stays and is named, unless the person says to delete it.
+  for (const answer of [undefined, 'remove']) {
+    const gone = await resumeFixture(t), copies = ['Pi on the Side handoff (2).md', 'Pi on the Side handoff.md'];
+    await fs.writeFile(path.join(gone.directory, 'handoff.md'), text);
+    for (const name of copies) await fs.writeFile(path.join(gone.base, name), 'an earlier copy');
+    const result = await uninstall(gone.root, { confirmOffline: true, settings: 'remove', leftovers: answer }, gone.deps);
+    assert.equal(result.status, 'uninstalled');
+    assert.deepEqual((await fs.readdir(gone.base)).filter(name => name.startsWith('Pi on the Side')).sort(), answer ? [] : copies);
+    const notes = uninstallNotes(result, 'remove');
+    if (!answer) for (const name of copies) assert.ok(notes.includes(path.join(gone.base, name)), notes);
+  }
 
   const kept = await resumeFixture(t);
   await fs.writeFile(path.join(kept.directory, 'handoff.md'), 'stays');
   const removed = (await uninstall(kept.root, { confirmOffline: true }, kept.deps)).installations[0];
   assert.equal(await fs.readFile(path.join(removed.recovery, 'coordinator-resume', 'handoff.md'), 'utf8'), 'stays');
+});
+
+test('removing an install keeps the settings saved for another install folder next to it, and names them', async t => {
+  const other = await fixture(t), f = await resumeFixture(t);
+  const saved = (await uninstall(other.root, { confirmOffline: true, settings: 'keep' }, other.deps)).installations[0].savedTo;
+  // The same parent folder holds both, as with two installs side by side.
+  const beside = path.join(f.base, path.basename(saved)); await fs.rename(saved, beside);
+  let asked;
+  await uiPreview(f.root, {}, [], f.deps, async question => { asked = question; return 'cancel'; });
+  const result = await uninstall(f.root, { confirmOffline: true, settings: 'remove' }, f.deps);
+  assert.equal(result.status, 'uninstalled');
+  assert.ok(await exists(beside), 'another install saved these settings');
+  assert.doesNotMatch(asked, /earlier uninstall saved/i);
+  assert.ok(uninstallNotes(result, 'remove').includes(beside), uninstallNotes(result, 'remove'));
 });
 
 test('the Windows-window removal asks its one question, takes its pause away again when the removal is blocked or cancelled, and keeps it when the removal goes on', async t => {

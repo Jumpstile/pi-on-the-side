@@ -112,12 +112,12 @@ export async function ensureWatchSettings(root) {
 // Output: [{kind, fields}] lines to append. Lines are stamped with the time the
 // change was noticed; IDLE also carries since= (when the turn ended).
 export function createWatchMachine({ idleMs }) {
-  return { idleMs, phase: 'new', endedAt: null, pid: null, src: null, seen: new Map(), baselined: false, lastResult: null, flag: null, noticeKey: null, stop: null, stallSince: null, recover: { count: 0, lastAt: 0, ownerKey: null } };
+  return { idleMs, phase: 'new', endedAt: null, pid: null, src: null, seen: new Map(), baselined: false, lastResult: null, flag: null, noticeKey: null, stop: null, stallSince: null, recover: { count: 0, held: 0, lastAt: 0, ownerKey: null } };
 }
 // `tail` is what the saved session shows (readSessionTail: an object, or null for nothing to tell); undefined when it could not be read, which changes nothing.
 // `canAct`: this lane may be recovered by itself; `quietSince`: when the saved session last grew.
 export function stepWatchMachine(m, { now, signal = null, src = 'events', alive = true, goneReason = 'lost', code, pid, results = null, tail, canAct = false,
-  quietSince, workGraceMs = WATCH_DEFAULTS.workGraceMs, cpuWorking = false }) {
+  quietSince, workGraceMs = WATCH_DEFAULTS.workGraceMs, cpuWorking = false, toolsBusy = false }) {
   const out = [];
   if (m.phase === 'gone') return out;
   if (signal) { m.pid = signal.pid ?? pid ?? m.pid; m.src = src; } else if (pid) m.pid ??= pid;
@@ -138,16 +138,18 @@ export function stepWatchMachine(m, { now, signal = null, src = 'events', alive 
     out.push(stop ? { kind: 'STOPPED', fields: { pid: m.pid, since: iso(m.endedAt), reason: stop.reason, retry: stop.retryAt ? iso(stop.retryAt) : undefined, src: m.src } }
       : { kind: 'IDLE', fields: { pid: m.pid, since: iso(m.endedAt), src: m.src } });
     m.phase = 'idle'; m.flag = stop ? 'stopped_by_error' : null; m.stop = stop;
-    if (tail === null) m.recover.count = 0; // an ordinary end: the lane did real work since the last recovery
+    if (tail === null) m.recover.count = m.recover.held = 0; // an ordinary end: the lane did real work since the last recovery
   }
   if (alive && m.phase === 'busy' && tail !== undefined) {
     // Busy, but waiting for a person's answer to a question, or a message that nothing has answered for too long. Said once per question or message.
     const notice = cpuWorking && now - (tail?.at ?? now) < workGraceMs && tail?.kind !== 'ask'
       ? null : laneNotice(true, tail, now, workGraceMs);
-    const key = notice ? `${notice.kind}:${notice.since}` : null;
-    if (notice && key !== m.noticeKey) out.push({ kind: notice.kind === 'question' ? 'QUESTION' : 'NOTRESPONDING', fields: { pid: m.pid, since: iso(notice.since) } });
-    m.noticeKey = key; m.flag = notice ? (notice.kind === 'question' ? 'waiting_for_answer' : 'not_responding') : null; m.stallSince = notice?.since ?? null;
-    if (tail === null) m.recover.count = 0; // a reply, not simply a tool that has not finished
+    // Tools started together differ by a millisecond or two; when one of them ends, the stall is still the same one.
+    const same = notice && m.noticeKey?.kind === notice.kind && Math.abs(notice.since - m.noticeKey.since) < 1000;
+    if (notice && !same) out.push({ kind: notice.kind === 'question' ? 'QUESTION' : 'NOTRESPONDING', fields: { pid: m.pid, since: iso(notice.since), ...(toolsBusy && notice.kind !== 'question' ? { tools: 'busy' } : {}) } });
+    if (!same) m.noticeKey = notice;
+    m.flag = notice ? (notice.kind === 'question' ? 'waiting_for_answer' : 'not_responding') : null; m.stallSince = notice?.since ?? null;
+    if (tail === null) m.recover.count = m.recover.held = 0; // a reply, not simply a tool that has not finished
   }
   // Recover only a stopped lane whose wait is over, or a lane that has stopped answering.
   // never for a question (nothing safe answers it). At most MAX_RECOVERIES per stall, RECOVER_GAP_MS apart; after that only the owner line, once per stall.
@@ -174,7 +176,8 @@ export function stepWatchMachine(m, { now, signal = null, src = 'events', alive 
   return out;
 }
 // A recovery that was held back (a command or model change is waiting) is not a failed try: the lane's watcher gives it back.
-export function refundRecovery(m) { if (m.recover.count > 0) m.recover.count--; }
+// Only MAX_RECOVERIES times: a hold that never ends must still reach the owner.
+export function refundRecovery(m) { const r = m.recover; if (++r.held <= MAX_RECOVERIES && r.count > 0) r.count--; }
 const STATE_NAMES = { new: 'not_seen_yet', busy: 'busy', ending: 'ending', idle: 'idle', gone: 'gone', stopped_by_error: 'stopped_by_error', waiting_for_answer: 'waiting_for_answer', not_responding: 'not_responding' };
 
 // ---- Result files --------------------------------------------------------------
@@ -279,6 +282,7 @@ const ADVISOR_WORDS = {
   changed: f => f.from && f.to ? ` - the advisor that answered changed from ${f.from.replace(':', '/')} to ${f.to.replace(':', '/')}${f.why === 'usage_limit' ? ' because the first one reached its usage limit' : ''}` : '' };
 const watchWords = (row, name, now) => NOTICE_KINDS[row.kind]
   ? ' - ' + noticeWords({ kind: NOTICE_KINDS[row.kind], reason: row.fields.reason, retryAt: Date.parse(row.fields.retry) || undefined, since: Date.parse(row.fields.since) }, now, name)
+    + (row.fields.tools === 'busy' ? '; a tool it started is still using CPU, so it is not restarted while that goes on' : '')
   : row.kind === 'RECOVER' ? ` - recovering by itself: ${row.fields.action === 'restart' ? "closing the lane's OMP process, restoring it and asking it to continue" : 'asking it to continue'} (try ${row.fields.count} of ${MAX_RECOVERIES})`
   : row.kind === 'GONE' && row.fields.reason === 'closed' ? ' - closed while idle: nothing was running, so there is nothing to restore'
   : row.kind === 'ADVISOR' ? ADVISOR_WORDS[row.fields.act]?.(row.fields) ?? ''
@@ -352,7 +356,7 @@ export function createLaneWatch({ root, sessionId, sessionFile, settings, now = 
   let seq = 0, timer, inflight = Promise.resolve(), stopped = false, started = false, childPid = null, usedEvents = false; const expiredSeen = new Set();
   let pending = [], failure = null, writeFailed = false, lastState = '', lastStateAt = 0, lastSeq = 0, lastSize = -1, grownAt = startedAt;
   const cpuPollMs = 15000, workGraceMs = settings.workGraceMs ?? WATCH_DEFAULTS.workGraceMs;
-  let restoredAt, cpuBefore, cpuAt = -Infinity, cpuWorking = false;
+  let restoredAt, cpuBefore, cpuAt = -Infinity, cpuWorking = false, cpuUnknown = false, toolActiveAt = -Infinity;
   const lines = rows => { for (const row of rows) { if (pending.length >= WATCH_LIMITS.pending) pending.shift(); pending.push({ time: now(), ...row }); } };
   async function flush() {
     while (pending.length) {
@@ -401,17 +405,25 @@ export function createLaneWatch({ root, sessionId, sessionFile, settings, now = 
       if (sessionFile) { try { const { size } = await fs.stat(sessionFile); if (size !== lastSize) { lastSize = size; grownAt = time; } } catch { /* Unreadable: no growth is known. */ } }
       if (tail?.kind === 'inactive') grownAt = tail.at; // only startup bookkeeping was saved
       const silence = time - (tail?.at ?? time);
-      if (sampleCpu && childPid && ['wait', 'inactive', 'tool'].includes(tail?.kind) && silence >= NO_REPLY_MS - 2 * cpuPollMs && silence < workGraceMs) {
+      // Past the grace the sample only decides whether a restart may happen, so none is taken when no restart can follow.
+      if (sampleCpu && childPid && ['wait', 'inactive', 'tool'].includes(tail?.kind) && silence >= NO_REPLY_MS - 2 * cpuPollMs &&
+          (silence < workGraceMs || recover && machine.recover.ownerKey === null)) {
         if (time - cpuAt >= cpuPollMs) {
-          cpuAt = time;
           try {
             const sample = await sampleCpu(childPid);
-            cpuWorking = Boolean(cpuBefore) && [...sample].some(([id, cpu]) => cpu - (cpuBefore.get(id) ?? cpu) >= 500000); // 50 ms CPU
+            // 50 ms of CPU since the sample before; a process started since then counts from zero.
+            const used = cpuBefore ? [...sample].filter(([id, cpu]) => cpu - (cpuBefore.get(id) ?? 0) >= 500000) : [];
+            cpuWorking = used.length > 0;
+            // The lane's own OMP draws its screen even when the lane is stuck: only what else runs is a tool at work. It is the process
+            // marked ':omp', or the one that wrote the bridge's snapshot (OMP started through a shim runs under another program name).
+            if (used.some(([id]) => !id.endsWith(':omp') && !ours.some(pid => id.startsWith(`${pid}:`)))) toolActiveAt = time;
+            if (cpuBefore) cpuUnknown = false;
             cpuBefore = sample;
-          } catch { cpuBefore = undefined; cpuWorking = false; }
+          } catch { cpuWorking = false; cpuUnknown = true; } // Not measured is not proof of a stuck lane.
+          cpuAt = now(); // counted from the answer: a slow PC is not asked again at once
         }
         childWorking = cpuWorking;
-      } else { cpuBefore = undefined; cpuWorking = false; cpuAt = -Infinity; }
+      } else { cpuBefore = undefined; cpuWorking = false; cpuUnknown = false; cpuAt = -Infinity; }
     }
     try { results = await scanResultFolders(folders, settings.resultFiles, time, finalTick ? 0 : WATCH_LIMITS.settleMs); }
     catch { problem ??= 'scan'; }
@@ -419,8 +431,9 @@ export function createLaneWatch({ root, sessionId, sessionFile, settings, now = 
     const commandBusy = Boolean(recover) && !finalTick && await commandRunning(root, sessionId, time).catch(() => false);
     const ownerWasNeeded = machine.recover.ownerKey !== null;
     const rows = stepWatchMachine(machine, { now: time, signal, src, alive: !finalTick, goneReason: exit?.reason, code: exit?.code, pid: childPid ?? undefined, results, tail,
-      canAct: Boolean(recover) && !finalTick && !commandBusy && (machine.phase !== 'busy' || tail !== undefined),
-      quietSince: grownAt, workGraceMs, cpuWorking: childWorking });
+      canAct: Boolean(recover) && !finalTick && !commandBusy && !cpuUnknown && (machine.phase !== 'busy' || tail !== undefined),
+      // A tool using CPU counts like a growing session: no restart until both have been quiet for the no-reply time.
+      quietSince: Math.max(grownAt, toolActiveAt), workGraceMs, cpuWorking: childWorking, toolsBusy: time - toolActiveAt < NO_REPLY_MS });
     if (ownerWasNeeded && machine.recover.count === 0) {
       if (await unlinkRetry(path.join(directory, RECOVERY_FILE))) machine.recover.ownerKey = null;
     }
@@ -450,11 +463,11 @@ export function createLaneWatch({ root, sessionId, sessionFile, settings, now = 
     for (const row of rows) {
       if (row.kind === 'OWNERNEEDED') await writeRecovery({ at: time, action: row.fields.action, count: row.fields.count, ok: false, ownerNeeded: true });
       if (row.kind !== 'RECOVER') continue;
-      let ok = false, held = false;
-      try { const result = await recover(row.fields.action); ok = result?.ok === true; held = result?.held === true; } catch { ok = false; }
+      let ok = false, held = false, step;
+      try { const result = await recover(row.fields.action); ok = result?.ok === true; held = result?.held === true; step = result?.step; } catch { step = 'exception'; }
       if (held) { refundRecovery(machine); continue; }
       await writeRecovery({ at: now(), action: row.fields.action, count: row.fields.count, ok, ownerNeeded: false });
-      if (!ok) { lines([{ kind: 'ERROR', fields: { reason: 'recover' } }]); try { await flush(); } catch { writeFailed = true; } }
+      if (!ok) { lines([{ kind: 'ERROR', fields: { reason: 'recover', ...(step ? { step } : {}) } }]); try { await flush(); } catch { writeFailed = true; } }
     }
   }
   const run = (finalTick, exit) => { inflight = inflight.then(() => observe(finalTick, exit), () => observe(finalTick, exit)); return inflight; };
@@ -471,7 +484,7 @@ export function createLaneWatch({ root, sessionId, sessionFile, settings, now = 
       childPid = pid;
       if (!recovering) return;
       restoredAt = grownAt = now();
-      lastSize = -1; usedEvents = false; cpuBefore = undefined; cpuAt = -Infinity; cpuWorking = false;
+      lastSize = -1; usedEvents = false; cpuBefore = undefined; cpuAt = -Infinity; cpuWorking = false; cpuUnknown = false; toolActiveAt = -Infinity;
       Object.assign(machine, { pid, phase: 'busy', flag: null, noticeKey: null, stop: null, stallSince: null, endedAt: null, src: null });
     },
     tick: () => run(false),
@@ -529,9 +542,24 @@ async function readCursor(directory) {
 // A lane whose files cannot be read is named in `unreadable`; a lane whose place cannot be saved is named in `unsaved`.
 // The other lanes are still shown.
 export async function readNewWatchLines(rows, { peek = false, now = Date.now, alive = isProcessAlive, max = WATCH_LIMITS.outputLines } = {}) {
-  const collected = [], cursors = [], unreadable = [], unsaved = [];
+  const collected = [], cursors = [], unreadable = [], unsaved = [], locks = [], held = new Set(), saved = new Map();
+  let shown, rest;
+  try {
   for (const { name, loaded } of rows) try {
     const root = loaded.settings.root, directory = controlFolder(root);
+    // One reader at a time per lane, until the places are saved: two readers would show the same lines, and could write two GONE lines.
+    let locked = false;
+    if (!peek) {
+      const lockFile = path.join(directory, 'lane-watch-gone.lock');
+      // A live reader holds it for a moment; one a minute older, or a minute ahead of the clock (the clock was set back), is a crashed reader's.
+      if (await fs.lstat(lockFile).then(stat => Math.abs(Date.now() - stat.mtimeMs) > 60000, () => false)) await unlinkRetry(lockFile);
+      let busy = false;
+      for (let tries = 0; !locked && tries < 40; tries++) {
+        try { locks.push({ lockFile, lock: await acquireLock(lockFile) }); locked = true; busy = false; }
+        catch (error) { busy = error.code === 'EEXIST'; if (!busy) break; await new Promise(resolve => setTimeout(resolve, 25)); }
+      }
+      if (busy) continue; // the other reader is showing this lane
+    }
     let log;
     try { log = await readLog(directory); } catch (error) { if (error.code === 'ENOENT') continue; throw error; }
     let state = await readWatchState(root);
@@ -547,24 +575,7 @@ export async function readNewWatchLines(rows, { peek = false, now = Date.now, al
       }
       if (!written) { log.rows.push({ raw, ...parseWatchLine(raw) }); log.maxSeq = row.seq; }
     };
-    if (lost()) {
-      if (peek) await addGone(false); // a peek shows the line the next real read writes, and writes nothing itself
-      else {
-        // Two readers meeting a dead watcher must write one GONE line between them: the second one waits, then finds it already there.
-        const lockFile = path.join(directory, 'lane-watch-gone.lock');
-        // A live reader holds this lock for two file writes; one a minute older, or a minute ahead of the clock (the clock was set back), is a crashed reader's and would hide the line for good.
-        if (await fs.lstat(lockFile).then(stat => Math.abs(Date.now() - stat.mtimeMs) > 60000, () => false)) await unlinkRetry(lockFile);
-        let lock = null;
-        for (let tries = 0; !lock && tries < 40; tries++) {
-          try { lock = await acquireLock(lockFile); }
-          catch (error) { if (error.code !== 'EEXIST') throw error; await new Promise(resolve => setTimeout(resolve, 25)); }
-        }
-        try {
-          log = await readLog(directory); state = await readWatchState(root);
-          if (lock && lost()) await addGone(true);
-        } finally { if (lock) { await lock.close(); await unlinkRetry(lockFile); } }
-      }
-    }
+    if (lost() && (peek || locked)) await addGone(!peek); // a peek shows the line the next real read writes, and writes nothing itself
     let seen = await readCursor(directory);
     if (seen > log.maxSeq) seen = 0; // The log was recreated; sequence numbers restarted.
     // Order by a per-lane running maximum of the time so a lane's lines always keep their sequence order.
@@ -581,8 +592,6 @@ export async function readNewWatchLines(rows, { peek = false, now = Date.now, al
   // lines up to a place an earlier pass already saved are returned even when a later save fails, because the next call starts after them.
   // Those lines take room in the cap (the other lanes show that much less and wait for the next call), so a call returns at most `max` lines.
   // Held lanes take no other room, so the pass repeats without them until no further lane is held.
-  const held = new Set(), saved = new Map();
-  let shown, rest;
   for (;;) {
     const owed = collected.filter(row => held.has(row.name) && row.seq <= (saved.get(row.name) ?? 0)).length;
     const open = collected.filter(row => !held.has(row.name)), lastShown = new Map(), waiting = new Set();
@@ -599,6 +608,7 @@ export async function readNewWatchLines(rows, { peek = false, now = Date.now, al
     }
     if (held.size === before) break;
   }
+  } finally { for (const { lockFile, lock } of locks) { await lock.close(); await unlinkRetry(lockFile); } }
   // `more` only when calling again can help: lines of a lane whose cursor cannot be saved come back unchanged, so they never count.
   const kept = new Set(shown), lines = collected.filter(row => kept.has(row) || (held.has(row.name) && row.seq <= (saved.get(row.name) ?? 0)));
   return { lines: lines.map(row => `${row.name} ${row.raw}${watchWords(row, row.name, now())}`), more: rest.length > 0, unreadable, unsaved };

@@ -12,15 +12,17 @@ export const ompVersionLine = stdout => {
   return found.size === 1 ? [...found][0] : null;
 };
 
-// Bounded, read-only probe of the running executable's `--version`. Any
-// failure, timeout or unexpected output yields null (not recognized as OMP). No
+// Bounded, read-only probe of the running executable's `--version`. A failure or
+// unexpected output yields null (not recognized as OMP); no answer in time rejects
+// with `timedOut`, so the person is told the PC was slow, not that OMP is wrong.
+// The limit is generous because a loaded PC is not a failed install. No
 // environment self-attestation or ctx field is trusted.
-export function detectHost(executable = process.execPath, timeout = 2000) {
-  return new Promise(resolve => {
+export function detectHost(executable = process.execPath, timeout = 60000) {
+  return new Promise((resolve, reject) => {
     try {
       const env = withoutControllerSecret(process.env); delete env.OMP_BRIDGE_CONFIG;
       const child = execFile(executable, ['--version'], { timeout, maxBuffer: 65536, windowsHide: true, shell: false, env },
-        (error, stdout) => resolve(error ? null : ompVersionLine(stdout)));
+        (error, stdout) => error?.killed && error.code !== 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER' ? reject(Object.assign(new Error('no version answer in time'), { timedOut: true })) : resolve(error ? null : ompVersionLine(stdout)));
       child.stdin?.end();
     } catch { resolve(null); }
   });

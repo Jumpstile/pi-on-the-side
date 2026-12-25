@@ -10,6 +10,7 @@ import { planStepText, readJson, Store, writeJson } from '../src/control.mjs';
 import { laneNotice, lanesStatus, NO_REPLY_MS, readRecovery, readSessionTail, RECOVERY_FILE, RECOVER_GAP_MS, STOP_WAIT_MS } from '../src/lane-status.mjs';
 import { createLaneWatch, createWatchMachine, readNewWatchLines, refundRecovery, stepWatchMachine, validateWatchSettings } from '../src/lane-watch.mjs';
 import { loadSetup } from '../src/setup.mjs';
+import { laneChildCpu } from '../src/live.mjs';
 
 const quiet = { stdout: () => {}, stderr: () => {}, locate: async () => process.execPath, detect: async () => 'omp/18.7.0' };
 const T0 = 1800000000000, MINUTE = 60000, HOUR = 3600000;
@@ -133,7 +134,7 @@ test('lane list: a message that nothing answered says not responding after the t
   const now = Date.now();
   const silent = await lane(t, { events: [busy], rows: [reply(now - HOUR, 'stop'), user(now - 2 * NO_REPLY_MS)] });
   // The words add the date when the time is not today (just after midnight, 10 minutes ago is yesterday), so the date is optional here.
-  assert.match(await listed(silent), /^not responding: no reply to a message since (?:[A-Z][a-z]{2} \d{1,2} at )?\d{1,2}:\d\d [ap]m \(the lane's local time\); if it does not recover by itself, close its window, then run pots lane restore lane-a$/);
+  assert.match(await listed(silent), /^not responding: no reply to a message since (?:[A-Z][a-z]{2} \d{1,2} at )?\d{1,2}:\d\d [ap]m \(the lane's local time\); if it does not recover by itself, close its window \(this stops any tool still running\), then run pots lane restore lane-a$/);
   for (const rows of [[user(now - 20 * MINUTE), reply(now - 19 * MINUTE), start(now - 19 * MINUTE, 'bash', 'a')], [user(now - 60000)], [user(now - 30 * MINUTE), reply(now - 29 * MINUTE, 'stop')]]) {
     assert.equal(await listed(await lane(t, { events: [busy], rows })), 'running');
   }
@@ -266,20 +267,67 @@ test('an open tool stays quiet past five minutes but can be recovered when its g
   assert.deepEqual(step(T0 + workGraceMs), ['NOTRESPONDING', 'RECOVER1']);
 });
 
-test('measured child CPU activity buys time, but never beyond the grace', async t => {
-  const begin = Date.now(), clock = { t: begin }, f = await lane(t, { rows: [user(begin)] });
-  const calls = [], pid = process.pid, workGraceMs = 30 * MINUTE;
+// A lane in one long tool call, watched once a minute. The real sampler reads a stand-in Windows process list: the started OMP,
+// the OMP it starts (its screen uses CPU all the time) and the tool that one runs.
+async function longTool(t, inner = 'omp.exe') {
+  const begin = Date.now(), clock = { t: begin }, calls = [], pid = process.pid;
+  const run = { minute: 0, toolCpu: 0, toolWorks: false, unmeasured: false, calls };
+  const f = await lane(t, { rows: [user(begin), reply(begin + 1), start(begin + 2, 'bash', 'a')] });
+  // Under another program name, only the bridge's snapshot says which process is OMP itself.
+  if (inner !== 'omp.exe') await writeJson(path.join(f.state, 'control', 'dispatch-diagnostic.json'), { version: 1, observedAt: begin, supervisorClosed: false, supervisorLockHeld: true, pid: pid + 1, parentPid: pid });
+  const exec = (file, args, options, respond) => run.unmeasured ? respond(new Error('timed out'), '') : respond(null, JSON.stringify([
+    { id: pid, parent: 0, born: 10, name: 'omp.exe', cpu: 0 },
+    { id: pid + 1, parent: pid, born: 11, name: inner, cpu: run.minute * 1e7 },
+    { id: pid + 2, parent: pid + 1, born: 12, name: 'node.exe', cpu: run.toolCpu }]));
   const watch = createLaneWatch({ root: f.state, sessionId: f.sessionId, sessionFile: f.session, now: () => clock.t,
-    readEvents: async () => [{ ...busy, time: begin, pid }], sampleCpu: async () => new Map([['worker', (clock.t - begin) * 10000]]),
-    settings: validateWatchSettings({ workGraceMs }), recover: async action => { calls.push(action); return { ok: false }; } });
+    readEvents: async () => [{ ...busy, time: begin, pid }], sampleCpu: child => laneChildCpu(child, { exec }),
+    settings: validateWatchSettings({ workGraceMs: 30 * MINUTE }), recover: async action => { calls.push(action); return { ok: false }; } });
   watch.setChildPid(pid); await watch.start(); t.after(() => watch.stop());
-  for (const elapsed of [NO_REPLY_MS - 15000, NO_REPLY_MS, workGraceMs - 1]) {
-    clock.t = begin + elapsed;
-    await watch.tick();
-  }
-  assert.deepEqual(calls, []);
-  clock.t = begin + workGraceMs; await watch.tick();
-  assert.deepEqual(calls, ['restart']);
+  run.until = async minute => {
+    while (run.minute < minute) {
+      run.minute++; if (run.toolWorks) run.toolCpu += 1e7;
+      clock.t = begin + run.minute * MINUTE; await watch.tick();
+    }
+  };
+  run.shown = async () => (await readNewWatchLines([f.row], { alive: () => true, now: () => clock.t })).lines.filter(line => / (NOTRESPONDING|RECOVER) /.test(line));
+  return run;
+}
+
+test('a long tool that is still using CPU is only reported, never restarted; once it has been quiet for five minutes the lane is restarted', { skip: process.platform !== 'win32' }, async t => {
+  const run = await longTool(t);
+  run.toolWorks = true;
+  await run.until(90);
+  assert.deepEqual(run.calls, []);
+  const said = await run.shown();
+  assert.equal(said.length, 1);
+  assert.match(said[0], / NOTRESPONDING pid=\d+ since=\S+ tools=busy - not responding: .*; a tool it started is still using CPU, so it is not restarted while that goes on$/);
+  run.toolWorks = false;
+  await run.until(94);
+  assert.deepEqual(run.calls, [], 'a short pause is not proof of a stuck tool');
+  await run.until(96);
+  assert.deepEqual(run.calls, ['restart']);
+});
+
+test('a lane where only OMP itself uses CPU is restarted when the grace ends; one whose tools cannot be measured is not', { skip: process.platform !== 'win32' }, async t => {
+  const stuck = await longTool(t);
+  await stuck.until(29);
+  assert.deepEqual(stuck.calls, []);
+  await stuck.until(31); // the call began 2 ms after minute 0
+  assert.deepEqual(stuck.calls, ['restart']);
+  const shim = await longTool(t, 'bun.exe');
+  await shim.until(31);
+  assert.deepEqual(shim.calls, ['restart']);
+  const blind = await longTool(t);
+  await blind.until(20);
+  blind.unmeasured = true;
+  await blind.until(60);
+  assert.deepEqual(blind.calls, []);
+  const said = await blind.shown();
+  assert.equal(said.length, 1);
+  assert.match(said[0], / NOTRESPONDING pid=\d+ since=\S+ - not responding: /);
+  blind.unmeasured = false;
+  await blind.until(61);
+  assert.deepEqual(blind.calls, ['restart']);
 });
 
 test('recovery of a stopped lane waits for the provider\'s retry time, or a fixed wait when none was given, and counts its tries the same way', () => {
@@ -352,7 +400,7 @@ test('every automatic action is one plain line in the lane log, and shows in lan
 
 test('a recovery that throws is said so and still counts as a try; a watcher without the means only reports', async t => {
   const failing = await recovered(t, { rows: longAgo(), recover: async () => { throw new Error('private detail'); } });
-  assert.ok(failing.lines.some(line => / ERROR reason=recover$/.test(line)), failing.lines.join('\n'));
+  assert.ok(failing.lines.some(line => / ERROR reason=recover step=exception$/.test(line)), failing.lines.join('\n'));
   assert.equal(failing.lines.join('\n').includes('private detail'), false);
   assert.equal((await readRecovery(failing.f.state)).ok, false);
   assert.match(await listed(failing.f), /last automatic recovery: could not ask the lane to continue .*try 1 of 3\)$/);
@@ -429,16 +477,19 @@ test('an activation-only restore uses the remaining tries and asks the owner eve
 });
 
 // A lane started through `bridge start` with a fake OMP. `recover` is what the lane's watcher is given; `stops` lists the OMP processes it closed.
-async function started(t, { args = [], launch, continueWaitMs = 1000 } = {}) {
+async function started(t, { args = [], launch, continueWaitMs = 1000, restartWaitMs = 2000, closeMs = 0, credit } = {}) {
   const f = await lane(t, { running: false }), specs = [], errors = [], run = { recover: undefined, stops: [], endFirst: () => {}, releases: [] };
-  const deps = { ...quiet, stderr: text => errors.push(text), recoverPollMs: 10, restartWaitMs: 2000, continueWaitMs,
+  // A lane `pots lane new` started on the API credit: its line in the credit log, and the installed launcher.
+  if (credit) await fs.writeFile(path.join(f.dir, 'install', 'credit-log.txt'), `2026-12-20 10:00 lane-a | ${credit}\n`);
+  const deps = { ...quiet, stderr: text => errors.push(text), recoverPollMs: 10, restartWaitMs, continueWaitMs,
+    ...(credit ? { managed: path.join(f.dir, 'install', 'runtime', 'current'), refreshNode: undefined } : {}),
     lease: async () => ({ held: [], unknown: [] }),
     watch: async options => { run.recover = options.recover; return { status: 'running', setChildPid() {}, stop: async () => {} }; },
     launch: spec => {
       specs.push(spec);
       if (launch) return launch(spec, run);
       return new Promise(resolve => {
-        if (specs.length === 1) { run.endFirst = () => resolve(0); spec.onSpawn(4242, () => { run.stops.push(4242); resolve(1); return true; }); }
+        if (specs.length === 1) { run.endFirst = () => resolve(0); spec.onSpawn(4242, () => { run.stops.push(4242); resolve(1); return closeMs ? sleep(closeMs).then(() => true) : true; }); }
         else fs.writeFile(f.loaded.lockFile, JSON.stringify({ version: 1, pid: process.pid, sessionId: f.sessionId }))
           .then(() => {
             const close = () => { void fs.unlink(f.loaded.lockFile).then(() => resolve(1)); return true; };
@@ -446,7 +497,7 @@ async function started(t, { args = [], launch, continueWaitMs = 1000 } = {}) {
           });
       });
     } };
-  const finished = main(['start', f.state, '--confirm-offline', ...args], deps);
+  const finished = main(['start', f.state, '--confirm-offline', ...(credit ? ['--no-update'] : []), ...args], deps);
   while (!specs.length) await sleep(5);
   return { f, specs, errors, run, finished, end: () => { run.endFirst(); return finished; },
     release: async () => { while (!run.releases.length) await sleep(5); run.releases.at(-1)(); return finished; } };
@@ -483,7 +534,7 @@ test('a restore retries when only an old user turn, the activation and an assist
   const first = s.run.recover('restart'), id = await queuedContinue(s.f);
   await fs.appendFile(s.f.session, restored(Date.now()).map(row => JSON.stringify(row) + '\n').join(''));
   await appendMessage(s.f, 'assistant', planStepText(id, 0, 'continue'));
-  assert.deepEqual(await first, { ok: false });
+  assert.deepEqual(await first, { ok: false, step: 'not_confirmed' });
   assert.equal(await s.f.loaded.store.cancelled(id), true);
   const second = s.run.recover('restart'), newId = await queuedContinue(s.f, id);
   await appendMessage(s.f, 'user', [{ type: 'text', text: planStepText(newId, 0, 'continue') }]);
@@ -492,11 +543,81 @@ test('a restore retries when only an old user turn, the activation and an assist
   assert.equal(await s.release(), 0);
 });
 
+test('a restart counts as recovered when the lane answers again, also when a waiting task kept "continue" out or its own turn held it back', async t => {
+  const answer = (s, stopReason) => fs.appendFile(s.f.session, JSON.stringify(reply(Date.now(), stopReason)) + '\n');
+  const waiting = async () => {
+    const s = await started(t), id = crypto.randomUUID();
+    await s.f.loaded.store.enqueue({ version: 1, id, sessionId: s.f.sessionId, expiresAt: Date.now() + HOUR, steps: [{ prompt: 'work', continueAfterEnd: false }] });
+    const recovery = s.run.recover('restart');
+    while (!s.run.releases.length) await sleep(5);
+    return { s, id, recovery };
+  };
+  const back = await waiting();
+  await answer(back.s);
+  assert.deepEqual(await back.recovery, { ok: true });
+  assert.deepEqual(await back.s.f.loaded.store.ids(), [back.id], 'no "continue" on top of the waiting task');
+  assert.equal(await back.s.release(), 0);
+  const silent = await waiting();
+  await answer(silent.s, 'aborted');
+  assert.deepEqual(await silent.recovery, { ok: false, step: 'not_ready' });
+  assert.equal(await silent.s.release(), 0);
+  const own = await started(t, { continueWaitMs: 350 });
+  const recovery = own.run.recover('restart'), queued = await queuedContinue(own.f);
+  await answer(own);
+  assert.deepEqual(await recovery, { ok: true });
+  assert.equal(await own.f.loaded.store.cancelled(queued), true, 'the unused "continue" is withdrawn');
+  assert.equal(await own.release(), 0);
+});
+
+test('automatic recovery restores a lane that runs on the API credit on the normal login; any other lane keeps its environment', async t => {
+  const saved = { p: process.env.OMP_PROFILE, k: process.env.ANTHROPIC_API_KEY };
+  process.env.OMP_PROFILE = 'api'; process.env.ANTHROPIC_API_KEY = 'shell-value';
+  t.after(() => { for (const [name, value] of [['OMP_PROFILE', saved.p], ['ANTHROPIC_API_KEY', saved.k]]) if (value === undefined) delete process.env[name]; else process.env[name] = value; });
+  for (const [credit, kept] of [['credit available', false], ['plan login (restored)', true]]) {
+    const s = await started(t, { credit }), recovery = s.run.recover('restart'), id = await queuedContinue(s.f);
+    await appendMessage(s.f, 'user', planStepText(id, 0, 'continue'));
+    assert.deepEqual(await recovery, { ok: true });
+    assert.equal(s.specs[0].env.ANTHROPIC_API_KEY, 'shell-value', 'the lane itself was started on it');
+    assert.equal('ANTHROPIC_API_KEY' in s.specs[1].env, kept, credit);
+    assert.equal('OMP_PROFILE' in s.specs[1].env, kept, credit);
+    const log = await fs.readFile(path.join(s.f.dir, 'install', 'credit-log.txt'), 'utf8');
+    assert.equal(/lane-a \| plan login \(restored\)\n.*plan login/s.test(log), false);
+    assert.match(log, /lane-a \| plan login \(restored\)/);
+    assert.equal(await s.release(), 0);
+  }
+});
+
+test('a try held back by a hold that never ends is given back only three times, then the owner is told', () => {
+  const m = createWatchMachine({ idleMs: 10000 }), step = stepper(m, { signal: busySignal, tail: { kind: 'wait', at: T0 } }), said = [];
+  for (let i = 0; i < 8; i++) {
+    const lines = step(T0 + NO_REPLY_MS + i * 10 * MINUTE);
+    if (lines.some(line => line.startsWith('RECOVER'))) refundRecovery(m);
+    said.push(...lines);
+  }
+  assert.deepEqual(said, ['NOTRESPONDING', 'RECOVER1', 'RECOVER1', 'RECOVER1', 'RECOVER1', 'RECOVER2', 'RECOVER3', 'OWNERNEEDED3']);
+});
+
+test('one of several tools started together ending does not say not responding again', () => {
+  const step = stepper(createWatchMachine({ idleMs: 10000 }), { signal: busySignal, tail: { kind: 'tool', at: T0 }, workGraceMs: 30 * MINUTE, canAct: false });
+  assert.deepEqual(step(T0 + 30 * MINUTE), ['NOTRESPONDING']);
+  assert.deepEqual(step(T0 + 31 * MINUTE, { tail: { kind: 'tool', at: T0 + 2 } }), []);
+  assert.deepEqual(step(T0 + 75 * MINUTE, { tail: { kind: 'tool', at: T0 + 40 * MINUTE } }), ['NOTRESPONDING'], 'another tool call is another stall');
+});
+
+test('a lane whose close takes longer than the restart wait, as on a busy PC, is still restored', async t => {
+  const s = await started(t, { restartWaitMs: 800, closeMs: 1200 });
+  const recovery = s.run.recover('restart'), id = await queuedContinue(s.f);
+  await appendMessage(s.f, 'user', planStepText(id, 0, 'continue'));
+  assert.deepEqual(await recovery, { ok: true });
+  assert.equal(s.specs.length, 2);
+  assert.equal(await s.release(), 0);
+});
+
 test('no restore or continue is started if the closed lane still has tools running', async t => {
   const s = await started(t, { launch: spec => new Promise(resolve => {
     spec.onSpawn(4242, async () => { resolve(1); await sleep(20); return false; });
   }) });
-  assert.deepEqual(await s.run.recover('restart'), { ok: false });
+  assert.deepEqual(await s.run.recover('restart'), { ok: false, step: 'close' });
   assert.equal(await s.finished, 1);
   assert.equal(s.specs.length, 1);
   assert.match(s.errors.join('\n'), /Could not confirm that the lane and its tools closed/);
@@ -508,7 +629,7 @@ test('an OMP that ends by itself or that the owner closed is never restored, and
   assert.equal(await s.finished, 0);
   assert.equal(s.specs.length, 1); assert.deepEqual(s.run.stops, []);
   assert.doesNotMatch(s.errors.join('\n'), /Restoring it now/);
-  assert.deepEqual(await s.run.recover('restart'), { ok: false });
+  assert.deepEqual(await s.run.recover('restart'), { ok: false, step: 'no_child' });
   assert.deepEqual(s.run.stops, []);
 });
 
@@ -521,12 +642,12 @@ test('a lane started where no credential file exists still has automatic recover
 
 test('a "continue" is queued only for a running lane with nothing queued or running', async t => {
   const s = await started(t);
-  assert.deepEqual(await s.run.recover('continue'), { ok: false }, 'the lane is not running');
+  assert.deepEqual(await s.run.recover('continue'), { ok: false, step: 'not_running' }, 'the lane is not running');
   assert.deepEqual(await s.f.loaded.store.ids(), []);
   await fs.writeFile(s.f.loaded.lockFile, JSON.stringify({ version: 1, pid: process.pid }));
   const id = crypto.randomUUID();
   await s.f.loaded.store.enqueue({ version: 1, id, sessionId: s.f.sessionId, expiresAt: Date.now() + HOUR, steps: [{ prompt: 'work', continueAfterEnd: false }] });
-  assert.deepEqual(await s.run.recover('continue'), { ok: false }, 'a plan is already waiting');
+  assert.deepEqual(await s.run.recover('continue'), { ok: false, step: 'queued_task' }, 'a plan is already waiting');
   assert.deepEqual(await s.f.loaded.store.ids(), [id]);
   const free = await started(t);
   await fs.writeFile(free.f.loaded.lockFile, JSON.stringify({ version: 1, pid: process.pid }));

@@ -11,6 +11,10 @@ export const CREDIT_PROFILE = 'api';
 // The words of an empty-credit answer. One constant, so a watcher can use the same one.
 export const CREDIT_EMPTY = /credit balance|balance is too low|billing/i;
 
+// The cheapest Anthropic chat model in the rows of `omp models --json`, for the one tiny credit request; '' when none is usable. Setup and lane start pick by the same rule.
+export const cheapestAnthropic = rows => rows.filter(row => row?.provider === 'anthropic' && row.kind === 'chat' && typeof row.id === 'string' && /^[A-Za-z0-9._-]{1,100}$/.test(row.id) && Number.isFinite(row.cost?.input))
+  .sort((a, b) => a.cost.input - b.cost.input)[0]?.id ?? '';
+
 // PowerShell that loads the store and reads the key into $k. The two arguments say what to do when the store cannot be opened and when no key is saved.
 export const keyScript = (noVault, noKey) => `try{[void][Windows.Security.Credentials.PasswordVault,Windows.Security.Credentials,ContentType=WindowsRuntime];$v=[Windows.Security.Credentials.PasswordVault]::new()}catch{${noVault}};` +
   `try{$c=$v.Retrieve('${CREDIT_RESOURCE}','${CREDIT_USER}');$c.RetrievePassword();$k=$c.Password}catch{${noKey}};`;
@@ -43,9 +47,11 @@ const LOG_LINE = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2} (\S+) \| (.*?)\s*$/;
 export const creditLogFile = root => path.join(root, 'credit-log.txt');
 const stamp = date => { const p = n => String(n).padStart(2, '0'); return `${date.getFullYear()}-${p(date.getMonth() + 1)}-${p(date.getDate())} ${p(date.getHours())}:${p(date.getMinutes())}`; };
 export const appendCreditLog = (root, lane, note, date = new Date()) => fs.appendFile(creditLogFile(root), `${stamp(date)} ${lane} | ${note}\n`, { mode: 0o600 }).then(() => true, () => false);
+// A line that begins so records a window that did not open: it says nothing about what the lane started on, so a restore looks past it.
+export const NOT_STARTED = 'not started';
 export async function lastCreditNote(root, lane) {
   const lines = (await fs.readFile(creditLogFile(root), 'utf8').catch(() => '')).split(/\r?\n/);
-  for (let i = lines.length - 1; i >= 0; i--) { const row = LOG_LINE.exec(lines[i]); if (row?.[1] === lane) return row[2]; }
+  for (let i = lines.length - 1; i >= 0; i--) { const row = LOG_LINE.exec(lines[i]); if (row?.[1] === lane && !row[2].startsWith(NOT_STARTED)) return row[2]; }
   return null;
 }
 
