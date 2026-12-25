@@ -63,7 +63,7 @@ runtime/current/versions/<version>/   read-only files plus release.json (digest 
 runtime/current/staging/              private temporary folders
 ```
 
-A version is written to a fresh `staging/<random>` folder, marked read-only and published with one rename. An existing version folder is never modified: it is reused only if it verifies with the same digest. Old versions are never deleted automatically. Code, the install pointer and bridge state (config, launch metadata, plans, receipts, control records) stay in separate folders. Updates never write bridge state.
+A version is written to a fresh `staging/<random>` folder, marked read-only and published with one rename. An existing version folder is never modified: it is reused only if it verifies with the same digest. The one exception: `pots install` replaces a copy of the new version that was never switched to and differs, as a failed install can leave. Old versions are never deleted automatically. Code, the install pointer and bridge state (config, launch metadata, plans, receipts, control records) stay in separate folders. Updates never write bridge state.
 
 Running OMP sessions load `versions/<version>/extension/bridge.ts` and keep those files until they exit. Because a version folder is never edited, an update can happen while sessions are open or plans are running, and the next start uses the new version.
 
@@ -133,7 +133,7 @@ Copies of what was replaced are kept in `<install folder>\backups\<timestamp>\`:
 Other rules:
 
 - Running the same version again changes no program file and makes no backup. Your other choices of that run (for example `--no-coordinator-wakeups`) are still applied.
-- The same version number with different files is refused with a plain message; a rebuild always gets a new version number, so `pots upgrade` can move an earlier test build to it.
+- The same version number with different files is refused with a plain message (a copy that was never switched to is replaced instead); a rebuild always gets a new version number, so `pots upgrade` can move an earlier test build to it.
 - Running `pots install` again keeps your earlier choices (coordinator clients, wake-ups, the resume watchdog). To change the wake-up choice, add `--no-coordinator-wakeups` (off) or `--coordinator-wakeups` (on again); both together are refused.
 - Every connected assistant can send or cancel work. If a later run uses `--clients` to pick a different assistant, the install's credential path (which only lets an adapter connect sessions saved later) moves with the directing assistant. Setup changes the earlier registration only if it is exactly what Setup wrote; otherwise it is kept as it is and listed in the summary with the one setting to remove.
 - If one assistant app cannot be connected (for example its settings file cannot be written), Setup still finishes: the new version is installed and the result names that app and the next step (close it, then run `pots install` again). The failed change in that app is undone, so nothing is left half done there.

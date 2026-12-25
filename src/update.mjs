@@ -646,13 +646,20 @@ export async function prepareManagedRuntime(target, { probe = startCheck, backup
     if (order === 0 && !sameContent(record, local)) fail(UPGRADE_ERRORS.sameVersion);
     return noop(order === 0 ? 'unchanged' : 'newer-kept', install);
   }
-  const staged = !await exists(dir(local.version));
+  let staged = !await exists(dir(local.version));
   await asError(async () => {
-    if (staged) await stageFiles(root, { version: local.version, digest: local.digest }, local.files, io);
-    else {
+    if (!staged) {
       let found; try { found = await verifyVersion(root, local.version); } catch (e) { if (e instanceof Halt) fail(UPGRADE_ERRORS.damaged); throw e; }
-      if (!sameContent(found, local)) fail(UPGRADE_ERRORS.sameVersion);
+      if (sameContent(found, local)) return;
+      // A different copy of this version that was never switched to is what a failed install leaves. A version the pointer names may be in use
+      // and stays. The old copy was just checked against its own record; it is moved out in one step, then deleted.
+      if (install.pointer.previous === local.version) fail(UPGRADE_ERRORS.sameVersion);
+      const aside = path.join(root, STAGING, crypto.randomUUID());
+      await io.rename(dir(local.version), aside);
+      await fs.rm(aside, { recursive: true, force: true }).catch(() => {});
+      staged = true;
     }
+    await stageFiles(root, { version: local.version, digest: local.digest }, local.files, io);
   });
   try { await probe(dir(local.version)); }
   catch (e) { if (staged) await removeVerifiedVersion(root, local); throw e; }

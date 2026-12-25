@@ -257,6 +257,27 @@ test('same version number with different files is refused with nothing changed; 
   assert.deepEqual(await snapshot(g.root), kept);
 });
 
+test('a different copy of the new version that was never switched to (a failed install leaves one) is replaced, not refused', async t => {
+  const f = await fixture(t);
+  await f.run();
+  const folder = path.join(f.managed, 'versions', VERSION), record = path.join(folder, 'release.json'), file = path.join(folder, 'src', 'zip.mjs');
+  const rows = await json(record), altered = Buffer.from('export const different = true;\n'), wanted = await fs.readFile(file);
+  for (const name of [file, record]) await fs.chmod(name, 0o666);
+  await fs.writeFile(file, altered); rows.files['src/zip.mjs'] = sha(altered);
+  await fs.writeFile(record, JSON.stringify(rows) + '\n');
+  await writeVersion(path.join(f.managed, 'versions', '0.0.1'), '0.0.1', await olderFiles('0.0.1'));
+  const point = previous => fs.writeFile(path.join(f.managed, 'current.json'), JSON.stringify({ version: 1, current: '0.0.1', previous }) + '\n');
+  // A version the pointer still names may be in use, so it is not replaced.
+  await point(VERSION);
+  await assert.rejects(f.run(), error => error.message === UPGRADE_ERRORS.sameVersion);
+  assert.deepEqual(await fs.readFile(file), altered);
+  await point(null);
+  await f.run();
+  assert.equal((await f.pointer()).current, VERSION);
+  assert.deepEqual(await fs.readFile(file), wanted);
+  assert.deepEqual(await fs.readdir(path.join(f.managed, 'staging')), []);
+});
+
 // Every failing step leaves the old version working and every owned file byte-identical.
 test('failure at each step switches nothing and leaves the old install exactly as it was', async t => {
   const stateSkip = rel => rel.includes('lane-watch');

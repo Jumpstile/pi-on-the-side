@@ -6,10 +6,11 @@ import os from 'node:os';
 import crypto from 'node:crypto';
 import { main, shownText } from '../src/cli.mjs';
 import { UNINSTALL_ERRORS, registerInstallation, uninstallNotes, uninstall, uninstallDefaults } from '../src/uninstall.mjs';
-import { CONNECTION_ERRORS, closeConnection, dropUnavailableConnections } from '../src/connections.mjs';
+import { CONNECTION_ERRORS, closeConnection, registerConnection, dropUnavailableConnections } from '../src/connections.mjs';
 import { WATCH_ERRORS } from '../src/lane-watch.mjs';
 import { MESSAGES as UPDATE_MESSAGES, RELEASE_FILES } from '../src/update.mjs';
 import { autoSetup, autoDefaults, resultMessage, resultDetails, syncSessions } from '../src/autosetup.mjs';
+import { setup } from '../src/setup.mjs';
 
 // A disposable fake home with the ChatGPT desktop app (a `.codex` folder) and two saved OMP sessions in two projects.
 async function fixture(t, { saved = 2 } = {}) {
@@ -250,4 +251,66 @@ test('a folder of an earlier install that cannot be read is explained, and what 
   assert.match(shownText(new Error('not a complete bridge setup folder')), /^Setup found a folder of an earlier install.*Run pots install again/s);
   const undone = Object.assign(new Error('private permission setup failed'), { left: ['One file is still changed.'] });
   assert.match(shownText(undone), /private permission setup failed\nSetup could not undo all of its changes: One file is still changed\. Close all OMP windows/);
+});
+
+// A lane added with `connect` (or by another program) keeps its state folder outside <install>\sessions.
+// Moves every lane of an install to a folder of its own, as if it had been connected from there; returns name -> folder.
+async function ownFolders(f, installed) {
+  const registry = installed.connectionsFolder, lanes = new Map();
+  for (const row of installed.sessions) {
+    const state = path.join(f.root, 'lanes', row.name, 'state'), { sessionFile } = JSON.parse(await fs.readFile(path.join(row.stateFolder, 'launch.json'), 'utf8'));
+    await fs.mkdir(path.dirname(state), { recursive: true });
+    await setup(sessionFile, state, { locate: f.deps.locate, detect: f.deps.detect });
+    await closeConnection(registry, row.name, { remember: false });
+    await registerConnection(registry, row.name, state);
+    for (const folder of [row.stateFolder, path.dirname(row.launcher)]) await fs.rm(folder, { recursive: true, force: true });
+    lanes.set(row.name, state);
+  }
+  return lanes;
+}
+
+test('a lane in its own folder that is incomplete or gone is reported, and nothing is written there', async t => {
+  const f = await fixture(t, { saved: 3 }), lanes = await ownFolders(f, await install(f));
+  const [[incomplete, broken], [gone, missing]] = [...lanes];
+  await fs.rm(path.join(broken, 'config.json'));
+  await fs.rm(missing, { recursive: true });
+  const left = await fs.readdir(broken, { recursive: true });
+  const again = await install(f);
+  assert.equal(again.skipped.length, 2);
+  assert.deepEqual(again.sessions.map(row => row.name), [...lanes.keys()].filter(name => name !== incomplete && name !== gone));
+  assert.deepEqual(await fs.readdir(broken, { recursive: true }), left);
+  await assert.rejects(fs.stat(missing), { code: 'ENOENT' });
+});
+
+test('an install over lanes that have their own state folders keeps them and skips none', async t => {
+  const f = await fixture(t), first = await install(f), registry = first.connectionsFolder, lanes = await ownFolders(f, first);
+  const listed = await fs.readFile(path.join(registry, 'connections.json'), 'utf8');
+  const again = await install(f);
+  assert.deepEqual(again.skipped, []);
+  assert.deepEqual(Object.fromEntries(again.sessions.map(row => [row.name, row.stateFolder])), Object.fromEntries(lanes));
+  assert.equal(await fs.readFile(path.join(registry, 'connections.json'), 'utf8'), listed, 'the list is not changed');
+  assert.equal(again.cleanup?.verified ?? true, true);
+  for (const row of again.sessions) await assert.rejects(fs.stat(path.join(again.installRoot, 'sessions', row.sessionId)), { code: 'ENOENT' });
+  // A choice made on this run reaches the lane's own folder, and naming one session works too.
+  const [name, state] = [...lanes][0], { sessionFile } = JSON.parse(await fs.readFile(path.join(state, 'launch.json'), 'utf8'));
+  const single = await autoSetup({ session: sessionFile, coordinatorWakeups: false }, { ...autoDefaults, ...f.deps });
+  assert.deepEqual(single.sessions.map(row => [row.name, row.stateFolder]), [[name, state]]);
+  assert.equal(JSON.parse(await fs.readFile(path.join(state, 'config.json'), 'utf8')).coordinatorWakeups, false);
+  // A closed lane's name can be given to another lane; the launcher Setup made for the old one must not get the new one skipped.
+  const [, [other, otherState]] = [...lanes];
+  await closeConnection(registry, other);
+  const renamed = path.join(f.root, 'lanes', 'reused', 'state'), saved = path.join(f.root, 'agent', 'sessions', 'reused.jsonl');
+  await fs.writeFile(saved, JSON.stringify({ type: 'session', version: 3, id: crypto.randomUUID(), cwd: f.projects[0] }) + '\n');
+  await fs.mkdir(path.dirname(renamed), { recursive: true });
+  await setup(saved, renamed, { locate: f.deps.locate, detect: f.deps.detect });
+  await registerConnection(registry, other, renamed);
+  const reused = await install(f);
+  assert.deepEqual(reused.skipped, []);
+  assert.equal(JSON.parse(await fs.readFile(path.join(reused.installRoot, 'launchers', other, 'launch-settings.json'), 'utf8')).state, renamed);
+  await fs.stat(otherState);
+  const removed = await uninstall(again.installRoot, { confirmOffline: true, settings: 'remove' }, { ...uninstallDefaults, platform: 'win32', registry: f.deps.registry, permissions: f.deps.permissions,
+    processes: async () => [], tasks: undefined, audit: undefined, progress: undefined, integration: { file: path.join(f.root, 'none.json'), read: async () => null },
+    recover: async root => { const box = root + '.box', to = path.join(box, 'installation'); await fs.mkdir(box); await fs.rename(root, to); return to; } });
+  assert.equal(removed.status, 'uninstalled', JSON.stringify(removed));
+  await fs.stat(state); // the lane's own folder is not part of the install and stays
 });

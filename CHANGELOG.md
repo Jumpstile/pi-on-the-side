@@ -16,6 +16,7 @@
 - Fixed: a full lane list that `pots install` had just filled no longer refuses a new lane. Lanes nobody has used yet make room at once, and a lane with queued or unfinished work is never taken off the list.
 - Fixed: `pots install` run from the installed copy could remove the program folder it was running from while repairing it, so `pots` stopped working. It now rebuilds it, and puts it back if the rebuild fails.
 - Fixed: on Windows, two wake-up watchdogs that started at the same instant after a crash could both give up, so wake-ups stayed off until the next start.
+- Fixed: `pots install` and upgrades keep a lane that has its own state folder (one added with `connect`) as it is. 1.0.22 reported such a lane as a skipped project.
 - Changed: `pots install` no longer counts saved sessions in temporary folders (Temp) or package caches (such as `npm-cache`) as projects. Lanes already on the list and sessions you name with `--session` are not affected.
 - Changed: `pots install`, `pots uninstall` and the one-line installer print short progress lines while they work. From `pots`, these go to the error stream and only when a person is at the window.
 - Fixed: `pots uninstall` no longer says it removed entries from your assistants' settings when it removed none.

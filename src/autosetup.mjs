@@ -417,13 +417,14 @@ async function rememberWakeups(root, permissions, choice, openKept) {
 // Creates the launcher of a new lane. For an existing one that was written by an older Setup (same state folder,
 // runtime inside this install) it returns a `rewrite` that backs the two files up and replaces them; anything
 // else stops the setup unchanged. `undo` puts the old bytes back only if the new ones are still there.
-async function planLauncher(folder, settings, script, root, state) {
+async function planLauncher(folder, settings, script, root, state, listed) {
   const settingsFile = path.join(folder, 'launch-settings.json'), scriptFile = path.join(folder, 'Start-OMP.ps1');
   const present = await exists(folder);
   if (present) await plain(folder, true);
-  // The shape Setup writes for launch-settings.json: its own three paths, for this state folder, with the program inside this install.
+  // The shape Setup writes for launch-settings.json: its own three paths, for this state folder, with the program inside this install. The
+  // launcher named after a lane on the list (`listed`) may still point to the folder of an earlier lane of that name: it follows the lane.
   const ours = current => Boolean(current) && typeof current === 'object' && !Array.isArray(current) && Object.keys(current).sort().join() === 'cli,node,state' &&
-    Object.values(current).every(value => typeof value === 'string') && same(current.state, state) && inside(current.cli, root);
+    Object.values(current).every(value => typeof value === 'string') && (listed || same(current.state, state)) && inside(current.cli, root);
   // A folder without both files is what a cut-off earlier run left behind (nothing, or only the first of the two files): it is filled in like a new one.
   if (!present || !(await exists(settingsFile) && await exists(scriptFile))) {
     // A lone file is removed only when it is provably Setup's own: a script someone edited, or a settings file of another shape, is never deleted unread.
@@ -556,13 +557,17 @@ const projectName = cwd => { const generated = path.basename(cwd).toLowerCase().
 // session keeps the choices it already has; a new one gets `options` or the defaults. `undo` collects the steps that put
 // a changed config back if a later step fails.
 async function bindSession({ root, credentialFile, connectionsFolder, executable, detect, options = {}, names, node, cli, undo }, selected) {
-  const state = path.join(root, 'sessions', selected.sessionId), stateConfig = path.join(state, 'config.json');
-  // A project folder this run creates stays complete if a later step fails (retry reuses it); only an existing one's config is put back.
-  await discardUnstarted(state);
-  if (await exists(state)) await restoreConfig(state, selected);
-  const configFiles = trackFiles(); if (await exists(state)) await configFiles.before([stateConfig]);
-  const bind = await exists(state) ? await loadSetup(state) : null, existing = bind?.settings ?? null;
   const registry = await exists(path.join(connectionsFolder, 'connections.json')) ? await readConnections(connectionsFolder) : { connections: [] };
+  // A lane already on the list keeps its own folder, wherever it was added from (`connect` takes any folder).
+  const prior = registry.connections.find(row => row.binding.sessionId === selected.sessionId);
+  const made = path.join(root, 'sessions', selected.sessionId), state = prior?.root ?? made, stateConfig = path.join(state, 'config.json');
+  // Setup cleans up, repairs and creates only its own folders in the install; a lane's folder elsewhere must be there and complete as it is.
+  const ownFolder = same(state, made);
+  // A project folder this run creates stays complete if a later step fails (retry reuses it); only an existing one's config is put back.
+  if (ownFolder) await discardUnstarted(state);
+  if (ownFolder && await exists(state)) await restoreConfig(state, selected);
+  const configFiles = trackFiles(); if (await exists(state)) await configFiles.before([stateConfig]);
+  const bind = !ownFolder || await exists(state) ? await loadSetup(state) : null, existing = bind?.settings ?? null;
   // A session that is new to this install follows the choices the install already has (for example --no-coordinator-wakeups or --clients), not a fresh default.
   let sibling = null;
   for (const row of registry.connections) { try { sibling = (await loadSetup(row.root)).settings; break; } catch { /* a dead connection is skipped */ } }
@@ -574,14 +579,13 @@ async function bindSession({ root, credentialFile, connectionsFolder, executable
   try { bound = await setup(selected.file, state, { locate: async () => bind?.launch.executable ?? executable, detect, coordinatorWakeups: chosenWakeups, clients: chosenClients, keepWhenOpen: true }); } finally { await configFiles.after(); }
   if (bound.sessionId !== selected.sessionId || !same(bound.cwd, selected.cwd) || !same(bound.sessionFile, selected.file)) fail('automatic setup records differ; inspect locally');
   const loaded = await loadSetup(state), controller = await acquireController(new Store(loaded.settings), credentialFile);
-  const prior = registry.connections.find(row => row.binding.sessionId === selected.sessionId);
   const kept = names?.[selected.sessionId];
   const name = options.name || prior?.name || (NAME.test(kept ?? '') && !registry.connections.some(row => row.name === kept) ? kept : `${projectName(selected.cwd)}-${hash(selected.sessionId).slice(0, 8)}`);
-  if (prior) { if (prior.name !== name || !same(prior.root, state)) fail('existing connection differs; no binding replaced'); await loadConnection(prior); }
+  if (prior) { if (prior.name !== name) fail('existing connection differs; no binding replaced'); await loadConnection(prior); }
   const added = prior ? undefined : await registerConnection(connectionsFolder, name, state);
   const launcherFolder = path.join(root, 'launchers', name), launchSettings = { node, cli, state };
   let launcherPlan;
-  try { launcherPlan = await planLauncher(launcherFolder, launchSettings, LAUNCH_SCRIPT, root, state); }
+  try { launcherPlan = await planLauncher(launcherFolder, launchSettings, LAUNCH_SCRIPT, root, state, Boolean(prior)); }
   // A lane whose launcher cannot be planned must not stay on the list as a row nobody can start: take only its row off again.
   catch (e) { if (added) await closeConnection(connectionsFolder, name, { remember: false }).catch(() => {}); throw e; }
   const quote = value => "'" + value.replaceAll("'", "''") + "'";
