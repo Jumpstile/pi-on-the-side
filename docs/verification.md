@@ -44,10 +44,16 @@ Throwaway profiles on a real PC: real OMP 19.8.14 and the real Windows process l
 - With a 60-minute wait, two lanes with only an idle Python helper closed. That build was made before the last changes to the Python check.
 - Upgrades from 1.0.24 and from 1.0.25 with a lane open and auto-close on at 15 minutes: one lane was closed by the option and one by hand; after `pots lane auto-close off`, a restore and a rollback, the older version's uninstall left only the saved settings.
 
+## Seen after the release, on 2026-12-26
+
+- Closing finished lanes, once, on one PC, with a real model and a real Windows window: with auto-close on at 15 minutes the lane was closed by itself and listed as closed, no lane program was left running, and `pots lane restore` brought it back.
+- One live Anthropic API request with an empty credit, sent by a separate script and not by `pots`, got HTTP 400 `invalid_request_error` with the message "Your credit balance is too low to access the Anthropic API. Please go to Plans & Billing to upgrade or purchase credits." The request and error-reading part of the credit check was also run once, by hand, in Windows PowerShell 5.1 against a stand-in server on the same PC that answered HTTP 400 with this message, and the message matched the words Pi on the Side reads as an empty credit. No automated test repeats that run.
+
 ## Not checked
 
-- This version with a real model or account.
-- Closing finished lanes with a real assistant app or a real Windows window, and after a lane has worked for hours.
+- This version with a real model or account, apart from the closing run above.
+- Closing finished lanes with a real assistant app, and after a lane has worked for hours.
+- The credit check of `pots` against a real empty account.
 - A running lane taking up a later watcher: covered by an automated test only, as no later version exists.
 - This version on an everyday install with real sessions.
 - That a wake-up started with a hidden window shows no window: a throwaway comparison of hidden and shown starts could not tell them apart, so the code only asks Windows to hide it.
