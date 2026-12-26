@@ -8,7 +8,7 @@ import { main } from '../src/cli.mjs';
 const FIXTURE_HOST = 'omp/1.2.3';
 import { writeJson } from '../src/control.mjs';
 import { WATCH_DEFAULTS, WATCH_FILES, WATCH_LIMITS, createLaneWatch, createWatchMachine, ensureWatchSettings, formatWatchLine, groupResultFiles,
-  ompLogSignal, parseWatchLine, readNewWatchLines, readWatchSettings, readWatchState, readWatchStates, startLaneWatch,
+  ompLogSignal, parseWatchLine, readNewWatchLines, readWatchSettings, readWatchState, readWatchStates, followUpgrades, startLaneWatch,
   stepWatchMachine, validateWatchSettings } from '../src/lane-watch.mjs';
 
 const T0 = 1800000000000;
@@ -859,4 +859,22 @@ test('coordinator reader: an advisor-change line that was cut short is shown wit
   assert.ok(first.lines[0].endsWith('ADVISOR act=changed from=a:one') && first.lines[1].endsWith('ADVISOR act=changed to=b:two'), 'a cut line is shown as written');
   assert.ok(first.lines[2].endsWith(' - the advisor that answered changed from a/one to b/two because the first one reached its usage limit'));
   assert.deepEqual((await readNewWatchLines([{ name: 'alpha', loaded: f.loaded }], { alive: () => true })).lines, [], 'each line comes once, none is skipped');
+});
+
+test('a running lane takes up the watcher of a newer installed version without stopping or losing anything', async t => {
+  const base = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'pots-follow-')));
+  t.after(() => fs.rm(base, { recursive: true, force: true }));
+  await fs.writeFile(path.join(base, 'current.json'), JSON.stringify({ version: 1, current: '1.0.0', previous: null }));
+  const calls = [], made = name => ({ status: 'running', setChildPid: pid => calls.push(`${name} pid ${pid}`),
+    handover: async () => calls.push(`${name} handover`), stop: async () => calls.push(`${name} stop`) });
+  const followed = followUpgrades(made('old'), { managed: base, version: '1.0.0', options: {}, every: 3600000,
+    load: async version => ({ startLaneWatch: async () => { calls.push('start ' + version); return made('new'); } }) });
+  followed.setChildPid(41);
+  await followed.check();
+  assert.deepEqual(calls, ['old pid 41'], 'nothing happens while the same version is current');
+  await fs.writeFile(path.join(base, 'current.json'), JSON.stringify({ version: 1, current: '1.1.0', previous: '1.0.0' }));
+  await followed.check();
+  await followed.check();
+  await followed.stop({ exitCode: 0 });
+  assert.deepEqual(calls, ['old pid 41', 'old handover', 'start 1.1.0', 'new pid 41', 'new stop']);
 });

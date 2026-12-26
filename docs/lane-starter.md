@@ -44,7 +44,7 @@ Words used on this page:
        Watch it with: pots lane state docs-fix
 
 5. Watch it: `pots lane state docs-fix`. When the lane is finished, the line says `idle` and the advisor part says `all notes answered`, `no note after the finish`, or how many notes are still open. [Reading the state line](#reading-the-state-line) explains every part.
-6. Read the report the lane wrote, then close the window when you are done. The lane's folder stays; delete it yourself when you no longer need it.
+6. Read the report the lane wrote, then close the window when you are done. If you turned on `pots lane auto-close`, a finished lane is closed for you after the wait; see [Closing finished lanes by itself](operations.md#closing-finished-lanes-by-itself). The lane's folder stays; delete it yourself when you no longer need it.
 
 Next time you only need `pots lane new <name> --task <file>`.
 
@@ -90,7 +90,7 @@ The lane watcher writes one `ADVISOR` line when it acts, in [the watcher log](la
 | `ADVISOR act=sent n=1 max=2 notes=1` | asked the lane to answer 1 advisor note(s) that came after it finished (follow-up 1 of 2) |
 | `ADVISOR act=limit n=2 max=2 notes=1` | the advisor added notes after the last follow-up; no more follow-ups are sent for this task (see pots lane state) |
 | `ADVISOR act=quiet n=0 max=2 notes=0` | the lane finished and no advisor note came within 3 minutes |
-| `ADVISOR act=failed n=1 max=2 notes=1` | a follow-up for advisor notes was not confirmed as delivered to the lane; it still counts |
+| `ADVISOR act=failed n=1 max=2 notes=1` | a follow-up for advisor notes could not be delivered to the lane |
 
 A lane that is recovering by itself (see [Recovery by itself](lane-watch.md#recovery-by-itself)) is never sent a follow-up at the same time.
 
@@ -290,7 +290,7 @@ Each entry has what you see, why, and what to do.
 
 - **What you see:** `There is already a lane called docs-fix. Next: pick another name, or take the old one off the list with pots lane close docs-fix.`
 - **Why:** the name is on your lane list, or it is a closed lane you can still bring back with `pots lane restore`.
-- **What to do:** use another name, or run `pots lane close docs-fix` and, if the old one was closed earlier, remember that `pots lane restore docs-fix` would bring it back. The old lane's folder is never touched.
+- **What to do:** use another name. Closing the old lane does not free its name, because it can still be brought back with `pots lane restore docs-fix`. The old lane's folder is never touched.
 
 ### No lanes folder is set
 
@@ -380,8 +380,8 @@ If OMP did save a session but it was not used, the message starts with `The lane
 
 ### The source folder holds a folder named ROMS
 
-- **What you see:** `The folder <source folder> holds a folder named ROMS, and Pi on the Side never copies one, so no lane was started. Next: pick a --source that has no folder named ROMS in it.` It ends with `Nothing was left behind.`
-- **Why:** a folder named `ROMS` (any capital letters) is somewhere inside the `--source` folder (a plain file with that name is copied, and a link is never followed). `--dry-run` does not copy, so only the real start finds it. Pi on the Side stops at it before going in, and removes the partial copy.
+- **What you see:** `The folder <source folder> holds a folder named ROMS, and Pi on the Side never copies one, so no lane was started. Next: pick a --source that has no folder named ROMS in it.` It ends with `Nothing was left behind.`, or, when some files were already copied, with `Left behind:` and the staging folder.
+- **Why:** a folder named `ROMS` (any capital letters) is somewhere inside the `--source` folder (a plain file with that name is copied, and a link is never followed). `--dry-run` does not copy, so only the real start finds it. Pi on the Side stops at it before going in. A partial copy stays in its private staging folder.
 - **What to do:** point `--source` at a folder that does not contain one.
 
 ### The lanes folder is inside the install folder, is not a full path, or does not exist
@@ -398,7 +398,7 @@ If OMP did save a session but it was not used, the message starts with `The lane
 
 ### The folder <source> is too big to copy for a lane
 
-- **What you see:** `The folder <source folder> is too big to copy for a lane (more than 50,000 files or 20 GB). No lane was started. Left behind: the private staging folder with the partial copy, which is safe for you to look at and delete yourself.`
+- **What you see:** `The folder <source folder> is too big to copy for a lane (more than 50,000 files or 20 GB). No lane was started. Left behind: the private staging folder <folder> (Pi on the Side made it for the copy; it is safe for you to look at and delete yourself). Pi on the Side did not remove it. To start again, use another lane name.`
 - **Why:** a lane's starting copy is limited to 50,000 files or 20 GB.
 - **What to do:** copy a smaller folder, or start without `--source` and let the task say where the project is.
 
@@ -440,7 +440,7 @@ The help does not say whether a saved login or an API key wins when both are in 
 
 What Pi on the Side does with your environment:
 
-- `pots lane new` and `pots lane restore` open the lane's window with the environment of the terminal where you ran them. In both cases only Pi on the Side's own controller secret is left out. The one exception is credit-first (see [Use your API credit first](#use-your-api-credit-first-windows)): a lane that falls back to your normal login, and a restore of a lane that was started on the credit, are also started without `ANTHROPIC_API_KEY` and `OMP_PROFILE`, even if your terminal had them. With credit-first off, or with `--no-credit-first`, they are kept. So set the key in that terminal first, then start the lane:
+- `pots lane new` and `pots lane restore` give the lane the environment of the terminal where you ran them. In both cases only Pi on the Side's own controller secret is left out. The one exception is credit-first (see [Use your API credit first](#use-your-api-credit-first-windows)): a lane that falls back to your normal login, and a restore of a lane that was started on the credit, are also started without `ANTHROPIC_API_KEY` and `OMP_PROFILE`, even if your terminal had them. With credit-first off, or with `--no-credit-first`, they are kept. So set the key in that terminal first, then start the lane:
 
 ```powershell
 $env:ANTHROPIC_API_KEY = '<your key>'

@@ -4,7 +4,7 @@ What was checked for this version and what was not. Older run records were remov
 
 ## Checked by the automated tests (disposable folders and fake scheduled tasks; no real install, registry, GitHub or network)
 
-- A full run on Windows on 2026-12-25 (Node 26.15.1), on the final program code of this version, of every file in `test/` (62 files, one process per file): 1379 tests, 1379 passed, 0 failed, 0 skipped, in a throwaway profile folder. `npm run check` (syntax check of every Node runtime file; the TypeScript adapter `extension/bridge.ts` is not covered by it and is exercised by the adapter tests instead, which need a Node that strips types) passed. Node 22.0 and 22.1 themselves were not run. Two earlier runs that day each had one failure. One was Windows answering `UNKNOWN` to a path lookup on a test's own temporary folder, on a PC at full processor load; it did not happen again in 2 reruns of that file or in this run. The other was real (two wake-up watchdogs starting at once on a leftover lock could both give up, about 1 to 3 in 100 forced rounds); after the fix, 3000 forced rounds gave none.
+- A full run on Windows on 2026-12-26 (Node 26.15.1), on the final program code of this version, of every file in `test/` (62 test files, one process per file): 1408 tests, 1408 passed, 0 failed, 0 skipped, in a throwaway profile folder that held no `.omp`, `.claude` or `.codex` afterwards. `npm run check` passed.
 - The install and upgrade path, the `pots` commands, uninstall (keeping or removing your settings, ownership checks, locks, scheduled task), the Claude Code, Claude Desktop and Codex registrations, the lane watcher, the wake-up watchdog (quota, dedupe, event list, lock takeover), the self-test, the MCP adapter and the update bundle.
 
 ## Checked once on a real Windows PC (throwaway scheduled tasks, removed afterwards)
@@ -16,7 +16,7 @@ What was checked for this version and what was not. Older run records were remov
 - Closing the window of a throwaway Node program (its own console window, closed with the window's own close message) runs the program's SIGHUP handler, so the install's stop handler is reached when its window is closed. Windows ends the program a few seconds later.
 - `scripts/install.ps1` run as a file exits with code 1 when it did not install; pasted into a window (`iex`) it leaves the window open.
 
-- Automatic recovery and a busy tool, on 2026-12-24 on a busy real PC: throwaway Node programs stood in for the lane and its tool, with the real Windows process list, the real watcher and the real close; only the watcher's clock was moved by hand. While the tool used CPU the lane was reported and not restarted for 45 watched minutes (four runs with the 30-second limit); it was restarted six to nine watched minutes after the tool went quiet, and the real close succeeded in the two runs that tried it. With the old 5-second limit 25 and 50 of 50 process lists timed out (two runs); with 30 seconds 1, 4, 0 and 0 of 50 did. A live OMP lane was not restarted with this build.
+- Automatic recovery and a busy tool, on 2026-12-24 on a busy real PC: throwaway Node programs stood in for the lane and its tool, with the real Windows process list, the real watcher and the real close; only the watcher's clock was moved by hand. While the tool used CPU the lane was reported and not restarted for 45 watched minutes (four runs with the 30-second limit); it was restarted six to nine watched minutes after the tool went quiet, and the real close succeeded in the two runs that tried it. With the old 5-second limit 25 and 50 of 50 process lists timed out (two runs); with 30 seconds 1, 4, 0 and 0 of 50 did. A live OMP lane was not restarted with this build. That run was made before a lane with an unfinished tool call was left alone altogether: this version does not restart such a lane after its tool goes quiet either.
 
 ## Installs and uninstalls run for this version
 
@@ -27,16 +27,35 @@ What was checked for this version and what was not. Older run records were remov
 - On a PC with real sessions, not a sandbox, on 2026-12-23: the first uninstall of an earlier build of this release refused because of launcher files it did not list. That was fixed, and the retry uninstalled. The install folder, the `pots` command, the Installed apps entry and the recovery files were gone, no bridge entries were left in the Claude or Codex settings, and the saved settings were kept, as chosen. The run was not interactive, so uninstall could not ask about two things: a backup copy of OMP's `WATCHDOG.yml` that Pi on the Side had made stayed, and there was no offer to put the removed advisor line back. Both stay by design when nobody is asked (see [Operations](operations.md#uninstall)).
 - On the same PC, the reinstall then worked: it connected Claude Code, Claude Desktop and Codex, used the saved settings, and `pots doctor` reported OK on every line. That build did not yet have the progress lines, the message wording changes or the full-lane-list fix. After it, all 64 lane places were in use and a new lane was refused. The full-lane-list fix is for this; it has passed its tests but has not been tried on a real install.
 
+## Run on 2026-12-25 with this version's code, in a throwaway profile on a real PC
+
+Real files, real OMP 19.8.14, real Windows process list and Installed-apps registry; no assistant program, no network and no model call. Older builds were copies of the installed 1.0.22 and 1.0.24 and of the 1.0.25 source.
+
+- Upgrades 1.0.22 to 1.0.24 to 1.0.25 to this version, rollback to 1.0.25 and upgrade again, all while one OMP lane started on 1.0.22 stayed open. Separately, 1.0.24 straight to this version with a lane open.
+- An upgrade and a first install made to fail at a late step (the `pots` command could not be written): nothing new was left, apart from the running lane's own logs.
+- A later install removed a never-used lane folder that nothing named.
+- Uninstall was refused while a lane or an assistant connection ran. With `--keep-settings`, and with `--remove-settings` after the lane stopped, it removed the install and its Installed-apps entry; after removing everything no file was left in the throwaway profile or in the lane's own state folder.
+
+## Run on 2026-12-25 and 2026-12-26: closing finished lanes, and upgrades with it on
+
+Throwaway profiles on a real PC: real OMP 19.8.14 and the real Windows process list, with a stand-in model on the same PC. No account, assistant app or real window.
+
+- With the 15-minute minimum lowered to 1 minute in a throwaway copy, on earlier builds of this version: a finished lane closed and was restored; lanes that were working, queued, failed, never used, without the finish line, with typed text, with a program left behind, a server, an OMP service, a busy or listening Python, or JavaScript stayed open; 50 tasks sent around closes were each saved exactly once.
+- With a 60-minute wait, two lanes with only an idle Python helper closed. That build was made before the last changes to the Python check.
+- Upgrades from 1.0.24 and from 1.0.25 with a lane open and auto-close on at 15 minutes: one lane was closed by the option and one by hand; after `pots lane auto-close off`, a restore and a rollback, the older version's uninstall left only the saved settings.
+
 ## Not checked
 
+- This version with a real model or account.
+- Closing finished lanes with a real assistant app or a real Windows window, and after a lane has worked for hours.
+- A running lane taking up a later watcher: covered by an automated test only, as no later version exists.
+- This version on an everyday install with real sessions.
 - That a wake-up started with a hidden window shows no window: a throwaway comparison of hidden and shown starts could not tell them apart, so the code only asks Windows to hide it.
 - A full install undo when the window is closed (only the stop signal was observed).
 - A real Claude Code or Codex being started by the watchdog, a real finished lane waking an assistant, and Claude Desktop reading its settings after an install.
-- The last changes to the program (progress lines, message wording, the full-lane-list fix and the four fixes above) on a real install, and an upgrade with the final build.
 - The progress lines in a real console window.
 - A first install, with no saved settings, on a PC with real sessions.
 - Uninstall from the Settings > Apps window.
 - The uninstall and saved-settings questions asked on screen, including the Yes/No windows, and putting the advisor line back on a real PC.
-- Rollback (`update rollback`) on a real install.
 - The assistants' behavior in a chat: tool use, approvals and scheduling are theirs.
 - That a real `omp.exe` is recognized when it prints a banner or a long warning next to its version: the tests check the rule on sample answers, but the disposable folders cannot make a real `omp.exe`.

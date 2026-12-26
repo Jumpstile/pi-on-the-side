@@ -90,7 +90,8 @@ async function laneState(row,now){
   const lock=path.join(row.root,`supervisor-${row.binding.sessionId}.lock`);
   const locked=await touch(lock);
   if(locked&&!await isStaleLock(lock))return {running:true};
-  for(const name of ['config.json','control/lane-events.jsonl','plans','receipts'])await touch(path.join(row.root,name));
+  // config.json is left out: an install or upgrade rewrites it, which is not the lane doing anything.
+  for(const name of ['control/lane-events.jsonl','plans','receipts'])await touch(path.join(row.root,name));
   const list=name=>fs.readdir(path.join(row.root,name)).catch(e=>{if(e.code==='ENOENT')return [];throw e;});
   const plans=await list('plans');
   // Queued or unfinished work: such a lane is never taken off the list by itself.
@@ -156,6 +157,7 @@ export async function registerConnection(rootArg,name,stateArg,{write=writeJson}
   const retired=value.connections.length>=MAX_CONNECTIONS?await idleLanes(value.connections):[];
   const next={version:1,connections:[...value.connections.filter(row=>!retired.includes(row.name)),{name,root:state,binding:identity(loaded)}].sort((a,b)=>a.name.localeCompare(b.name))};
   await publish(root,old,next,write,retired.length>0);
+  await forgetClosedLane(root,name);
   return {registered:name,connections:next.connections.map(row=>row.name),...(retired.length?{retiredFinishedLanes:retired,retiredNote:'The list was full, so these idle lanes were taken off it. Their saved sessions and state folders were not touched. Bring one back with: pots lane restore <lane-name>'}:{}),adapterFolder:root,note:'Restart the adapter after registration. No OMP session was launched.'};
  });
 }
@@ -176,10 +178,27 @@ export async function closeConnection(rootArg,name,{write=writeJson,remember=tru
   return {closed:name,connections:next.connections.map(r=>r.name),note:`Lane ${name} is off the list. Only its entry was removed: its saved session, its folder and its results were not touched.${again}`};
  });
 }
+// A lane closed by itself (lane-close.mjs) gets its own small record next to the connections folder, so that it stays findable
+// after the five kept list copies have moved on. It goes away when the lane is put back on the list.
+const closedFolder=rootArg=>path.join(path.dirname(path.resolve(rootArg)),'auto-closed');
+export async function recordClosedLane(rootArg,row,now=Date.now){
+ const folder=closedFolder(rootArg);
+ await fs.mkdir(folder,{recursive:true,mode:0o700});
+ await writeJson(path.join(folder,`${row.name}.json`),{name:row.name,root:row.root,binding:row.binding,at:now()});
+}
+export async function closedLanes(rootArg){
+ const folder=closedFolder(rootArg),found=[];
+ for(const file of await fs.readdir(folder).catch(e=>{if(e.code==='ENOENT')return [];throw e;})){
+  try{const row=await readJson(path.join(folder,file));if(typeof row?.name==='string'&&NAME.test(row.name)&&file===`${row.name}.json`&&typeof row.root==='string'&&Number.isSafeInteger(row.at))found.push(row);}catch{/* an unreadable record names nothing */}
+ }
+ return found.sort((a,b)=>a.name.localeCompare(b.name));
+}
+// The folder goes with its last record: an earlier version's uninstall refuses a folder it does not know, even an empty one.
+export async function forgetClosedLane(rootArg,name){await fs.rm(path.join(closedFolder(rootArg),`${name}.json`),{force:true});await fs.rmdir(closedFolder(rootArg)).catch(()=>{});}
 // Lanes that were taken off the list: the last lists, kept as connections.json.bak1 to .bak5, still name their state folders.
 // A lane started by a script has no launcher record, so this is how `pots lane restore` finds it again.
 async function removedLanes(rootArg){
- const root=path.resolve(rootArg),found=new Map();
+ const root=path.resolve(rootArg),found=new Map((await closedLanes(root)).map(row=>[row.name,row]));
  for(let i=1;i<=5;i++){
   try{for(const row of (await readJson(path.join(root,`connections.json.bak${i}`))).connections??[])if(typeof row?.name==='string'&&NAME.test(row.name)&&typeof row.root==='string'&&!found.has(row.name))found.set(row.name,row);}catch{/* a missing or unreadable copy names nothing */}
  }
@@ -193,6 +212,13 @@ export async function savedLaneState(rootArg,name){
  try{const state=(await readJson(path.join(path.dirname(path.resolve(rootArg)),'launchers',name,'launch-settings.json'))).state;if(typeof state==='string')return state;}catch{/* no launcher record: look in the kept lists */}
  return (await removedLanes(rootArg)).get(name)?.root;
 }
+// With auto-close on, a running lane that has finished but stays open says why (lane-close.mjs writes the reason).
+const KEPT_OPEN={no_finish_line:'its last reply does not end with LANE-FINISHED',prompt_scheduled:'it has a scheduled prompt',todo_items_open:'a to-do is open',news_not_read:'its news has not been read',could_not_check:'it could not be checked',could_not_list_programs:'it could not be checked',window_programs_unreadable:'it could not be checked'};
+async function keptOpen(root){
+ const reason=await readJson(path.join(root,'control','auto-close-state.json')).then(state=>String(state.reason),()=>'');
+ const why=reason.startsWith('program_running ')?`${reason.slice(16)} is still running`:KEPT_OPEN[reason];
+ return why?`running; finished, kept open because ${why}`:'running';
+}
 // Every lane on the list with what it is doing, and the lanes that are off the list but can be brought back.
 export async function laneOverview(rootArg){
  const root=path.resolve(rootArg),now=Date.now(),registry=await readConnections(root,{tries:1}),lanes=[];
@@ -202,11 +228,12 @@ export async function laneOverview(rootArg){
   const notice=s.running?await runningLaneNotice(await readLaneEvents(row.root,row.binding.sessionId).catch(()=>[]),row.binding.sessionFile,now,row.name,row.root):null;
   let clause='';
   try{clause=commandClause(await commandSummary(new Store({sessionId:row.binding.sessionId,cwd:row.binding.cwd,root:row.root})));}catch{/* a lane whose command files cannot be read says nothing about commands here */}
-  const base=s.running?withRecovery(notice?notice.text:'running',await readRecovery(row.root,now),now):s.quiet?'finished':'stopped less than 2 hours ago';
+  const base=s.running?withRecovery(notice?notice.text:await keptOpen(row.root),await readRecovery(row.root,now),now):s.quiet?'finished':'stopped less than 2 hours ago';
   lanes.push({name:row.name,state:clause?`${base}; ${clause}`:base});
  }
  const listed=new Set(registry.connections.map(row=>row.name));
- return {lanes,offTheList:[...(await removedLanes(root)).keys()].filter(name=>!listed.has(name)).sort()};
+ const closed=(await closedLanes(root)).filter(row=>!listed.has(row.name)),auto=new Set(closed.map(row=>row.name));
+ return {lanes,closed:closed.map(row=>({name:row.name,at:row.at})),offTheList:[...(await removedLanes(root)).keys()].filter(name=>!listed.has(name)&&!auto.has(name)).sort()};
 }
 // Takes every finished lane off the list in one step. The list cannot be empty, so the most recently used finished lane stays when all are finished.
 export async function closeFinishedConnections(rootArg,{write=writeJson}={}){

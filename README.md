@@ -54,11 +54,11 @@ OMP's own help says `ANTHROPIC_OAUTH_TOKEN` takes precedence over the API key, a
 
 ## What it does
 
-- **One line installs everything.** Paste it in PowerShell. Every OMP session you have saved is connected, your assistants are connected and wake-ups are set up. There is nothing to pick and nothing to answer.
+- **One line installs everything.** Paste it in PowerShell. A first install connects your saved OMP sessions (at most 64; an upgrade keeps your lane list), your assistants are connected and wake-ups are set up. There is nothing to pick and nothing to answer.
 - **Your assistant does the sending, you stay in charge.** You approve a task and the assistant hands it to one project's OMP session, then checks on it. Any of your assistants can send or cancel work, with no setup. `/bridge disable` pauses new work and `/bridge enable` resumes it.
 - **You are told when work finishes.** A built-in watcher notices within seconds, and a scheduled wake-up starts Claude Code or Codex for you. Waiting costs no network and no model. See [lane watcher](docs/lane-watch.md) and [waking an assistant](#waking-an-assistant-when-a-lane-finishes).
 - **Cancel safely.** Cancel work before OMP accepts it. Use OMP's own controls to stop work it already accepted.
-- **Keep the lane list tidy.** `pots lane list` shows every lane, `pots lane close --finished` clears the finished ones, and `pots lane restore <name>` brings one back. When the list is full, finished lanes make room by themselves.
+- **Keep the lane list tidy.** `pots lane list` shows every lane, `pots lane close --finished` clears the finished ones, and `pots lane restore <name>` brings one back. When the list is full, finished lanes make room by themselves. If you like, `pots lane auto-close on` also closes the OMP of a lane that says it is finished (its last line is `LANE-FINISHED`) after an hour with nothing left to do ([what it checks](docs/operations.md#closing-finished-lanes-by-itself)); it is off until you turn it on.
 - **Upgrade with one word:** `pots upgrade`. An open OMP session or a running plan never blocks it, and a failed upgrade puts the old version back.
 - **Remove it cleanly.** Your projects and OMP sessions are never touched.
 
@@ -70,7 +70,7 @@ OMP's own help says `ANTHROPIC_OAUTH_TOKEN` takes precedence over the API key, a
 
 If something is unclear, run `pots doctor`: it names anything that is not working and the next step.
 
-Pi on the Side is designed to work across OMP versions. Compatibility problems are bugs to fix; not every past or future release has been tested. Provider quotas and OMP permissions still apply. This package does not provide a separate ChatGPT/Dottie cloud connection. See [client setup](docs/client-setup.md) and [limits](docs/windows-setup.md#verification-and-limits).
+Pi on the Side is designed to work across OMP versions. Compatibility problems are bugs to fix; not every past or future release has been tested. Provider quotas and OMP permissions still apply. This package does not provide a separate ChatGPT cloud connection. See [client setup](docs/client-setup.md) and [limits](docs/windows-setup.md#verification-and-limits).
 
 ## Install
 
@@ -102,12 +102,12 @@ See [Start here](docs/release-quickstart.md), [Starting a lane](docs/lane-starte
 pots upgrade
 ```
 
-It says one of:
+When it upgrades, it says one of these (otherwise it says you already have the newest version, or why it could not upgrade):
 
 - `Upgraded to X.`
 - `Upgraded to X. A session is open, so the new version starts with the next session.`
 
-The upgrade is never refused because OMP is open. A running session keeps the files it already loaded (version folders are never edited) and the next start uses the new version. The download is checked against GitHub's published sha256, the new version must start before the pointer moves, the old version is kept as the way back, and if a step fails the old version is put back (if that cannot be done, the upgrade says so and names the one step that fixes it). Then the new version finishes its own setup, so nothing is left to do by hand: assistant connections, the scheduled task and the watchdog are replaced with the new ones (never duplicated), and the wake-up self-test result is printed as the last line. Folders named `runtime\managed-...` from 0.2.20 and earlier are kept as they are; the first run copies each of their pointers into the install's `backups` folder.
+The upgrade is never refused because OMP is open. A running session keeps the files it already loaded (version folders are never edited) and the next start uses the new version. After upgrading from 1.0.22, close and restore lanes that were already open: until then they keep the old lane watcher and automatic recovery. The download is checked against GitHub's published sha256, the new version must start before the pointer moves, the old version is kept as the way back, and if a step fails the old version is put back (if that cannot be done, the upgrade says so and names the one step that fixes it). Then the new version finishes its own setup, so nothing is left to do by hand: assistant connections, the scheduled task and the watchdog are replaced with the new ones (never duplicated), and the wake-up self-test result is printed with it. Folders named `runtime\managed-...` from 0.2.20 and earlier are kept as they are; the first run copies each of their pointers into the install's `backups` folder.
 
 ## Details
 
@@ -120,7 +120,7 @@ The upgrade is never refused because OMP is open. A running session keeps the fi
 
 ### What `pots install` writes
 
-`node bin/bridge.mjs setup-auto` is what `pots install` runs (`pots install` uses the defaults): it copies an allowlisted runtime, keeps a private credential file (only needed to go back to 1.0.16), connects every saved session, connects the assistants and sets up the wake-up watchdog. It uses owner-only permissions, never starts OMP. Repeating it replaces no key, binding or receipt; unsafe or ambiguous existing state refuses reuse. Options for the command line: `--session <saved-file>` (connect only that one), `--root`, `--name` (with `--session`), `--session-dir`, `--clients claude|chatgpt|both` (default both), `--no-coordinator-wakeups` (off) or `--coordinator-wakeups` (on again; not both, and the off flag cannot be combined with the resume options), and the wake-up options in [coordinator resume](docs/coordinator-resume.md).
+`node bin/bridge.mjs setup-auto` is what `pots install` runs (`pots install` uses the defaults): it copies an allowlisted runtime, keeps a private credential file (only needed to go back to 1.0.16), on a first install connects your saved sessions (later runs keep the lane list), connects the assistants and sets up the wake-up watchdog. It uses owner-only permissions, never starts OMP. Repeating it replaces no key, binding or receipt; unsafe or ambiguous existing state refuses reuse. Options for the command line: `--session <saved-file>` (connect only that one), `--root`, `--name` (with `--session`), `--session-dir`, `--clients claude|chatgpt|both` (default both), `--no-coordinator-wakeups` (off) or `--coordinator-wakeups` (on again; not both, and the off flag cannot be combined with the resume options), and the wake-up options in [coordinator resume](docs/coordinator-resume.md).
 
 The install folder holds `runtime\current` (launcher and `current.json` pointer, with `versions\<version>` folders), `credentials\controller.json`, `connections` (the list of connected sessions), `sessions\<id>` (one project's private state), `launchers\<name>` and `backups`.
 
@@ -215,7 +215,7 @@ A local stdio MCP adapter with eleven tools (`bridge_status`, `bridge_lanes_stat
 
 `node bin/bridge.mjs update check` reports whether a newer release of this repository exists, using your existing GitHub CLI login. Managed updates (`pots upgrade`) and the one-line install use the newest published release; drafts are always excluded. The manual `update check` command looks at full releases only unless `--prerelease` is supplied. Every download is checked against its sha256 digest. Apply and rollback never refuse because OMP is open or a plan is running; they keep a backup, take a lock so two cannot run at once, and put the old pointer back if a step fails (if that fails too, the lock is kept and the status says how to recover). This checkout is never changed. See [updates](docs/update.md).
 
-To remove Pi on the Side, run `pots uninstall` or use Settings > Apps > Installed apps > Pi on the Side!. It asks one question: keep your settings for a later reinstall, or remove everything. With either answer the program, its logs, its queue and its receipts are deleted for good. It also asks before it deletes a saved API key or files that may be yours. Your projects and OMP sessions are not touched. [Operations](docs/operations.md#uninstall).
+To remove Pi on the Side, run `pots uninstall` or use Settings > Apps > Installed apps > Pi on the Side!. It asks one question: keep your settings for a later reinstall, or remove everything. With either answer the program, its logs, its queue and its receipts are deleted for good, also those of a lane that keeps its own state folder. It also asks before it deletes a saved API key or files that may be yours. Your projects and OMP sessions are not touched. [Operations](docs/operations.md#uninstall).
 
 ### Checks
 

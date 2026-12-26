@@ -541,13 +541,13 @@ async function waitingWords(sessionFile, since, now) {
   return jobs.length === 1 ? `OMP is waiting on a ${kind} that is still running (started ${first})` : `OMP is waiting on ${jobs.length} ${kind}s that are still running (the first started ${first})`;
 }
 // The short answer for the named lanes only: state, model, last plan result and when the lane last changed. Same numbers as lanesStatus, nothing more.
-export async function laneBriefs(connections, names) {
+export async function laneBriefs(connections, names, closed = []) {
   const { lanes } = await lanesStatus(connections.filter(row => names.includes(row.name)));
   const found = new Map(lanes.map(row => [row.connection, row]));
   const sessions = new Map(connections.map(row => [row.name, row.loaded?.launch?.sessionFile])), roots = new Map(connections.map(row => [row.name, row.loaded?.settings?.root])), stores = new Map(connections.map(row => [row.name, row.loaded?.store]));
   return Promise.all(names.map(async name => {
     const row = found.get(name);
-    if (!row) return { lane: name, state: 'not on the lane list' };
+    if (!row) return { lane: name, state: closed.some(item => item.name === name) ? `closed because it had finished; bring it back with pots lane restore ${name}` : 'not on the lane list' };
     const advisor = await advisorBrief({ root: roots.get(name), sessionFile: sessions.get(name) }).catch(() => undefined);
     const state = row.status === 'unknown' ? 'unreadable' : row.stopped ? 'stopped: a task was running and no bridge is running it' : row.status === 'gone' ? 'lost: OMP ended while working' : row.notice?.text ?? row.status;
     const now = Date.now(), store = stores.get(name), sessionFile = sessions.get(name);

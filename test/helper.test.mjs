@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { HelperFailure, runWindowsHelper, runPowerShell, windowsProcessFinder, windowsRegistry, windowsPermissions } from '../src/uninstall.mjs';
 import { stopLaneTree, windowsProcesses } from '../src/live.mjs';
 import { diagnostic } from '../src/setup.mjs';
@@ -21,6 +21,17 @@ test('a successful close command is not enough if a tool process survived', { sk
     };
     assert.equal(await stopLaneTree(7, () => true, { exec }), exits !== Infinity);
   }
+});
+
+test('a lane is still closed on a busy PC whose program list takes 8 seconds to answer (1.0.24 gave up after 5)', { skip: process.platform !== 'win32' }, async () => {
+  const lane = { id: 7, parent: 1, born: 10 };
+  let closed = false;
+  const exec = (file, _args, options, respond) => {
+    if (path.basename(file) === 'taskkill.exe') { closed = true; return respond(null, ''); }
+    if (options.timeout < 8000) return respond(Object.assign(new Error('timed out'), { killed: true }), '', '');
+    respond(null, JSON.stringify(closed ? [] : [lane]));
+  };
+  assert.equal(await stopLaneTree(7, () => true, { exec }), true);
 });
 
 // The Windows helper (powershell.exe) is replaced by a node child that behaves like it: it reads the same script text and
@@ -138,4 +149,15 @@ test('the permission check lets the pause marker be a link without opening it, a
   await assert.rejects(permissions.verifyTree(root), error => error instanceof HelperFailure && error.kind === 'start');
   await fs.symlink(outside, path.join(root, 'elsewhere'), 'junction');
   await assert.rejects(permissions.verifyTree(root), error => error.message === 'private permissions require local review');
+});
+
+// The only test here that asks the real Windows process list (read only): a stand-in cannot show what PowerShell does with the list of folders.
+test('the real process list finds a program that runs from the install folder, however its path is written', { skip: process.platform !== 'win32' }, async t => {
+  const root = path.join(os.tmpdir(), 'pots-finder-' + process.pid), file = path.join(root, 'runtime', 'current', 'bridge.mjs');
+  const kids = [file, file.replaceAll('\\', '/')].map(arg => spawn(process.execPath, ['-e', 'setTimeout(() => {}, 120000)', arg], { stdio: 'ignore' }));
+  t.after(() => kids.forEach(kid => kid.kill()));
+  await Promise.all(kids.map(kid => new Promise(resolve => kid.once('spawn', resolve))));
+  const found = await windowsProcessFinder()([root]);
+  assert.deepEqual(kids.map(kid => found.includes(kid.pid)), [true, true]);
+  assert.deepEqual(await windowsProcessFinder()([root + '-other', root + '-another']), []);
 });

@@ -37,7 +37,7 @@ const ownLock=new RegExp(`^(setup\\.lock|connections/connections\\.lock|runtime/
 const tmp=`\\.${uuid}\\.tmp`;
 // Appended to, renamed or written in place: never a temp name.
 const plainData=`pots\\.log(\\.1)?|credit-log\\.txt|connections/connections\\.json\\.bak[1-5]|coordinator-resume/handoff\\.md|coordinator-resume/control/(${lockFolder}/owner\\.json|disabled|wakeups-off|wakeups-on|launches\\.jsonl(\\.1|\\.tmp)?)|backups/\\d{8}T\\d{6}Z(-[0-9a-f]{6})?/[A-Za-z0-9][A-Za-z0-9._-]*|sessions/${uuid}/control/(bridge-trace\\.jsonl(\\.[12])?|lane-events\\.jsonl(\\.1)?|lane-watch\\.log(\\.1)?)`;
-const jsonData=`coordinator-resume/control/state\\.json|credentials/controller\\.json|lane-starter/(settings\\.json|rules\\.md|credit\\.json|lanes/${uuid}/(record\\.json|rules\\.md|task\\.md|omp-overlay\\.yml))|connections/connections\\.json|sessions/${uuid}/(config\\.json|launch\\.json|controller-${uuid}\\.json|(plans|receipts)/${uuid}\\.json|control/(${uuid}(\\.review)?\\.json|coordinator-active\\.json|dispatch-diagnostic\\.json|command-${uuid}(\\.receipt)?\\.json|(lane-watch(-state|-cursor|-recovery)?|lane-limits|lane-advisor)\\.json))`;
+const jsonData=`coordinator-resume/control/state\\.json|credentials/controller\\.json|lane-starter/(settings\\.json|rules\\.md|credit\\.json|lanes/${uuid}/(record\\.json|rules\\.md|task\\.md|omp-overlay\\.yml))|connections/connections\\.json|lane-auto-close\\.json|auto-closed/[a-z][a-z0-9-]{0,31}\\.json|sessions/${uuid}/(config\\.json|launch\\.json|controller-${uuid}\\.json|(plans|receipts)/${uuid}\\.json|control/(${uuid}(\\.review)?\\.json|coordinator-active\\.json|dispatch-diagnostic\\.json|command-${uuid}(\\.receipt)?\\.json|(lane-watch(-state|-cursor|-recovery)?|lane-limits|lane-advisor|auto-close-request|auto-close-state|auto-closed)\\.json))`;
 // Staging folders of an interrupted update hold copies of release files only.
 const stagedFile=`(release\\.json|NOTICE\\.md|SECURITY\\.md|package\\.json|(bin|src)/[A-Za-z0-9][A-Za-z0-9._-]*\\.mjs|extension/[A-Za-z0-9][A-Za-z0-9._-]*\\.(mjs|ts))`;
 const dataPattern=new RegExp(`^(${plainData}|(${jsonData})(${tmp})?|(coordinator-resume/(config\\.json|resume-prompt\\.txt|claude-cloud-task\\.txt|chatgpt-cloud-task\\.txt|Disable-Resume\\.cmd|Run-Resume\\.vbs|ownership\\.json)|local-setup\\.json|uninstall-record\\.json|runtime/(managed-[0-9a-f-]+|current)/current\\.json|launchers/[a-z][a-z0-9-]{0,63}/launch-settings\\.json)${tmp}|launchers/[a-z][a-z0-9-]{0,63}/(Start-OMP\\.ps1|launch-settings\\.json)\\.[0-9a-f]{8}\\.tmp|runtime/(managed-[0-9a-f-]+|current)/staging/${uuid}/${stagedFile})$`);
@@ -108,7 +108,7 @@ export function windowsRegistry({exec}={}){const run=(script,env,timeout,step)=>
 export function windowsProcessFinder({exec}={}){return async function processes(roots){
  if(!Array.isArray(roots)||!roots.length||roots.some(r=>typeof r!=='string'||!r))throw Error('uninstall refused: process ownership unavailable');
  const step='check which programs are running from an install folder';
- return answer(step,await psRun("$ErrorActionPreference='Stop';$r=@($env:PI_UNINSTALL_ROOTS|ConvertFrom-Json);@{pids=@(Get-CimInstance Win32_Process|Where-Object{$p=$_;if($p.ProcessId -eq [int]$env:PI_UNINSTALL_PID){return $false};if($p.Name -in @('node.exe','omp.exe') -and !$p.CommandLine){return $true};foreach($root in $r){if(($p.ExecutablePath -and $p.ExecutablePath.StartsWith($root+'\\',[StringComparison]::OrdinalIgnoreCase)) -or ($p.CommandLine -and $p.CommandLine.IndexOf($root+'\\',[StringComparison]::OrdinalIgnoreCase) -ge 0)){return $true}};return $false}|ForEach-Object{$_.ProcessId})}|ConvertTo-Json -Compress",{PI_UNINSTALL_ROOTS:JSON.stringify(roots),PI_UNINSTALL_PID:String(process.pid)},60000,step,{exec})).pids;
+ return answer(step,await psRun("$ErrorActionPreference='Stop';$r=ConvertFrom-Json -InputObject $env:PI_UNINSTALL_ROOTS;$all=@(Get-CimInstance Win32_Process);$shells=@{};$id=[int]$env:PI_UNINSTALL_PID;for($i=0;$i -lt 16 -and $id;$i++){$a=$all|Where-Object{$_.ProcessId -eq $id}|Select-Object -First 1;if(!$a){break};if($a.Name -notin @('node.exe','omp.exe')){$shells[[int]$id]=$true};$id=[int]$a.ParentProcessId};@{pids=@($all|Where-Object{$p=$_;if($p.ProcessId -eq [int]$env:PI_UNINSTALL_PID -or $shells[[int]$p.ProcessId]){return $false};if($p.Name -in @('node.exe','omp.exe') -and !$p.CommandLine){return $true};foreach($root in $r){if(($p.ExecutablePath -and $p.ExecutablePath.StartsWith($root+'\\',[StringComparison]::OrdinalIgnoreCase)) -or ($p.CommandLine -and $p.CommandLine.Replace('/','\\').IndexOf($root+'\\',[StringComparison]::OrdinalIgnoreCase) -ge 0)){return $true}};return $false}|ForEach-Object{$_.ProcessId})}|ConvertTo-Json -Compress",{PI_UNINSTALL_ROOTS:JSON.stringify(roots),PI_UNINSTALL_PID:String(process.pid)},60000,step,{exec})).pids;
 };}
 const processes=windowsProcessFinder();
 const fail=message=>{throw Error(message);};
@@ -560,7 +560,7 @@ async function previewUninstall(root,deps=uninstallDefaults){
 }
 // ---- Settings kept for a later reinstall: one folder next to the install folder, holding only what the person chose or wrote. No credential, log or program file goes in it, and an existing folder is never written over.
 const SAVED='Pi on the Side saved settings',SAVED_TYPE='pi-on-the-side-saved-settings',SAVED_MANIFEST='saved-settings.json';
-const SAVED_FILES=['coordinator-resume/handoff.md','coordinator-resume/config.json','coordinator-resume/claude-cloud-task.txt','coordinator-resume/chatgpt-cloud-task.txt','lane-starter/settings.json','lane-starter/rules.md','lane-starter/credit.json','lane-watch.json'];
+const SAVED_FILES=['coordinator-resume/handoff.md','coordinator-resume/config.json','coordinator-resume/claude-cloud-task.txt','coordinator-resume/chatgpt-cloud-task.txt','lane-starter/settings.json','lane-starter/rules.md','lane-starter/credit.json','lane-auto-close.json','lane-watch.json'];
 const savedPath=(parent,n)=>path.join(parent,SAVED+(n>1?` (${n})`:''));
 async function freeSaved(parent){for(let n=1;;n++)if(await absent(savedPath(parent,n)))return savedPath(parent,n);}
 const listed=async(folder)=>{try{return await fs.readdir(folder,{withFileTypes:true});}catch(e){if(e.code==='ENOENT')return [];throw e;}};
@@ -590,15 +590,47 @@ async function saveSettings(root,permissions){
   await permissions.protect(folder,true);
   for(const name of SAVED_FILES)if(name!=='lane-watch.json')await put(name,await read(path.join(root,name)));
   let clients,coordinatorWakeups,watch,watched=0;
-  for(const e of await listed(path.join(root,'sessions'))){if(!e.isDirectory())continue;const dir=`sessions/${e.name}`,settings=await parsed(`${dir}/config.json`);
+  // The lanes on the list first, wherever their folder is (a lane can keep its own outside the install), then the other folders Setup made.
+  const rows=(await parsed('connections/connections.json'))?.connections??[];
+  const folders=[...rows.map(row=>row?.root).filter(dir=>typeof dir==='string'&&path.isAbsolute(dir)),...(await listed(path.join(root,'sessions'))).filter(e=>e.isDirectory()).map(e=>path.join(root,'sessions',e.name))];
+  for(const dir of folders){let settings;try{settings=JSON.parse(await fs.readFile(path.join(dir,'config.json'),'utf8'));}catch{/* a lane folder that is gone or unreadable says nothing */}
    clients??=settings?.clients;coordinatorWakeups??=settings?.coordinatorWakeups;
-   const file=path.join(root,dir,'control','lane-watch.json');if(!await absent(file)){const{mtimeMs}=await fs.stat(file);if(mtimeMs>watched){watched=mtimeMs;watch=file;}}}
+   const file=path.join(dir,'control','lane-watch.json');if(!await absent(file)){const{mtimeMs}=await fs.stat(file);if(mtimeMs>watched){watched=mtimeMs;watch=file;}}}
   if(watch)await put('lane-watch.json',await read(watch));
   if(!await absent(path.join(root,'coordinator-resume','control','wakeups-off')))coordinatorWakeups=false;else if(!await absent(path.join(root,'coordinator-resume','control','wakeups-on')))coordinatorWakeups=true;
-  const names=Object.fromEntries(((await parsed('connections/connections.json'))?.connections??[]).map(row=>[row?.binding?.sessionId,row?.name]).filter(([id,name])=>id&&name));
+  const names=Object.fromEntries(rows.map(row=>[row?.binding?.sessionId,row?.name]).filter(([id,name])=>id&&name));
   await fs.writeFile(path.join(folder,SAVED_MANIFEST),JSON.stringify({version:1,type:SAVED_TYPE,root,savedAt:Date.now(),clients,coordinatorWakeups,names,files},null,2)+'\n',{flag:'wx',mode:0o600});
  }catch(e){await fs.rm(folder,{recursive:true,force:true}).catch(()=>{});throw e;}
  return {folder,files};
+}
+// Lanes that keep their state outside the install folder (`connect` takes any folder). Their logs, queue, receipts and records go like
+// those of any other lane. Only a folder whose config.json names itself and the listed session is touched, and in it only files the product writes.
+async function outsideLanes(root,origin=root){
+ const found=new Map(),lists=[];
+ for(const name of ['connections.json',1,2,3,4,5].map(n=>typeof n==='number'?`connections.json.bak${n}`:n)){
+  try{lists.push(JSON.parse(await fs.readFile(path.join(root,'connections',name),'utf8')).connections??[]);}catch{continue;}
+ }
+ // Lanes closed by themselves keep their own record (connections.mjs), so they are found even after the list copies moved on.
+ // (Read here, not through connections.mjs: the copy of this file that runs the uninstall stands alone.)
+ for(const e of await listed(path.join(root,'auto-closed'))){try{lists.push([JSON.parse(await fs.readFile(path.join(root,'auto-closed',e.name),'utf8'))]);}catch{/* an unreadable record names nothing */}}
+ for(const rows of lists){for(const row of rows){const dir=row?.root,id=row?.binding?.sessionId;if(typeof dir!=='string'||!path.isAbsolute(dir)||!new RegExp(`^${uuid}$`).test(id??''))continue;
+   const rel=path.relative(origin,dir);if(rel===''||!(rel==='..'||rel.startsWith('..'+path.sep)||path.isAbsolute(rel)))continue;found.set(path.resolve(dir).toLowerCase(),{dir,id});}
+ }
+ return [...found.values()];
+}
+async function removeLaneData(lanes){
+ for(const {dir,id} of lanes)try{
+  await plain(dir,true);
+  const config=JSON.parse(await fs.readFile(path.join(dir,'config.json'),'utf8'));
+  if(config.sessionId!==id||!same(config.root,dir))continue;
+  for(const name of ['control','plans','receipts','']){
+   const folder=path.join(dir,name);
+   // A link or junction is never followed: what it points at is not this lane's.
+   try{await plain(folder,true);}catch{continue;}
+   for(const entry of await listed(folder)){const rel=`sessions/${id}/${name?name+'/':''}${entry.name}`;if(entry.isFile()&&(dataPattern.test(rel)||ownLock.test(rel)))await fs.rm(path.join(folder,entry.name),{force:true});}
+   await fs.rmdir(folder).catch(()=>{});
+  }
+ }catch{/* a folder that is gone, a link or unreadable is left as it is */}
 }
 // Where the handoff notes are: in the install folder (they follow the choice) and/or a file the person named elsewhere, which uninstall never touches.
 async function handoffOf(root,origin=root){
@@ -834,6 +866,8 @@ async function uninstallInstallation(root,options={},deps=uninstallDefaults){
  // If one fails, the earlier ones are put back in reverse order and the folder last; the result says whether that worked. 4) Only what cannot be put back comes after all of them: the pause link and, for a permanent purge, the recovery folder.
 let recovery,preservedExternal=[],takenOver=[],linkRemoved=false,saved,keptFolder,task;const removed={};
 const pasted=(await fs.readFile(path.join(root,'coordinator-instructions','chatgpt-custom-instructions.txt'),'utf8').catch(()=>'')).trim().split(/\r?\n/)[0].slice(0,60),handoff=await handoffOf(root,deps.recoveryOrigin??root);
+// Read while the list is there; cleared only after everything that can stop the uninstall has passed, and only for a permanent removal.
+const outside=options.purge?await outsideLanes(root,deps.recoveryOrigin??root):[];
 const cloud=[];for(const [file,app] of [['claude-cloud-task.txt','Claude'],['chatgpt-cloud-task.txt','ChatGPT']])if(!await absent(path.join(root,'coordinator-resume',file)))cloud.push(app);
 // Only a real "in use" error reads as something using the files; a Windows helper that did not finish, a settings file that could not be changed or any other error says what happened (the cause is kept for --details).
 const IN_USE=new Set(['EBUSY','EPERM','EACCES','ENOTEMPTY']);
@@ -898,6 +932,7 @@ try{await deps.permissions.verify(root);await deps.permissions.verifyTree(root);
  // The folders Setup made for an assistant go once they are empty, deepest first; a link put there since is left.
  if(!deps.recoveryOrigin)for(const dir of [...final.record.createdDirs??[]].sort((a,b)=>b.length-a.length))if(path.isAbsolute(dir)&&(await fs.lstat(dir).catch(()=>null))?.isDirectory())await fs.rmdir(dir).catch(()=>{});
  // Past this point nothing can be put back. The pause link goes with the folder it was in; a permanent purge deletes the recovery folder last, and says plainly if Windows will not.
+ await removeLaneData(outside);
  if(recovery)try{await dropLink(recovery);}catch{/* a link inside the recovery folder the person keeps is part of that folder */}
  const commandRemoved=removed.command===true; // only what this uninstall really deleted: a command the person had already deleted is not claimed
  const facts={preservedExternal,takenOver,task,commandRemoved,entriesRemoved:removed.entries===true,savedTo:saved?.folder,keptFolder,pasted,cloud,handoff,linkRemoved};

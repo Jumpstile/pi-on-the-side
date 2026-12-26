@@ -259,12 +259,13 @@ test('recovery of a lane that does not answer: one try after the timeout, at mos
   assert.deepEqual(step(T0 + 10 * HOUR), []);
 });
 
-test('an open tool stays quiet past five minutes but can be recovered when its grace ends', () => {
+test('an open tool stays quiet past five minutes, is reported when its grace ends and is never restarted', () => {
   const workGraceMs = 30 * MINUTE;
   const step = stepper(createWatchMachine({ idleMs: 10000 }), { signal: busySignal, tail: { kind: 'tool', at: T0 }, workGraceMs });
   assert.deepEqual(step(T0 + NO_REPLY_MS), []);
   assert.deepEqual(step(T0 + workGraceMs - 1), []);
-  assert.deepEqual(step(T0 + workGraceMs), ['NOTRESPONDING', 'RECOVER1']);
+  assert.deepEqual(step(T0 + workGraceMs), ['NOTRESPONDING']);
+  assert.deepEqual(step(T0 + 3 * workGraceMs), []);
 });
 
 // A lane in one long tool call, watched once a minute. The real sampler reads a stand-in Windows process list: the started OMP,
@@ -289,11 +290,13 @@ async function longTool(t, inner = 'omp.exe') {
       clock.t = begin + run.minute * MINUTE; await watch.tick();
     }
   };
+  // The tool's result arrives: from here on the lane waits for the model, not for a tool.
+  run.answered = () => fs.appendFile(f.session, JSON.stringify(result(clock.t, 'a')) + '\n');
   run.shown = async () => (await readNewWatchLines([f.row], { alive: () => true, now: () => clock.t })).lines.filter(line => / (NOTRESPONDING|RECOVER) /.test(line));
   return run;
 }
 
-test('a long tool that is still using CPU is only reported, never restarted; once it has been quiet for five minutes the lane is restarted', { skip: process.platform !== 'win32' }, async t => {
+test('a lane whose tool has not finished is only reported, never restarted, busy or waiting; a lane stuck after the tool returned is restarted', { skip: process.platform !== 'win32' }, async t => {
   const run = await longTool(t);
   run.toolWorks = true;
   await run.until(90);
@@ -302,20 +305,30 @@ test('a long tool that is still using CPU is only reported, never restarted; onc
   assert.equal(said.length, 1);
   assert.match(said[0], / NOTRESPONDING pid=\d+ since=\S+ tools=busy - not responding: .*; a tool it started is still using CPU, so it is not restarted while that goes on$/);
   run.toolWorks = false;
-  await run.until(94);
-  assert.deepEqual(run.calls, [], 'a short pause is not proof of a stuck tool');
-  await run.until(96);
+  await run.until(200);
+  assert.deepEqual(run.calls, [], 'a tool that waits without using CPU is not a stuck lane');
+  await run.answered();
+  // OMP itself keeps using CPU, so the lane gets the full grace again before it is judged stuck.
+  await run.until(229);
+  assert.deepEqual(run.calls, []);
+  await run.until(236);
   assert.deepEqual(run.calls, ['restart']);
 });
 
-test('a lane where only OMP itself uses CPU is restarted when the grace ends; one whose tools cannot be measured is not', { skip: process.platform !== 'win32' }, async t => {
+test('a lane where only OMP itself uses CPU is restarted once no tool is open; one whose processes cannot be measured is not', { skip: process.platform !== 'win32' }, async t => {
   const stuck = await longTool(t);
   await stuck.until(29);
   assert.deepEqual(stuck.calls, []);
   await stuck.until(31); // the call began 2 ms after minute 0
+  assert.match((await stuck.shown())[0], / NOTRESPONDING pid=\d+ since=\S+ tools=open - .*not restarted by itself$/);
+  await stuck.answered();
+  await stuck.until(67);
   assert.deepEqual(stuck.calls, ['restart']);
   const shim = await longTool(t, 'bun.exe');
   await shim.until(31);
+  assert.match((await shim.shown())[0], / tools=open /);
+  await shim.answered();
+  await shim.until(67);
   assert.deepEqual(shim.calls, ['restart']);
   const blind = await longTool(t);
   await blind.until(20);
@@ -324,9 +337,13 @@ test('a lane where only OMP itself uses CPU is restarted when the grace ends; on
   assert.deepEqual(blind.calls, []);
   const said = await blind.shown();
   assert.equal(said.length, 1);
-  assert.match(said[0], / NOTRESPONDING pid=\d+ since=\S+ - not responding: /);
+  assert.match(said[0], / NOTRESPONDING pid=\d+ since=\S+ tools=open - not responding: /);
+  await blind.answered();
+  blind.unmeasured = true;
+  await blind.until(110);
+  assert.deepEqual(blind.calls, []);
   blind.unmeasured = false;
-  await blind.until(61);
+  await blind.until(116);
   assert.deepEqual(blind.calls, ['restart']);
 });
 

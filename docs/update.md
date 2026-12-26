@@ -93,7 +93,13 @@ A confirmed `update apply`, `update rollback` or `update migrate`:
 
 Nothing here looks at open OMP sessions, locks held by a running bridge or queued plans. This does not make two OMP copies on one saved session safe; that rule belongs to `start`.
 
+A `pots install` or `pots upgrade` that fails after it started undoes what it added: new lane folders and list entries, new launchers, the version folder it staged, its Installed apps entry and its backup copies. A first install removes the folder it made. After a successful install, lane folders under `sessions\` that nothing names and that were never used, and version folders that were never switched to, are removed.
+
+A lane that is running keeps the program files it started with. A lane started with an earlier version keeps its code, including automatic recovery, until you close and restore it. For a lane started with 1.0.26 or later, its lane watcher takes up a newer installed version within about a minute; the OMP extension and the rest of the launcher change when the lane is next started.
+
 ## Rollback and recovery
+
+Going back to a version before 1.0.26: first run `pots lane auto-close off` and `pots lane restore` any lane it closed. Otherwise that version's uninstall stops and names the files it does not know.
 
 `update rollback "<state-folder>"` checks that the retained `previous` version still matches its `release.json` exactly (same files, same hashes, compatible `package.json`) and reports `rollback-ready`. With `--confirm-offline` it swaps `current` and `previous`. It reports `no-previous` or `verification-failed` when it cannot.
 

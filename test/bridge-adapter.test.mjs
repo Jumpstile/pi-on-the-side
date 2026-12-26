@@ -1643,10 +1643,10 @@ test('typing waits while text is in the input box, a question is open, a compact
   h.handlers.get('session_before_compact')({});
   await eventually(async () => await reason() === 'waiting-compaction', h.tick, 'waiting for the compaction');
   h.handlers.get('session_compact')({});
-  h.handlers.get('agent_view_changed')({ kind: 'subagent' });
+  h.handlers.get('agent_view_changed')({ agentId: 'helper-1' });
   await eventually(async () => await reason() === 'waiting-window', h.tick, 'waiting for the other view');
   assert.deepEqual([w.typed, w.placed], [[], ['draft']], 'no Enter while anything could take it');
-  h.handlers.get('agent_view_changed')({ kind: 'main' });
+  h.handlers.get('agent_view_changed')({ agentId: undefined });
   await commandState(h.store, id, 'returned-unverified', h.tick);
   assert.equal(w.typed.length, 1);
 });

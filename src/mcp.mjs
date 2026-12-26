@@ -1,6 +1,6 @@
 import path from 'node:path';
 import { withWriter, CONTROLLER_ERRORS } from './controller.mjs';
-import { NAME, CONNECTION_ERRORS, readConnections, loadConnections, loadConnectionsTidy, say as plainSay } from './connections.mjs';
+import { NAME, CONNECTION_ERRORS, readConnections, loadConnections, loadConnectionsTidy, closedLanes, say as plainSay } from './connections.mjs';
 import { ASK_ERRORS, askAnswer, askRead, askReceipt, MODEL_SELECTOR, isModelSelector, plan, QUEUE_LIMIT_MS, readJson, TERMINAL, UUID } from './control.mjs';
 import { CANCEL_NOTE, diagnostic, exists, FIXED, loadSetup, MESSAGES } from './setup.mjs';
 import { isOmpVersion } from './host.mjs';
@@ -8,6 +8,7 @@ import { lanesStatus, laneBriefs, LANE_ERRORS, requireModelProven, startLaneTask
 import { refreshCoordinatorHeartbeat } from './coordinator-heartbeat.mjs';
 import { COMMAND_IN_TASK, say } from './commands.mjs';
 import { cancelTicket, sendCommand, ticketRow } from './lane-command.mjs';
+import { closeMarked } from './lane-close.mjs';
 import { readNewWatchLines, WATCH_ERRORS } from './lane-watch.mjs';
 
 // Optional local stdio MCP adapter over the same validated core. Trust boundary:
@@ -18,7 +19,7 @@ import { readNewWatchLines, WATCH_ERRORS } from './lane-watch.mjs';
 // here listens on a network or starts OMP. Any assistant on this PC may
 // write; a process inside an OMP lane is refused at the write boundary (withWriter).
 const PROTOCOL_VERSION = '2025-06-18';
-const SERVER_INFO = Object.freeze({ name: 'omp-session-bridge', version: '1.0.25' });
+const SERVER_INFO = Object.freeze({ name: 'omp-session-bridge', version: '1.0.26' });
 const MAX_FRAME = 64 * 1024;
 const MAX_PENDING = 16;
 const MAX_RETAINED = MAX_PENDING * MAX_FRAME;
@@ -277,7 +278,14 @@ export function createServer({ stateRoot, env = process.env, now = Date.now, mod
   let phase = 'new';
   let tail = Promise.resolve();
   let pinned = null;
+  // A lane that is closing because it had finished: a command is refused before it is saved, a task is saved and the sender is told.
   const operate = async (name, loaded, args) => {
+    const root = loaded.store.config.root;
+    if (name === 'bridge_command' && args.command !== undefined && !args.cancel && await closeMarked(root)) throw plainSay('This lane was closed because it had finished, so the command was not saved. Next: run pots lane restore with the lane name, then send it again.');
+    const result = await perform(name, loaded, args);
+    return name === 'bridge_enqueue' && await closeMarked(root) ? { ...result, note: 'This lane was closed because it had finished. The task is saved and waits up to 24 hours. Next: run pots lane list; if the lane is not running there, run pots lane restore with its name and it starts the task.' } : result;
+  };
+  const perform = async (name, loaded, args) => {
     if (name === 'bridge_enqueue' && args.model && !await exists(planFile(loaded.store, args.id)) && !await loaded.store.receipt(args.id)) {
       // Verify-then-send: the switch (several controller writes) happens first and the task is stored only after
       // OMP proves the model. A retry of an existing plan id skips the switch and reports the existing plan.
@@ -357,9 +365,11 @@ export function createServer({ stateRoot, env = process.env, now = Date.now, mod
           const shown = params.name === 'bridge_lanes_status' ? await lanesStatus(rows) : await watchLines(rows, now);
           return reply(id, text(unavailable.length ? { ...shown, unavailable: unavailable.map(({ name, problem }) => ({ name, problem })) } : shown));
         }
-        if (params.name === 'bridge_lane_state') return reply(id, text({ lanes: await laneBriefs((await loadConnectionsTidy(stateRoot, registry, now)).rows, args.lanes) }));
+        if (params.name === 'bridge_lane_state') return reply(id, text({ lanes: await laneBriefs((await loadConnectionsTidy(stateRoot, registry, now)).rows, args.lanes, await closedLanes(stateRoot).catch(() => [])) }));
         if (!args.connection) fail('explicit connection required');
-        const row = registry.connections.find(row => row.name === args.connection);
+        // A lane that closed by itself can still be read; only a new task or command is refused.
+        const listed = registry.connections.find(row => row.name === args.connection), row = listed ?? (await closedLanes(stateRoot).catch(() => [])).find(item => item.name === args.connection);
+        if (!listed && row && (params.name === 'bridge_enqueue' || args.command !== undefined)) throw plainSay(`Lane ${args.connection} was closed because it had finished. Nothing was sent. Next: run pots lane restore ${args.connection}, then send it again.`);
         if (!row) throw plainSay(`There is no lane called ${args.connection.slice(0, 40)}. Lanes now: ${registry.connections.map(item => item.name).join(', ')}. Nothing was changed.`);
         const { rows: [found], unavailable } = await loadConnections({ connections: [row] }, now);
         if (!found) return reply(id, text({ error: unavailable[0].problem }, true));

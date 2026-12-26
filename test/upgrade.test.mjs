@@ -294,9 +294,9 @@ test('failure at each step switches nothing and leaves the old install exactly a
     await assert.rejects(f.run({}, over), error => error.message === message, label);
     assert.deepEqual(await f.pointer(), { version: 1, current: '0.2.11', previous: null }, label);
     const after = await snapshot(f.root, stateSkip);
-    // The only difference allowed is the verified, unused new version folder (and the pointer backup that was taken before the switch).
+    // Nothing new is left behind: no staged version and no copies. Only a new copy that something altered in the meantime stays.
     const extra = after.filter(([rel]) => !before.some(([old]) => old === rel)).map(([rel]) => rel);
-    assert.ok(extra.every(rel => rel.startsWith(`runtime/current/versions/${VERSION}`) || rel.startsWith('backups')), label + ': ' + extra.join(','));
+    assert.ok(extra.every(rel => !completes && rel.startsWith(`runtime/current/versions/${VERSION}`)), label + ': ' + extra.join(','));
     assert.deepEqual(before.filter(([rel]) => !rel.startsWith('backups')).filter(row => !after.some(([rel, hash]) => rel === row[0] && hash === row[1])), [], label + ': nothing that existed changed');
     assert.equal(await exists(path.join(f.managed, 'activate.lock')), false, label + ': no stale install lock');
     // The next run, with nothing failing, completes the upgrade; a damaged new folder is reported, never trusted or replaced.
@@ -939,4 +939,35 @@ test('a runtime folder moved aside while an earlier launcher was current is stil
     if (shipped) assert.equal(preview.status, 'preview', JSON.stringify(preview));
     else assert.deepEqual([preview.status, preview.installations[0].items], ['blocked', [`runtime/${moved}/bridge.mjs`]]);
   }
+});
+
+test('a first install that fails takes its whole folder away again; a later one succeeds', async t => {
+  const f = await fixture(t);
+  await assert.rejects(f.run({}, { registerUninstall: async () => { throw new Error('synthetic registry refusal'); } }), /synthetic registry refusal/);
+  assert.equal(await exists(f.root), false);
+  assert.equal((await f.run()).upgrade.kind, 'fresh');
+});
+
+test('a successful run removes the never-used lane folders and program copy an earlier failed install left, and nothing that was used or is named', async t => {
+  const f = await fixture(t);
+  await f.run(); await becomeOlder(f, '0.0.2', {}, { previous: '0.0.1' });
+  const made = async (used) => {
+    const id = crypto.randomUUID(), folder = path.join(f.root, 'sessions', id);
+    for (const dir of ['', 'control', 'plans', 'receipts']) await fs.mkdir(path.join(folder, dir), { recursive: true });
+    await fs.writeFile(path.join(folder, 'config.json'), JSON.stringify({ sessionId: id, cwd: f.cwd, root: folder }) + '\n');
+    await fs.writeFile(path.join(folder, 'launch.json'), '{}\n');
+    await fs.writeFile(path.join(folder, `controller-${id}.json`), '{}\n');
+    if (used) await fs.writeFile(path.join(folder, 'control', 'lane-events.jsonl'), '');
+    return folder;
+  };
+  const leftover = await made(false), used = await made(true);
+  const staged = path.join(f.managed, 'versions', '0.0.3');
+  await writeVersion(staged, '0.0.3', await olderFiles('0.0.3'));
+  const result = await f.run({}, { processes: async () => [] });
+  assert.equal(await exists(leftover), false);
+  assert.equal(await exists(staged), false);
+  assert.equal(await exists(used), true);
+  assert.equal(await exists(f.state), true);
+  assert.equal(await exists(path.join(f.managed, 'versions', '0.0.2')), true);
+  assert.match(result.summary.join('\n'), /did not finish left behind: 1 unused lane folder and 1 unused copy of the program/);
 });

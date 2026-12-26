@@ -36,7 +36,7 @@ Retrying `bridge_enqueue` with the same `id` and identical prompt reports the ex
 ## What the owner still controls
 
 - Every enqueued prompt is task authority for OMP. Keep per-call approval for `bridge_enqueue` and `bridge_cancel` in the assistant (both are marked not read-only).
-- Queued work starts only while OMP runs in the foreground through that project's `Start-OMP.ps1` launcher (which runs `node bin/bridge.mjs start "<state-folder>" --confirm-offline` after you type START).
+- Queued work starts only while that lane's OMP is running: started by `pots lane new`, `pots lane restore`, or in the foreground through that project's `Start-OMP.ps1` launcher (which runs `node bin/bridge.mjs start "<state-folder>" --confirm-offline` after you type START).
 - `bridge_cancel` does not interrupt running work. Use OMP's own interrupt/exit in the OMP terminal.
 - `failed` and `malformed` are not completion and are never retried. Inspect them in OMP; queued plans go ahead after about 5 seconds. Receipts never claim task success.
 - After an OMP restart, in-flight work is failed (reason `restart`); after a crash the lock must be recovered offline ([operations](operations.md)).
@@ -75,7 +75,7 @@ env = { OMP_BRIDGE_STATE = 'C:\Private Bridge\example-state', OMP_BRIDGE_CONTROL
 default_tools_approval_mode = "writes"
 ```
 
-ChatGPT web does not read local Codex configuration. Its Secure MCP Tunnel needs client/platform keys and access that are not authorized here. There is no supported independent Dottie/ChatGPT callback to this computer: a local MCP server works only while that desktop client is running on this machine.
+ChatGPT web does not read local Codex configuration. Its Secure MCP Tunnel needs client/platform keys and access that are not authorized here. There is no supported independent ChatGPT callback to this computer: a local MCP server works only while that desktop client is running on this machine.
 
 ## Remote Desktop Commander
 
@@ -87,7 +87,7 @@ Setup makes a private connections folder (`<install folder>\connections`) and re
 
 The full install's adapter, when it holds the controller credential, also registers sessions started after the last install, at most every 30 seconds, newest first (never one whose lane you took off the list) and only up to the 64-entry limit. An adapter without the credential never registers anything by itself. This Claude Desktop extension package carries no installer code, so it never registers sessions by itself: add one with `pots lane new`, or use an assistant that runs the full install's adapter.
 
-In named mode, tools/list adds `connection` with the registered names to the tool schemas. Enqueue, receipt and cancel require it; status may omit it to list all names and bounded queue observations. Example enqueue arguments: `{"connection":"alpha","id":"<fresh lowercase UUID>","prompt":"<approved instruction>"}`. The list of connections is read fresh on every call, so a newly registered session needs no adapter restart. Every selected setup is revalidated against its captured binding on each call; malformed/stale bindings are refused. Queues, receipts, cancellation and locks remain independent, including identical plan UUIDs in different explicitly selected sessions. No broadcast, default target or network listener exists.
+In named mode, tools/list adds a `connection` field to the tool schemas; it takes an exact lane name, checked against the live lane list on every call. A lane that auto-close closed is off the list: `bridge_lane_state` says it was closed, and its receipts, commands and question can still be read by name. A new task or command for it is refused with the `pots lane restore` step. While a lane is still closing, a task is saved (the reply has a `note`) and a command is refused. Enqueue, receipt and cancel require it; status may omit it to list all names and bounded queue observations. Example enqueue arguments: `{"connection":"alpha","id":"<fresh lowercase UUID>","prompt":"<approved instruction>"}`. The list of connections is read fresh on every call, so a newly registered session needs no adapter restart. Every selected setup is revalidated against its captured binding on each call; malformed/stale bindings are refused. Queues, receipts, cancellation and locks remain independent, including identical plan UUIDs in different explicitly selected sessions. No broadcast, default target or network listener exists.
 
 This is application-level scope, not an OS sandbox. An enabled Node process runs with the Windows account's capabilities. Per-tool host approval is host-controlled: enqueue showed Allow once in the observed Desktop test, while a repeated cancellation was reported without a popup despite Needs approval. Explicit user-request/session semantics remain uncertain; do not promise a separate popup for every call. Owner task authority and native OMP permissions still apply. No blanket Always allow is required by this adapter.
 

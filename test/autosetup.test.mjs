@@ -169,13 +169,11 @@ test('automatic setup registers only after the private setup is complete and kee
   assert.ok(await fs.readFile(path.join(f.root, 'credentials', 'controller.json')));
 });
 
-test('failed uninstall registration retains the completed private setup without a stale lock', async t => {
+test('a failed uninstall registration on a first install leaves no install folder behind', async t => {
   const f = await fixture(t);
   f.deps.registerUninstall = async () => { throw Error('synthetic registry refusal'); };
   await assert.rejects(f.run({ name: 'registration-fails' }), /synthetic registry refusal/);
-  assert.ok(await fs.readFile(path.join(f.root, 'local-setup.json')));
-  assert.ok(await fs.readFile(path.join(f.root, 'credentials', 'controller.json')));
-  assert.equal(await fs.lstat(path.join(f.root, 'setup.lock')).then(() => true, e => e.code === 'ENOENT'), true);
+  await assert.rejects(fs.lstat(f.root), { code: 'ENOENT' });
 });
 
 test('every saved session is connected without a question: each gets its own state folder, connection, controller record and launcher', async t => {

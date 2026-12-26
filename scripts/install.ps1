@@ -4,8 +4,8 @@
 #
 # It finds the newest release (prereleases included, the same rule the updater and Start use), downloads the update
 # bundle with the GitHub CLI, checks its sha256 against the digest GitHub published, and only then runs the bundle's
-# own `install` command. Nothing is installed if a step before that fails. Once the bundle's install has started, a
-# problem it reports leaves what it finished, and running pots install again is safe. It needs Node.js 22+ and the
+# own `install` command. Nothing is installed if a step before that fails. Once the bundle's install has started,
+# running this line again is safe. It needs Node.js 22+ and the
 # GitHub CLI (gh) already logged in; it asks nothing else.
 $ErrorActionPreference = 'Stop'
 # The repository and the host are fixed on purpose: the pasted line names github.com itself (--hostname, -R github.com/...), the script forces
@@ -86,7 +86,7 @@ try {
     Write-Host 'Unpacking and installing...'
     Expand-Archive -LiteralPath $zip -DestinationPath (Join-Path $work 'bundle')
     & node (Join-Path $work 'bundle\bin\bridge.mjs') install
-    if ($LASTEXITCODE -ne 0) { Write-Host 'Setup reported a problem. The lines above say what it is and what to do; running pots install again is safe.'; $global:LASTEXITCODE = 1; $failed = $true }
+    if ($LASTEXITCODE -ne 0) { Write-Host 'Setup reported a problem. The lines above say what it is and what to do; running this line again is safe.'; $global:LASTEXITCODE = 1; $failed = $true }
 } catch {
     Write-Host ('Pi on the Side was not installed. ' + $_.Exception.Message)
     $global:LASTEXITCODE = 1; $failed = $true

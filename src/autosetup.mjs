@@ -1,4 +1,4 @@
-import {showProgress,windowsPermissions,registerInstallation,trackClaudeCode,completeClaudeCode,claudeIntegration,trackAssistants,windowsRegistry,uninstallDefaults,removeSaved,REVIEW,HELPER_FILES,LAUNCH_SCRIPT} from './uninstall.mjs';
+import {showProgress,windowsPermissions,registerInstallation,trackClaudeCode,completeClaudeCode,claudeIntegration,trackAssistants,windowsRegistry,uninstallDefaults,removeSaved,installationId,REVIEW,HELPER_FILES,LAUNCH_SCRIPT} from './uninstall.mjs';
 export {windowsPermissions} from './uninstall.mjs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
@@ -12,10 +12,10 @@ import { createCredential, acquireController, CONTROLLER_ERRORS, CREDENTIAL_UNRE
 import { detectHost } from './host.mjs';
 import { windowsProcesses } from './live.mjs';
 import { NAME, MAX_CONNECTIONS, CONNECTION_ERRORS, REGISTRY_BUSY, readConnections, registerConnection, closeConnection, loadConnection, dropUnavailableConnections, removedSessions, say } from './connections.mjs';
-import { compareVersions, isOurLauncher, localRelease, prepareManagedRuntime, startCheck, UPGRADE_ERRORS, MESSAGES as UPDATE_MESSAGES } from './update.mjs';
+import { compareVersions, isOurLauncher, localRelease, prepareManagedRuntime, startCheck, pruneUnusedVersions, UPGRADE_ERRORS, MESSAGES as UPDATE_MESSAGES } from './update.mjs';
 import { configureAssistants, claudeCommand, windowsTasks } from './clients.mjs';
 import { resumeOptions, installCoordinatorResume, autoResumeOptions, applyResumeTask, logProblem, selfTest, wakeupsOffFile, wakeupsOnFile, WAKEUPS_ON_AGAIN, WAKEUPS_FORGOTTEN } from './coordinator-resume-setup.mjs';
-import { ensureWatchSettings, validateWatchSettings, WATCH_FILES } from './lane-watch.mjs';
+import { ensureWatchSettings, validateWatchSettings, WATCH_DEFAULTS, WATCH_FILES } from './lane-watch.mjs';
 import { modelRolesStatus } from './model-setup.mjs';
 import { ownNode, refreshCopy } from './node-runtime.mjs';
 
@@ -440,7 +440,14 @@ async function planLauncher(folder, settings, script, root, state, listed) {
       await fs.rm(settingsFile, { force: true }); await fs.rm(scriptFile, { force: true }); await fs.rmdir(folder).catch(() => {});
       throw error;
     }
-    return { rewrite: null, created: true };
+    return { rewrite: null,
+      // Undo of this run's new launcher: only files that still hold exactly what was written.
+      async remove() {
+        for (const [file, now] of [[settingsFile, Buffer.from(JSON.stringify(settings) + '\n')], [scriptFile, Buffer.from(script)]]) {
+          if ((await fs.readFile(file).catch(() => null))?.equals(now)) await fs.unlink(file);
+        }
+        await fs.rmdir(folder).catch(() => {});
+      } };
   }
   const before = { settings: await fs.readFile(settingsFile), script: await fs.readFile(scriptFile) };
   const next = { settings: Buffer.from(JSON.stringify(settings) + '\n'), script: Buffer.from(script) };
@@ -552,6 +559,48 @@ async function installCommand(deps, launcher) {
 
 const projectName = cwd => { const generated = path.basename(cwd).toLowerCase().replace(/[^a-z0-9-]/g, '-').replace(/^-+|-+$/g, '').slice(0, 20) || 'session'; return /^[a-z]/.test(generated) ? generated : 's-' + generated.slice(0, 18); };
 
+// A lane state folder Setup made that nothing ever used: only the setup files, no lock, no plan, no result, and nothing in
+// control but watcher settings that are still the defaults. Deleted file by file; anything else in it keeps the whole folder.
+async function removeUnusedState(folder, sessionId) {
+  try {
+    await plain(folder, true);
+    const files = ['config.json', 'launch.json', `controller-${sessionId}.json`], dirs = ['control', 'plans', 'receipts'];
+    const names = await fs.readdir(folder);
+    if (names.some(name => !files.includes(name) && !dirs.includes(name))) return false;
+    const settings = await readJson(path.join(folder, 'config.json'));
+    if (settings.sessionId !== sessionId || !same(settings.root, folder)) return false;
+    const watch = path.join(folder, 'control', WATCH_FILES.settings), inControl = await fs.readdir(path.join(folder, 'control'));
+    if (inControl.some(name => name !== WATCH_FILES.settings) || (inControl.length && JSON.stringify(await readJson(watch)) !== JSON.stringify(WATCH_DEFAULTS))) return false;
+    for (const name of ['plans', 'receipts']) if (names.includes(name) && (await fs.readdir(path.join(folder, name))).length) return false;
+    for (const name of names.filter(name => files.includes(name))) await plain(path.join(folder, name));
+    if (inControl.length) await fs.unlink(watch);
+    for (const name of names) await (files.includes(name) ? fs.unlink : fs.rmdir)(path.join(folder, name));
+    await fs.rmdir(folder);
+    return true;
+  } catch { return false; }
+}
+
+// After a verified install: lane folders under the install that nothing names (no lane on the list or in its kept copies, no launcher)
+// and that were never used are what a failed install leaves, so they go. Nothing is removed while another setup step is at work.
+async function pruneUnusedStates(root) {
+  const lockFile = path.join(root, 'setup.lock');
+  let lock, removed = 0;
+  try { lock = await acquireLock(lockFile); } catch { return removed; }
+  try {
+    const connections = path.join(root, 'connections'), named = new Set();
+    const name = folder => { if (typeof folder === 'string') named.add(path.resolve(folder).toLowerCase()); };
+    for (const row of (await readConnections(connections)).connections) name(row.root);
+    for (let i = 1; i <= 5; i++) for (const row of (await readJson(path.join(connections, `connections.json.bak${i}`)).catch(() => ({}))).connections ?? []) name(row?.root);
+    for (const launcher of await fs.readdir(path.join(root, 'launchers'))) name((await readJson(path.join(root, 'launchers', launcher, 'launch-settings.json')).catch(() => ({}))).state);
+    for (const id of await fs.readdir(path.join(root, 'sessions'))) {
+      const folder = path.join(root, 'sessions', id);
+      if (!named.has(folder.toLowerCase()) && await removeUnusedState(folder, id)) removed++;
+    }
+  } catch { /* a list that cannot be read names nothing, so nothing more is removed */ }
+  finally { await lock.close().catch(() => {}); await unlinkRetry(lockFile); }
+  return removed;
+}
+
 // Binds ONE saved session: its own state folder (plans, queue, receipts, controller record), a registry entry and a launcher.
 // Used by Setup for every saved session it finds and by the assistant adapter for a session saved later. An existing
 // session keeps the choices it already has; a new one gets `options` or the defaults. `undo` collects the steps that put
@@ -575,6 +624,9 @@ async function bindSession({ root, credentialFile, connectionsFolder, executable
   // A stored choice wins over what a session says: a session that was open at the time could not be updated.
   const chosenWakeups = options.coordinatorWakeups ?? await storedWakeups(root) ?? existing?.coordinatorWakeups ?? sibling?.coordinatorWakeups ?? true;
   undo?.push(() => configFiles.restore());
+  // A folder this bind creates goes again if the whole install fails.
+  const newFolder = ownFolder && !await exists(state);
+  if (newFolder) undo?.push(async () => { if (await exists(state) && !await removeUnusedState(state, selected.sessionId)) return { left: [`The new lane folder ${state} was used in the meantime, so it was left.`] }; });
   let bound;
   try { bound = await setup(selected.file, state, { locate: async () => bind?.launch.executable ?? executable, detect, coordinatorWakeups: chosenWakeups, clients: chosenClients, keepWhenOpen: true }); } finally { await configFiles.after(); }
   if (bound.sessionId !== selected.sessionId || !same(bound.cwd, selected.cwd) || !same(bound.sessionFile, selected.file)) fail('automatic setup records differ; inspect locally');
@@ -588,6 +640,7 @@ async function bindSession({ root, credentialFile, connectionsFolder, executable
   try { launcherPlan = await planLauncher(launcherFolder, launchSettings, LAUNCH_SCRIPT, root, state, Boolean(prior)); }
   // A lane whose launcher cannot be planned must not stay on the list as a row nobody can start: take only its row off again.
   catch (e) { if (added) await closeConnection(connectionsFolder, name, { remember: false }).catch(() => {}); throw e; }
+  if (launcherPlan.remove) undo?.push(() => launcherPlan.remove());
   const quote = value => "'" + value.replaceAll("'", "''") + "'";
   return { bound, launcherFolder, launcherPlan, retired: added?.retiredFinishedLanes ?? [],
     row: { name, project: selected.cwd, sessionId: selected.sessionId, stateFolder: state, created: bound.created, controller, launcher: path.join(launcherFolder, 'Start-OMP.ps1'),
@@ -681,7 +734,26 @@ async function installOnce(options, deps) {
   // One connection name can only name one project.
   if (options.name !== undefined && usable.length !== 1) fail('invalid automatic setup options');
   const permissions = deps.permissions;
-  if (await exists(root)) {
+  // A run that made the install folder and then fails takes it away again.
+  const newRoot = !await exists(root);
+  let runtime;
+  // Only Setup's own files are deleted and then empty folders: anything somebody else put there keeps the whole folder as it is.
+  const discardRoot = async () => {
+    if (!newRoot) return;
+    try {
+      const own = ['local-setup.json', 'credentials/controller.json', 'node/checked.txt'], folders = [];
+      for (const entry of await fs.readdir(root, { recursive: true, withFileTypes: true })) {
+        const file = path.join(entry.parentPath ?? entry.path, entry.name), rel = path.relative(root, file).split(path.sep).join('/');
+        if (rel.startsWith('runtime/current/') || rel === 'runtime/current') continue;
+        if (entry.isDirectory()) folders.push(file); else if (!own.includes(rel)) return;
+      }
+      if (await exists(runtimeTarget(root)) && !await runtime?.discard?.()) return;
+      for (const name of own) await fs.rm(path.join(root, ...name.split('/')), { force: true });
+      for (const folder of folders.sort((a, b) => b.length - a.length)) await fs.rmdir(folder);
+      await fs.rmdir(root);
+    } catch { /* what cannot be taken away stays, and the next run uses it */ }
+  };
+  if (!newRoot) {
     await plain(root, true);
     if (!await isManagedRoot(root)) fail('existing folder is not a managed private setup; choose a new --root');
     await permissions.verify(root);
@@ -694,6 +766,7 @@ async function installOnce(options, deps) {
   }
   let lock;
   try { lock = await acquireLock(path.join(root, 'setup.lock')); } catch (e) { if (e.code === 'EEXIST') fail(SETUP_BUSY); throw e; }
+  let discard = false;
   try {
     // An older folder recognised by its install pointer has no marker yet; add it so later runs and uninstall know the folder.
     if (!await exists(path.join(root, 'local-setup.json'))) await writeJson(path.join(root, 'local-setup.json'), MARKER, true);
@@ -723,6 +796,7 @@ async function installOnce(options, deps) {
       Promise.race([settled.then(() => true), sleep]).then(async inTime => { const more = await rollBack(undo); return { inTime, more }; }).then(async ({ inTime, more }) => {
         const left = [...leftOver, ...more];
         await lock.close().catch(() => {}); await unlinkRetry(path.join(root, 'setup.lock'));
+        if (!left.length && (inTime || !uncovered)) await discardRoot();
         // A step that was still running after 10 seconds and has no undo yet is not covered: say so instead of "undone".
         (deps.stdout ?? console.log)(INSTALL_STOPPED + ' ' + (left.length ? `Some of what it had started could not be undone: ${left.join(' ')} Run \`pots install\` again; that is safe and repairs it.`
           : !inTime && uncovered ? 'Connecting your assistants was still running after 10 seconds, so part of it may not be undone. Run `pots install` again; that is safe and repairs it.'
@@ -733,10 +807,14 @@ async function installOnce(options, deps) {
     for (const signal of Object.keys(STOPS)) process.on(signal, onStop);
     try {
     deps.progress?.('Copying the program files...');
-    const runtime = await installRuntime(root, backup, deps.startCheck, deps.updateIo), credentialFile = path.join(root, 'credentials/controller.json');
+    runtime = await installRuntime(root, backup, deps.startCheck, deps.updateIo);
+    const credentialFile = path.join(root, 'credentials/controller.json');
+    undo.push(() => runtime.rollback());
     // The bridge, the launchers and the wake-up watchdog run on Pi on the Side's own copy of Node. Any problem keeps the Node already in use.
     const priorNode = (await readJson(path.join(root, 'uninstall-record.json'), 1048576).catch(() => ({}))).nodeExecutable;
     if (deps.ownNode) deps.progress?.('Checking Node (a download from nodejs.org, if needed, can take a few minutes)...');
+    const nodeFolder = path.join(root, 'node'), copies = () => fs.readdir(nodeFolder).catch(() => []), hadCopies = new Set(await copies());
+    if (deps.ownNode) undo.push(async () => { for (const name of await copies()) if (name.startsWith('node-') && !hadCopies.has(name)) await fs.rm(path.join(nodeFolder, name), { recursive: true, force: true }); });
     const own = deps.ownNode ? await deps.ownNode({ root, permissions, env: deps.env, say: text => (deps.stderr ?? console.error)(text) }) : { exe: null, notes: [] };
     const systemNode = own.system ?? deps.nodeExecutable;
     if (own.exe) deps = { ...deps, nodeExecutable: own.exe };
@@ -758,7 +836,7 @@ async function installOnce(options, deps) {
     // The saved notes and lane starter files go back first; a file this install already has is never written over.
     let savedLeft = false;
     if (saved) {
-      const copies = saved.files.filter(name => name === 'coordinator-resume/handoff.md' || name.startsWith('lane-starter/')), tracked = trackFiles();
+      const copies = saved.files.filter(name => name === 'coordinator-resume/handoff.md' || name === 'lane-auto-close.json' || name.startsWith('lane-starter/')), tracked = trackFiles();
       await tracked.before(copies.map(name => path.join(root, name))); undo.push(() => tracked.restore());
       try {
         for (const name of copies) {
@@ -772,6 +850,8 @@ async function installOnce(options, deps) {
     const context = { root, credentialFile, connectionsFolder, executable, detect: deps.detect, options, names: saved?.names, node: deps.nodeExecutable, cli: runtime.launcher, undo };
     const bound = [], skipped = []; let firstError;
     deps.progress?.(`Connecting ${chosen.length} saved ${chosen.length === 1 ? 'session' : 'sessions'}...`);
+    const listTrack = trackFiles(), listFile = path.join(connectionsFolder, 'connections.json');
+    await listTrack.before([listFile]); undo.push(() => listTrack.restore());
     for (const [index, selected] of chosen.entries()) {
       if (index && index % 10 === 0) deps.progress?.(`  ${index} of ${chosen.length} done...`);
       try { bound.push(await bindSession(context, selected)); }
@@ -781,6 +861,7 @@ async function installOnce(options, deps) {
           ...(known.has(selected.sessionId) || options.session ? {} : { unlisted: true }) });
       }
     }
+    await listTrack.after();
     if (!bound.length) throw firstError ?? new Error(AUTO_ERRORS[2]);
     // The shared assistant files and the reported choices follow one connection, always the same one: a connection that was already there
     // comes before a new one, then the lowest name. Discovery order and adding a project can then never change them.
@@ -805,7 +886,7 @@ async function installOnce(options, deps) {
     const openSessions = deps.openSessions ? await deps.openSessions().catch(() => 1) : 0;
     // The switches. Until here the new copy was only added and verified; each one below is undone if a later one fails.
     halt();
-    await runtime.commit(); undo.push(() => runtime.rollback());
+    await runtime.commit();
     for (const item of bound) if (item.launcherPlan.rewrite) { await item.launcherPlan.rewrite(backup); undo.push(() => item.launcherPlan.undo()); }
     const claudeFile = instructionFiles.find(file => path.basename(file) === 'claude-skill.md');
     halt();
@@ -863,6 +944,9 @@ async function installOnce(options, deps) {
       // An upgrade over an older install must never be blocked by an old leftover Setup cannot verify: the assistants are connected,
       // the old files stay untouched, and only the uninstall list is not brought up to date.
       const upgrading = await exists(path.join(root, 'uninstall-record.json'));
+      // The Installed apps entry this run adds goes again if a later step fails.
+      const id = installationId(root);
+      if (deps.registry && !await deps.registry.read(id).catch(() => true)) undo.push(() => deps.registry.remove(id));
       try {
         try { await deps.registerUninstall(root, { nodeExecutable: deps.nodeExecutable, uninstallNode: systemNode, coordinatorInstructions, coordinatorResume: resume, added }); }
         catch (e) { if (!upgrading || e?.constructor !== Error || e.message !== 'uninstall refused: unverified install file') throw e; recordLeft = true; }
@@ -921,11 +1005,17 @@ async function installOnce(options, deps) {
     } catch (e) {
       leftOver = await rollBack(undo);
       if (leftOver.length) e.left = leftOver;
+      else {
+        discard = true;
+        // Everything is as it was, so the copies this run made of what it replaced are no longer needed.
+        if (backup.folder) { await fs.rm(backup.folder, { recursive: true, force: true }).catch(() => {}); await fs.rmdir(path.dirname(backup.folder)).catch(() => {}); }
+      }
       throw e;
     } finally { for (const signal of Object.keys(STOPS)) process.off(signal, onStop); settle(); }
   } finally {
     // The install is already finished or has failed for its own reason: a lock a scanner still holds must not replace either.
     await lock.close().catch(() => {}); await unlinkRetry(path.join(root, 'setup.lock'));
+    if (discard) await discardRoot();
   }
 }
 
@@ -1015,6 +1105,9 @@ async function cleanUpOlder(result, deps) {
   result.cleanup = cleanup;
   if (!await verifyNewCopy(result, deps)) { result.summary.push(NOT_VERIFIED); return; }
   cleanup.verified = true;
+  cleanup.lanesRemoved = await pruneUnusedStates(result.installRoot);
+  cleanup.versionsRemoved = await pruneUnusedVersions(path.dirname(result.cliLauncher)).catch(() => 0);
+  if (cleanup.lanesRemoved || cleanup.versionsRemoved) result.summary.push(`Removed what an earlier install that did not finish left behind: ${[cleanup.lanesRemoved && plural(cleanup.lanesRemoved, 'unused lane folder', 'unused lane folders'), cleanup.versionsRemoved && plural(cleanup.versionsRemoved, 'unused copy of the program', 'unused copies of the program')].filter(Boolean).join(' and ')}.`);
   const backups = await pruneBackups(result.installRoot, result.backupFolder);
   Object.assign(cleanup, { left: backups.left, backupsRemoved: backups.removed });
   result.backupsRemoved = backups.removed;

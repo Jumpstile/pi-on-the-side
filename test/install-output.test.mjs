@@ -312,5 +312,7 @@ test('an install over lanes that have their own state folders keeps them and ski
     processes: async () => [], tasks: undefined, audit: undefined, progress: undefined, integration: { file: path.join(f.root, 'none.json'), read: async () => null },
     recover: async root => { const box = root + '.box', to = path.join(box, 'installation'); await fs.mkdir(box); await fs.rename(root, to); return to; } });
   assert.equal(removed.status, 'uninstalled', JSON.stringify(removed));
-  await fs.stat(state); // the lane's own folder is not part of the install and stays
+  // The lane's logs, queue and records go with the program; a folder that held nothing else goes too, the folder around it stays.
+  await assert.rejects(fs.stat(state), { code: 'ENOENT' });
+  await fs.stat(path.dirname(state));
 });

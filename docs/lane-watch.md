@@ -26,6 +26,7 @@ No push path into an open Claude or ChatGPT chat is used by the watcher: this re
 
 The watcher runs **inside the launcher window** that Setup creates (`bridge start`, the generated `Start-OMP.ps1`). It is one low-priority timer in that same process:
 
+- after an upgrade, a running lane takes up the newer watcher within about a minute; lanes started with an earlier version than 1.0.26 keep their old watcher and old automatic recovery until you close and restore them;
 - it starts when the lane starts, before OMP is launched;
 - it stops when OMP exits, then writes the `GONE` and `STOP` lines;
 - it adds no console window, no Startup entry, no scheduled task and no second process (the separate wake-up watchdog that reads these lanes has its own scheduled task; see [coordinator resume](coordinator-resume.md));
@@ -50,6 +51,7 @@ Per lane, in that lane's private `control` folder (the same folder as `lane-even
 | --- | --- |
 | `lane-watch.log` and `lane-watch.log.1` | Append-only change log, at most 64 KiB each; the older file is replaced when the newer fills up |
 | `lane-watch-state.json` | Latest state, replaced atomically |
+| `auto-close-state.json`, `auto-close-request.json`, `auto-closed.json` | Only with `pots lane auto-close` on: why a lane stays open, the request to close it, and the mark that it was closed |
 | `lane-watch-cursor.json` | The last log number already shown to the coordinator |
 | `lane-watch-recovery.json` | The newest automatic recovery (what was done, when, which try, whether the 3 tries are used up); removed when the lane starts again |
 | `lane-limits.json` | The time and cost limits the lane was started with, used again by `pots lane restore` |
@@ -81,7 +83,7 @@ Per lane, in that lane's private `control` folder (the same folder as `lane-even
 | `BUSY` | Busy again after an `IDLE` was reported | `pid`, `src` |
 | `STOPPED` | Instead of `IDLE`: the lane is ready for a message, but the last model reply in its saved session ended in an error (a rate limit, or another provider error) and nothing came after it. It reads the saved session, so it is also said again after `pots lane restore`. The reader adds plain words after the line, for example `stopped by a rate limit; try again after 8:59 pm (the lane's local time)`, or `ready to retry: run pots lane retry <name>` once the wait is over | `pid`, `since`, `reason` (`rate_limited`, `model_error`), `retry` (when a rate limit allows another try), `src` |
 | `QUESTION` | The lane is busy because OMP's `ask` tool is waiting for a person's answer (the question was started and has no result). Said once per question. Answer or cancel it in the lane's own window: restoring the lane runs the same question again | `pid`, `since` (when it was asked) |
-| `NOTRESPONDING` | The saved session shows that the lane has stopped answering. A lane that can recover itself then does so, unless its tools are still using CPU, which the line says with `tools=busy` (see [Recovery by itself](#recovery-by-itself)); otherwise close that lane's window and run `pots lane restore <name>` | `pid`, `since`, `tools` (`busy`, only while a tool is using CPU) |
+| `NOTRESPONDING` | The saved session shows that the lane has stopped answering. A lane that can recover itself then does so, unless a tool call has not finished (`tools=open`) or a tool is still using CPU (`tools=busy`) (see [Recovery by itself](#recovery-by-itself)); otherwise close that lane's window and run `pots lane restore <name>` | `pid`, `since`, `tools` (`busy` while a tool is using CPU, `open` while a tool call has no result) |
 | `RECOVER` | The watcher is about to recover the lane itself (written before it acts). The reader adds plain words after the line, for example `recovering by itself: asking it to continue (try 1 of 3)` | `action` (`continue`, `restart`), `count` (try number for this stall), `since` (when the stall began) |
 | `OWNERNEEDED` | The 3 tries are used up and the lane is still stalled; nothing more is done for this stall. Said once per stall | `action`, `count`, `since` |
 | `RESULT` | A group of result files is complete and has stopped changing | `prefix` (`-` for the bare names; the file-name prefix with unusual characters replaced and cut at 64 characters; it is your own file naming, so treat it as visible metadata), `files` |
@@ -99,13 +101,13 @@ A short turn that starts and ends between two checks is reported as `BUSY` then 
 
 The watcher normally waits 5 minutes without a reply. It gives an open tool call or a child process that is still using CPU longer before it says `NOTRESPONDING`: 30 minutes by default, set with `workGraceMs` below. A question still waits for a person.
 
-**A lane whose tools are still using CPU is never restarted by itself** (on Windows). You are told instead: the `NOTRESPONDING` line carries `tools=busy` and says so in words. The restart follows once the tools have used no CPU and the saved session has not grown for 5 minutes. A tool here is any process the lane started, apart from the second OMP process that runs the lane itself (its screen uses CPU even when the lane is stuck). If the CPU use cannot be measured, the lane is not restarted either. So a tool that loops for ever is left running until you close the lane's window.
+**A lane with a tool call that has not finished is never restarted by itself**, whether or not the tool is using CPU: a download, a remote check or a timer can wait for hours without using any. Nor is a lane whose tools are still using CPU (on Windows), for example a background job. You are told instead: the `NOTRESPONDING` line carries `tools=open` or `tools=busy` and says so in words. A lane with no tool call open is restarted once nothing has used CPU and the saved session has not grown for 5 minutes. A tool here is any process the lane started, apart from the second OMP process that runs the lane itself (its screen uses CPU even when the lane is stuck). If the CPU use cannot be measured, the lane is not restarted either. So a tool that hangs or loops for ever is left running until you close the lane's window.
 
 | Situation | What is done |
 | --- | --- |
 | Stopped by a rate limit or another model error | Waits until the time the provider gave (or 5 minutes when none was given), then queues one `continue` the normal way |
-| Not responding, and no tool is using CPU | On Windows, closes the lane and the processes it started, including any tool that is waiting and using no CPU. Restores it and queues `continue` only after confirming they closed. If it cannot confirm that, it does not restore the lane. |
-| Not responding, and a tool is still using CPU | Nothing but the line. The restart above follows only after 5 minutes without CPU use |
+| Not responding, with no tool call open and nothing using CPU | On Windows, closes the lane and the processes it started. Restores it and queues `continue` only after confirming they closed. If it cannot confirm that, it does not restore the lane. |
+| Not responding, and a tool call is open or a tool is still using CPU | Nothing but the line. The restart above follows only after the call has its result and nothing has used CPU for 5 minutes |
 | Waiting for an answer to a question | Nothing. The question is only shown. OMP can answer a waiting question by itself after a timeout, but it uses the answers the model preselected, which is a guess, and a restore asks the same question again |
 
 Rules for every action: at most 3 tries per stall, at least 10 minutes apart. The count starts again only after the lane replies (also while it is still busy, which writes no line), or when the lane is started again with a new watcher. If it still does not answer after the third try, `pots lane list` and the status tools say the owner is needed. Nothing is done for a lane that finished normally or that the owner closed. A lane needs a watcher to recover by itself.
@@ -191,7 +193,7 @@ ChatGPT reaches this PC only through the local desktop (STDIO) connection descri
 - **Setup** adds the watcher automatically as a normal step: the runtime copy contains it, and Setup writes `lane-watch.json` once (kept if you edited it). No question is asked and no Startup entry is created. The `setup-auto` result (JSON) lists the watcher, its settings and the coordinator command; `pots install` does not print them.
 - **Prerequisites**: Node 22 or newer and OMP (any version, as for the rest of Pi on the Side), and starting lanes with the generated launcher.
 - **Older installs**: the runtime file list changed (see the [changelog](../CHANGELOG.md)), and an update run by an older version (v0.2.11 or earlier) cannot apply a bundle with a changed list by itself. Run `pots install` from the new release instead: it upgrades in place in one step and the install then contains the watcher. See [updates](update.md#upgrading-with-setup).
-- **Uninstall** removes the watcher with the rest of the install: the runtime copy and the five `lane-watch*` data files per lane are recognised as owned and removed like the lane events. If you choose to keep your settings, the newest `lane-watch.json` is first copied to the saved settings folder next to the install folder.
+- **Uninstall** removes the watcher with the rest of the install: the runtime copy and the `lane-watch*` data files of each lane are recognised as owned and removed like the lane events. If you choose to keep your settings, the newest `lane-watch.json` is first copied to the saved settings folder next to the install folder.
 - **Turn off** per lane: set `"enabled": false`. The launcher prints that the watcher is off.
 
 ## Limits

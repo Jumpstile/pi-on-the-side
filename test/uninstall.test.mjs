@@ -191,6 +191,21 @@ test('a private-permission refusal stops uninstall before the wake-up task is re
   assert.deepEqual([stuck.installations[0].reason, stuck.installations[0].recovery, stuck.installations[0].registryRetained], ['recovery-kept', kept, true]);
 });
 
+test('an install with the auto-close setting, a closed lane and its notes uninstalls; the setting follows the answer about settings', async t => {
+  for (const settings of ['keep', 'remove']) {
+    const f = await fixture(t), lane = path.join(f.root, 'sessions', sessionId), setting = JSON.stringify({ version: 1, enabled: true, minutes: 60 });
+    await fs.mkdir(path.join(lane, 'control'), { recursive: true }); await fs.mkdir(path.join(f.root, 'auto-closed'));
+    await fs.writeFile(path.join(f.root, 'lane-auto-close.json'), setting);
+    await fs.writeFile(path.join(f.root, 'auto-closed', 'shut.json'), JSON.stringify({ name: 'shut', root: lane, binding: { sessionId }, at: 1 }));
+    for (const name of ['auto-closed.json', 'auto-close-state.json', 'auto-close-request.json']) await fs.writeFile(path.join(lane, 'control', name), '{}');
+    const result = await uninstall(f.root, { confirmOffline: true, settings }, f.deps), part = result.installations[0];
+    assert.equal(result.status, 'uninstalled', part.note);
+    assert.equal(await exists(f.root), false);
+    if (settings === 'keep') assert.equal(await fs.readFile(path.join(part.savedTo, 'lane-auto-close.json'), 'utf8'), setting);
+    else assert.equal(await exists(path.join(f.base, 'Pi on the Side saved settings')), false);
+  }
+});
+
 test('removing the settings takes the whole install in one step, leaves no private copy and only affects the synthetic root', async t => {
   const f = await fixture(t);
   assert.equal((await uninstall(f.root, { confirmOffline: true, settings: 'remove' }, f.deps)).status, 'uninstalled');
@@ -1100,4 +1115,28 @@ test('the Settings > Apps window asks about a saved API key and changed files to
     assert.match(asked[0], /Other tools on this PC may use it/);
     assert.ok(asked[1].includes(script), asked[1]);
   }
+});
+
+test('keeping the settings also copies the choices and lane watcher settings of a lane that keeps its own folder', async t => {
+  const f = await fixture(t), own = path.join(f.base, 'my-lane-state');
+  await fs.mkdir(path.join(own, 'control'), { recursive: true }); await fs.mkdir(path.join(f.root, 'connections'));
+  await fs.writeFile(path.join(f.root, 'connections', 'connections.json'), JSON.stringify({ version: 1, connections: [{ name: 'mine', root: own, binding: { sessionId } }] }));
+  await fs.writeFile(path.join(own, 'config.json'), JSON.stringify({ clients: 'claude', coordinatorWakeups: false }));
+  await fs.writeFile(path.join(own, 'control', 'lane-watch.json'), 'edited watcher settings');
+  const result = (await uninstall(f.root, { confirmOffline: true, settings: 'keep' }, f.deps)).installations[0];
+  assert.equal(await fs.readFile(path.join(result.savedTo, 'lane-watch.json'), 'utf8'), 'edited watcher settings');
+  const manifest = JSON.parse(await fs.readFile(path.join(result.savedTo, 'saved-settings.json'), 'utf8'));
+  assert.deepEqual([manifest.clients, manifest.coordinatorWakeups, manifest.names[sessionId]], ['claude', false, 'mine']);
+  assert.equal(await fs.readFile(path.join(own, 'control', 'lane-watch.json'), 'utf8'), 'edited watcher settings', 'the lane folder itself is left as it is');
+});
+
+test('a permanent removal also deletes the logs, queue and records of a lane that keeps its own folder, and nothing else in it', async t => {
+  const f = await fixture(t), own = path.join(f.base, 'my-lane-state');
+  for (const dir of ['control', 'plans', 'receipts']) await fs.mkdir(path.join(own, dir), { recursive: true });
+  await fs.mkdir(path.join(f.root, 'connections'));
+  await fs.writeFile(path.join(f.root, 'connections', 'connections.json'), JSON.stringify({ version: 1, connections: [{ name: 'mine', root: own, binding: { sessionId } }] }));
+  await fs.writeFile(path.join(own, 'config.json'), JSON.stringify({ sessionId, root: own }));
+  for (const name of ['launch.json', `controller-${sessionId}.json`, 'control/lane-events.jsonl', 'control/lane-watch.log', 'notes-of-mine.txt']) await fs.writeFile(path.join(own, name), '{}');
+  assert.equal((await uninstall(f.root, { confirmOffline: true, settings: 'remove' }, f.deps)).status, 'uninstalled');
+  assert.deepEqual(await fs.readdir(own), ['notes-of-mine.txt']);
 });

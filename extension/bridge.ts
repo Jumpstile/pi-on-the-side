@@ -1,5 +1,8 @@
-import { askFinish, askPublish, askWait, config, isModelSelector, proveModel, readJson, same, Store, Supervisor, writeJson, LocalTrace, LaneEvents } from '../src/control.mjs';
+import { askFinish, askPublish, askWait, unlinkRetry, config, isModelSelector, proveModel, readJson, same, Store, Supervisor, writeJson, LocalTrace, LaneEvents } from '../src/control.mjs';
 import { COMMAND_HOLD_MS, INFLIGHT_MS, parseCommand } from '../src/commands.mjs';
+import { AUTO_CLOSE_MARK, AUTO_CLOSE_REQUEST, createProcessJob } from '../src/lane-close.mjs';
+import { planBusy } from '../src/lane-status.mjs';
+import { statSync } from 'node:fs';
 import type { ExtensionAPI, ExtensionContext } from '@mariozechner/pi-coding-agent';
 import { validateSavedSession, fence, reconcileAdmission, captureNativeAdmission, invokeNativeAdmission,
   observeNativeAdmission, reconcileNativeAdmission, commitNativeAdmission, nativeAssistantStamp, nativeCompactionEnd } from '../src/transcript.mjs';
@@ -539,6 +542,9 @@ export function createBridge(detect: () => Promise<string | null>, testHooks?: {
   modelProof?: { attempts?: number; delayMs?: number };
   restoredQuietMs?: number;
   stdin?: { emit(event: string, data: string): unknown };
+  closeWaitMs?: number;
+  processJob?: () => Promise<{ list(): number[] | null; console(): number[] | null; cycles(ids: number[]): string | null } | null>;
+  beforeCloseCheck?: () => void | Promise<void>;
 }) {
   return function bridge(pi: ExtensionAPI) {
   let supervisor: Supervisor | undefined, timer: any, bound: any, sessionContext: any, activeSessionFile: string | undefined, host: string | null = null;
@@ -553,6 +559,24 @@ export function createBridge(detect: () => Promise<string | null>, testHooks?: {
   // Local runtime observations contain only fixed metadata, never task/error text.
   // Its independent persistence lane never changes supervisor admission or receipts.
   let diagnosticLane = Promise.resolve(), diagnosticWriting = false, pendingDiagnostic: any;
+  // Closing a finished lane by itself (src/lane-close.mjs): the wrapper asks, and only this process can see the last things that matter.
+  let closing = false, inputWatched = false, lastInputAt = Date.now(), closeNonce: string | undefined;
+  let programs: { list(): number[] | null; console(): number[] | null; cycles(ids: number[]): string | null } | null = null;
+  const lanePrograms = () => { try { return programs?.list() ?? null; } catch { return null; } };
+  const laneWindow = () => { try { return programs?.console() ?? null; } catch { return null; } };
+  // Since when the same programs have been there without using the processor; null = could not be read.
+  let still = { text: '', at: Date.now() };
+  const programsStill = () => {
+    let text: string | null = null;
+    try { const ids = lanePrograms(); if (ids) text = programs!.cycles(ids.sort((a, b) => a - b)); } catch { /* stays null */ }
+    if (text !== still.text) still = { text: text ?? 'unreadable', at: Date.now() };
+    return text === null ? null : still.at;
+  };
+  // Nothing still running, or only the one helper the wrapper saw, unused for the whole wait.
+  const onlyIdlePython = (helper: unknown, waitMs: number) => {
+    const ids = lanePrograms(), since = programsStill();
+    return Boolean(ids) && (ids!.length === 0 || ids!.length === 1 && ids![0] === helper && since !== null && Date.now() - since >= waitMs);
+  };
   let tickCount = 0, lastTickAt: number | null = null;
   let lastTickFinishedAt: number | null = null, lastSupervisorError: string | null = null;
   let terminalConflictPending = false, terminalMessagePending: any, terminalPendingTicket: any, recentTerminal: any;
@@ -578,7 +602,7 @@ export function createBridge(detect: () => Promise<string | null>, testHooks?: {
   const snapshot = (phase: string) => {
     if (!bound) return Promise.resolve();
     const flag = (read: () => boolean) => { try { const value = read(); return typeof value === 'boolean' ? value : null; } catch { return null; } };
-    const record = { version: 1, bridgeVersion: '1.0.25', pid: process.pid, parentPid: process.ppid,
+    const record = { version: 1, bridgeVersion: '1.0.26', pid: process.pid, parentPid: process.ppid,
       processUptimeMs: processUptimeMs(), observedAt: Date.now(), phase, timerPresent: timer !== undefined, tickCount, lastTickAt,
       lastTickFinishedAt, idle: flag(() => sessionContext.isIdle()),
       pendingMessages: flag(() => sessionContext.hasPendingMessages()),
@@ -588,7 +612,8 @@ export function createBridge(detect: () => Promise<string | null>, testHooks?: {
         same(sessionContext.sessionManager.getSessionFile(), activeSessionFile)),
       supervisorPresent: Boolean(supervisor), supervisorClosed: supervisor?.closed ?? null,
       supervisorLockHeld: Boolean(supervisor?.lock), activeState: supervisor?.active?.row.state ?? null,
-      runPresent: supervisor?.run !== null && supervisor?.run !== undefined, lastSupervisorError, model: runningModel(sessionContext) };
+      runPresent: supervisor?.run !== null && supervisor?.run !== undefined, lastSupervisorError, model: runningModel(sessionContext),
+      autoClose: inputWatched && programs ? 1 : 0, programs: lanePrograms(), console: laneWindow(), programsStillSince: programsStill() };
     trace?.record('heartbeat', {idle:record.idle,pending:record.pendingMessages,sessionMatches:record.sessionMatches,cwdMatches:record.cwdMatches,sessionFileMatches:record.sessionFileMatches,closed:record.supervisorClosed,active:Boolean(record.activeState),ticks:tickCount});
     const file = path.join(bound.root, 'control', 'dispatch-diagnostic.json');
     // One writer and one latest snapshot: a slow filesystem cannot accumulate
@@ -861,7 +886,7 @@ export function createBridge(detect: () => Promise<string | null>, testHooks?: {
     tickCount = 0; lastTickAt = null; lastTickFinishedAt = null; lastSupervisorError = null; lastLaneIdle = undefined;
     // Event wakes handle verified terminal transitions; the bounded timer
     // also discovers queue updates with no native lifecycle event.
-    timer = ctx.setInterval(() => { observeLane(); wake(); }, 2000);
+    timer = ctx.setInterval(() => { observeLane(); void considerClose(); wake(); }, 2000);
     if (!automatic) notify(ctx, 'Bridge enabled for session ' + settings.sessionId + '. Local queue ready; desktop/provider availability is not verified.');
     observeLane();
     wake();
@@ -922,7 +947,7 @@ export function createBridge(detect: () => Promise<string | null>, testHooks?: {
   let wakePending = false, wakeQueued = false, idleRetry: NodeJS.Timeout | undefined, idleRetryCount = 0;
   const wake = (retryWhenBusy = false) => {
     const owned = supervisor, ctx = sessionContext;
-    if (!owned || !ctx || owned.closed) return;
+    if (!owned || !ctx || owned.closed || closing) return;
     if (wakeQueued) { wakePending ||= retryWhenBusy; return; }
     wakeQueued = true;
     const work = lane.then(async () => {
@@ -954,10 +979,59 @@ export function createBridge(detect: () => Promise<string | null>, testHooks?: {
       } else if (!wakePending) idleRetryCount = 0;
     });
   };
+  // Every reason to stay open that can be read without waiting. Anything that cannot be read counts as a reason.
+  const nothingLeft = (ctx: any, settings: any, owned: Supervisor, request: any) => {
+    try {
+      return supervisor === owned && !owned.closed && sessionContext === ctx && bound === settings && !owned.active && !owned.run && !owned.continuationPending &&
+        ctx.isIdle() === true && ctx.hasPendingMessages() === false && typeof ctx.shutdown === 'function' &&
+        typeof ctx.getAsyncJobSnapshot === 'function' && (ctx.getAsyncJobSnapshot()?.running?.length ?? 0) === 0 &&
+        ctx.ui.getEditorText() === '' && inputWatched && Date.now() - lastInputAt >= (testHooks?.closeWaitMs ?? request.waitMs) &&
+        onlyIdlePython(request.helper, testHooks?.closeWaitMs ?? request.waitMs) &&
+        Array.isArray(request.console) && laneWindow()?.join() === request.console.join() &&
+        ['goal', 'loop', 'plan'].every(mode => ctx.sessionModes.getState()[mode].status === 'inactive') &&
+        run.dialogs === 0 && !run.inFlight && !run.viewChanged && !run.compacting && !questionOpen(settings.root) &&
+        ctx.getPendingPlanReview() === undefined && ctx.getPendingToolApprovals().length === 0 &&
+        activeSessionFile !== undefined && statSync(activeSessionFile).size === request.size;
+    } catch { return false; }
+  };
+  const closeIfDone = async (ctx: any, settings: any, owned: Supervisor, request: any) => {
+    if (!nothingLeft(ctx, settings, owned, request)) return;
+    closing = true; // no task is taken from here on; once OMP was asked to close this is never taken back, because OMP keeps the request
+    const mark = path.join(settings.root, 'control', AUTO_CLOSE_MARK);
+    const stayOpen = async () => { closing = false; await unlinkRetry(mark); };
+    try {
+      await writeJson(mark, { version: 1, nonce: request.nonce, at: Date.now() });
+      await testHooks?.beforeCloseCheck?.();
+      // Looked at after the mark is written: a task sent meanwhile is seen here, or its sender sees the mark.
+      const store = new Store(settings);
+      if (!await planBusy(store) && !(await store.commandTickets()).length && nothingLeft(ctx, settings, owned, request)) {
+        ctx.shutdown();
+        return;
+      }
+    } catch { /* not certain: the lane stays open */ }
+    await stayOpen();
+  };
+  const considerClose = async () => {
+    const ctx = sessionContext, settings = bound, owned = supervisor;
+    if (closing || !ctx || !settings || !owned) return;
+    let request: any;
+    try { request = await readJson(path.join(settings.root, 'control', AUTO_CLOSE_REQUEST)); } catch { return; }
+    if (request?.version !== 1 || typeof request.nonce !== 'string' || request.nonce === closeNonce || !(Date.now() - request.at < 30000) ||
+        !(Number.isSafeInteger(request.waitMs) && request.waitMs > 0) || !Number.isSafeInteger(request.size)) return;
+    closeNonce = request.nonce;
+    lane = lane.then(() => closeIfDone(ctx, settings, owned, request)).catch(report);
+  };
   pi.on('session_start', async (_event, ctx) => {
     // Only the main session owns a bridge: another kind of context must not tear down a running one.
     if (ctx.agent.kind !== 'main') return;
     invalidateOwnership();
+    // Key presses and pastes in the lane's window: someone using it keeps the lane open.
+    lastInputAt = Date.now();
+    // One job per OMP process, made before the lane starts anything; kept across a reload of this extension.
+    // Only a lane opened with the option on gets the job object.
+    if (process.env.OMP_BRIDGE_CONFIG && process.env.OMP_BRIDGE_AUTO_CLOSE === '1') programs ??= await ((globalThis as any)[Symbol.for('pots.lane-programs')] ??= (testHooks?.processJob ?? createProcessJob)().catch(() => null));
+    const ui: any = (ctx as any).ui;
+    if (!inputWatched && (ctx as any).hasUI === true && typeof ui?.onTerminalInput === 'function') { ui.onTerminalInput(() => { lastInputAt = Date.now(); return undefined; }); inputWatched = true; }
     terminalConflictPending = true; supervisor?.interruptAdmission();
     // Stopping, binding and the automatic start run on the lane like /bridge enable and disable, so neither command can slip in between and be undone.
     const startup = lane.then(async () => {
@@ -1155,7 +1229,7 @@ export function createBridge(detect: () => Promise<string | null>, testHooks?: {
       session_clear: () => { run.clears++; }, mode_changed: () => { run.modes++; },
       tool_approval_requested: () => { run.dialogs++; }, plan_review_requested: () => { run.dialogs++; },
       tool_approval_resolved: () => { run.dialogs = Math.max(0, run.dialogs - 1); }, plan_review_resolved: () => { run.dialogs = Math.max(0, run.dialogs - 1); },
-      agent_view_changed: event => { run.viewChanged = ![event?.kind, event?.view, event?.agent?.kind].includes('main'); },
+      agent_view_changed: event => { run.viewChanged = event?.agentId !== undefined; }, // the main session has no agent id
     };
     const onCommandEvent = pi.on.bind(pi) as (name: string, handler: (event: unknown, ctx?: ExtensionContext) => void) => void;
     for (const [name, handler] of Object.entries(seeing)) onCommandEvent(name, (event, ctx) => {

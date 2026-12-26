@@ -36,7 +36,7 @@ export async function readStarterRecord(stateRoot) {
   } catch { return null; }
 }
 
-const textOf = content => typeof content === 'string' ? content
+export const textOf = content => typeof content === 'string' ? content
   : Array.isArray(content) ? content.filter(part => part?.type === 'text' && typeof part.text === 'string').map(part => part.text).join('\n') : '';
 // A task the bridge queued arrives as "[OMP bridge <id> step <n>]" and a new line before the text itself.
 const bodyOf = text => text.replace(/^\[OMP bridge [0-9a-f-]{36} step \d+\]\n/, '');

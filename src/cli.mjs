@@ -1,5 +1,5 @@
 import {uninstall,uninstallDefaults,personalDeps,extraFlags,EXTRA_FLAGS,askExtrasInTerminal,savedSettings,chooseSettings,askLine,uninstallNotes,UNINSTALL_ERRORS,REVIEW,reviewText} from './uninstall.mjs';
-import { registerConnection, closeConnection, closeFinishedConnections, laneOverview, savedLaneState, readConnections, loadConnections, loadConnectionsTidy, CONNECTION_ERRORS, MAX_CONNECTIONS } from './connections.mjs';
+import { registerConnection, closeConnection, closeFinishedConnections, laneOverview, savedLaneState, closedLanes, recordClosedLane, forgetClosedLane, readConnections, loadConnections, loadConnectionsTidy, CONNECTION_ERRORS, MAX_CONNECTIONS } from './connections.mjs';
 import { createCredential, acquireController, handoffController, withWriter, withoutControllerSecret, controllerText, insideLane, CONTROLLER_ERRORS } from './controller.mjs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
@@ -17,7 +17,7 @@ import { CANCEL_NOTE, CHECKOUT, defaultRootBase, defaultRootStates, diagnostic, 
   PROVIDER_AUTH, requireHost, setup } from './setup.mjs';
 import { applyUpdate, checkUpdate, installUpdate, MESSAGES as UPDATE_MESSAGES, noteOf, NOTES, REASONS, rollbackUpdate, runGh, startCheck, SUCCESS } from './update.mjs';
 import { autoSetup, autoDefaults, discoverSessions, inside, scratchFolder, resultDetails, resultMessage, NOTHING_LEFT, AUTO_ERRORS, INSTALL_STOPPED } from './autosetup.mjs';
-import { startLaneWatch, readNewWatchLines, readWatchStates, WATCH_DEFAULTS, WATCH_ERRORS } from './lane-watch.mjs';
+import { followUpgrades, startLaneWatch, readNewWatchLines, readWatchStates, WATCH_DEFAULTS, WATCH_ERRORS } from './lane-watch.mjs';
 import { resumeHealth, healthText, logProblem, WAKEUPS_ON_AGAIN } from './coordinator-resume-setup.mjs';
 import { appProcesses, laneChildCpu, runningClaudeDataDirs, stopLaneTree } from './live.mjs';
 import { clientLines, CHATGPT_INSTRUCTIONS_CHANGED } from './client-state.mjs';
@@ -25,19 +25,21 @@ import { COMMAND_IN_TASK, isFinishedView, say } from './commands.mjs';
 import { cancelTicket, proveTyping, sendCommand, statusLine, waitForTicket } from './lane-command.mjs';
 import { execFile } from 'node:child_process';
 import { creditCommand } from './credit-setup.mjs';
+import { AUTO_CLOSE_FILE, AUTO_CLOSE_REQUEST, AUTO_CLOSE_STATE, clearCloseFiles, closeMarked, createAutoCloser, DEFAULT_CLOSE_MINUTES, MAX_CLOSE_MINUTES, MIN_CLOSE_MINUTES, readAutoClose, readCloseMark, writeAutoClose } from './lane-close.mjs';
 
 // The usage line of `lane restore`: part of the usage text, and all that `pots lane restore --help` prints.
 const RESTORE_LINE = 'pots lane restore <name>  continue a lane that a restart or crash stopped, or put a closed lane back and continue it (it keeps the limits the lane was started with; limits typed here replace them; --window opens it in a new window when this shell cannot show OMP itself, such as a hidden or remote one)';
 // What bare `pots` prints, and the top of the usage text for a command that is not known.
 const COMMANDS = 'Pi on the Side! commands:\n' +
-  '  pots install     install or repair it and connect your saved OMP sessions (--no-coordinator-wakeups turns wake-ups off, --coordinator-wakeups on again)\n' +
+  '  pots install     install or repair it; the first install connects your saved OMP sessions (--no-coordinator-wakeups turns wake-ups off, --coordinator-wakeups on again; --use-saved-settings or --skip-saved-settings says whether to use settings an uninstall kept)\n' +
   '  pots upgrade     get the newest version\n' +
-  '  pots doctor      check wake-ups and OMP\'s advisor list (--fix-advisor to fix it)\n' +
+  '  pots doctor      check wake-ups and OMP\'s advisor list (--fix-advisor shows the fix, --fix-advisor --yes makes it)\n' +
   '  pots status      show what is installed and connected\n' +
   '  pots lane new <name> --task <file>  start a new lane on a task in its own folder, with your writer model, advisor and lane rules (see docs/lane-starter.md; --dry-run shows what it would do; --credit-first or --no-credit-first picks whether it uses your API credit first, Windows only)\n' +
   `  ${RESTORE_LINE}\n` +
   '  pots lane close <name>    take a lane that is not running off the list to free a place (its saved session is not touched)\n' +
   '  pots lane close --finished  take every finished lane off the list at once (one lane always stays)\n' +
+  `  pots lane auto-close on [minutes] | off  close a finished lane's OMP by itself after that long with nothing left to do, and take it off the list (off unless you turn it on; ${DEFAULT_CLOSE_MINUTES} minutes unless you say otherwise; pots lane auto-close shows the setting)\n` +
   '  pots lane list   show each lane on the list as running, finished, or stopped by an error (such as a rate limit) with when to try again, what automatic recovery did, and the lanes you can bring back; tell a stopped lane to continue with pots lane retry <name>\n' +
   '  pots credit setup  guided setup so new lanes can use your API credit first and your normal login when it is empty (also: pots credit status, on, off; see docs/credit-first.md)\n' +
   '  pots lane command <name> "<command>"  send an OMP command such as "/compact" to a lane; it is saved at once and runs in order (--wait shows the result); pots lane command-status <name> [<id>], command-cancel <name> <id> and command-typing <name> on|off|prove --other-model <model> go with it\n' +
@@ -50,7 +52,7 @@ const USAGE = COMMANDS + '\n\n' +
   'Pi on the Side! lets your AI assistant control multiple Oh My Pi (OMP) sessions through a reliable local connection.\n' +
   'It is designed to work across OMP versions; compatibility problems are bugs to fix, though not every past or future release has been tested. Choose a named project, send one approved task, check recorded progress, and cancel before OMP accepts it. Queued work may continue through a temporary assistant-connection interruption only while OMP and its provider remain available; this is not guaranteed. Receipts are observations, not proof of success; work that did not complete is never replayed automatically.\n' +
   'Uninstall: uninstall <installation-root> [--all] [--confirm-offline] [--keep-settings | --remove-settings] [--remove-api-key] [--keep-changed-files | --remove-changed-files] [--restore-advisor-line] [--remove-edited]\n' +
-  'Usage: bridge.mjs setup-auto (connects every saved session; --session <saved-file> connects only that one) [--root <private-folder>] [--name <connection>] [--session-dir <sessions-folder>] [--clients claude|chatgpt|both] [--coordinator-wakeups | --no-coordinator-wakeups] | connect <connections-folder> <name> <saved-state-folder> | setup <saved-session.jsonl> <new-state-folder> | start <state-folder> [--confirm-offline [--no-update]] | ' +
+  'Usage: bridge.mjs setup-auto (the first run connects your saved sessions; --session <saved-file> connects only that one) [--root <private-folder>] [--name <connection>] [--session-dir <sessions-folder>] [--clients claude|chatgpt|both] [--coordinator-wakeups | --no-coordinator-wakeups] | connect <connections-folder> <name> <saved-state-folder> | setup <saved-session.jsonl> <new-state-folder> | start <state-folder> [--confirm-offline [--no-update]] | ' +
   'Resume opt-in: --resume-cli none|claude|chatgpt|both --resume-cloud none|claude|chatgpt|both --handoff-file <absolute-file> [--claude-executable <absolute-exe>] [--codex-executable <absolute-exe>] [--claude-session <id> | --claude-continue] [--resume-dry-run] [--resume-poll-ms 1000..15000]. Cloud text is manual best-effort; fresh sessions lack memory/local access and may stall on permissions. CLI resume is the reliable path.\n' +
   'controller-create <new-credential-file> | controller-acquire <state-folder> <credential-file> | controller-handoff <state-folder> <current-credential-file> <next-credential-file> | ' +
   'command <state-folder> <command-id> <slash-command> | command-status <state-folder> <command-id> | command-cancel <state-folder> <command-id> | ' +
@@ -432,6 +434,7 @@ const DEFAULTS = {
   // How long the typing check waits for each step, and how often it looks (the defaults are in lane-command.mjs).
   proofTiming: {},
   recoverPollMs: 2000,
+  closePollMs: 30000,
   restartWaitMs: 60000,
   continueWaitMs: 60000,
 };
@@ -519,7 +522,9 @@ async function start(target, confirm, deps, { restore = false, limits: given = [
   const record = await readStarterRecord(settings.root), starter = await starterArgs(settings.root);
   const argsFor = restoring => ['--no-extensions', '--extension', EXTENSION, ...extra.files.flatMap(file => ['--extension', file]), ...starter, restoring ? '--restore' : '--resume', launch.sessionFile, ...limits];
   const args = argsFor(restore);
-  const environment = { OMP_BRIDGE_CONFIG: current.configFile, ...(restore ? { OMP_BRIDGE_RESTORED: '1' } : {}) };
+  // Only a lane opened with auto-close on can be closed by it (its OMP then keeps track of the programs it starts).
+  const autoClose = Boolean(deps.managed) && (await readAutoClose(installRoot(deps))).enabled;
+  const environment = { OMP_BRIDGE_CONFIG: current.configFile, ...(restore ? { OMP_BRIDGE_RESTORED: '1' } : {}), OMP_BRIDGE_AUTO_CLOSE: autoClose ? '1' : undefined };
   // A lane that was set up for the API credit is restored on the normal login: no api profile and no key (docs/lane-starter.md, "Use your API credit first").
   const onCredit = Boolean(restore && laneName && await lastCreditNote(installRoot(deps), laneName) === 'credit available');
   if (!confirm) {
@@ -541,6 +546,14 @@ async function start(target, confirm, deps, { restore = false, limits: given = [
   if (extra.files.length) deps.stderr(`Extra OMP extensions added to this lane: ${extra.files.join(', ')}.`);
   for (const note of extra.notes) deps.stderr(note);
   if (!restore || given.length) await writeJson(limitsFile(settings), { version: 1, limits }).catch(() => deps.stderr(LIMITS_NOT_SAVED));
+  const home = deps.managed ? installRoot(deps) : null, registry = home && path.join(home, 'connections');
+  const thisLane = row => path.relative(row.root, settings.root) === '';
+  await clearCloseFiles(settings.root);
+  if (registry) {
+    // A lane closed by itself and now started again by its own script goes back on the list (restore has done that already).
+    const closed = (await closedLanes(registry).catch(() => [])).find(thisLane);
+    if (closed) await registerConnection(registry, closed.name, settings.root).catch(() => {});
+  }
   if (onCredit) { deps.stderr(`Lane ${laneName} was set up to use your API credit; it is restored on your normal login.`); await appendCreditLog(installRoot(deps), laneName, 'plan login (restored)'); }
   deps.stderr(restore ? "Continuing the stopped lane in this terminal. Use OMP's own controls to interrupt or exit." : "Starting OMP in this terminal. Use OMP's own controls to interrupt or exit; queue from another terminal.");
   // Automatic recovery queues "continue" the same way `pots queue` does, from this wrapper (never from the lane's OMP, which is refused).
@@ -669,15 +682,42 @@ async function start(target, confirm, deps, { restore = false, limits: given = [
   };
   // The lane watcher lives inside this wrapper for exactly as long as OMP runs: no extra process,
   // window or Startup entry. It can never block or fail the launch.
-  const watch = await deps.watch({ root: settings.root, sessionId: settings.sessionId, sessionFile: launch.sessionFile, cwd: settings.cwd, recover, sampleCpu: laneChildCpu, advise, advisorChange }).catch(() => ({ status: 'failed', setChildPid() {}, stop: async () => {} }));
+  const watchOptions = { root: settings.root, sessionId: settings.sessionId, sessionFile: launch.sessionFile, cwd: settings.cwd, recover, sampleCpu: laneChildCpu, advise, advisorChange };
+  const watch = followUpgrades(await deps.watch(watchOptions).catch(() => ({ status: 'failed', setChildPid() {}, stop: async () => {} })),
+    { managed: deps.managed, version: deps.managed && await readJson(path.join(CHECKOUT, 'package.json')).then(value => value.version, () => null), options: watchOptions });
   deps.stderr(WATCH_NOTES[watch.status] ?? WATCH_NOTES.failed);
   if (watch.status === 'running') deps.stderr(WATCH_NOTES.recover);
-  let code, attempt = null;
+  let code, attempt = null, again = false, childSince = 0, closing = null;
+  // Closing by itself when finished (off unless `pots lane auto-close on`): looked at every half minute, one look at a time.
+  const closer = !home ? null : createAutoCloser({ home, root: settings.root, sessionId: settings.sessionId, sessionFile: launch.sessionFile, cwd: settings.cwd, store, now: deps.now,
+    child: () => currentPid, since: () => childSince, ...deps.closeChecks,
+    lane: async () => {
+      const { connections } = await readConnections(registry), row = connections.find(thisLane);
+      return row ? { name: row.name, others: connections.length > 1 } : null;
+    } });
+  const closeTimer = closer && setInterval(() => { closing ??= closer.tick().finally(() => { closing = null; }); }, deps.closePollMs);
+  closeTimer?.unref?.();
+  // OMP ended because it accepted the close. True = closed and off the list; false = work arrived meanwhile, so open the lane again.
+  // The closing mark stays until the next start: a sender saves its task and then looks for it.
+  const finishClose = async () => {
+    const row = (await readConnections(registry)).connections.find(thisLane);
+    if (!row) return true;
+    await recordClosedLane(registry, row);
+    try { await closeConnection(registry, row.name, { remember: false }); }
+    catch { await forgetClosedLane(registry, row.name); deps.stderr(`Lane ${row.name} was closed because it had finished, but it could not be taken off the list.`); return true; }
+    if (await planBusy(store).catch(() => true) || (await store.commandTickets().catch(() => [1])).length) {
+      await registerConnection(registry, row.name, settings.root);
+      deps.stderr(`A task arrived while lane ${row.name} was closing, so the lane is opening again to run it.`);
+      return false;
+    }
+    deps.stderr(`Lane ${row.name} had finished and had nothing left to do for ${(await readAutoClose(home)).minutes} minutes, so OMP was closed and the lane was taken off the list. Its conversation, folder and results are untouched. Bring it back with: pots lane restore ${row.name}`);
+    return true;
+  };
   try {
     for (;;) {
-      code = await deps.launch({ executable: launch.executable, args: attempt ? argsFor(true) : args, cwd: settings.cwd,
-        env: { ...withoutControllerSecret(planLogin ? planEnv(process.env) : process.env), ...environment, ...(attempt ? { OMP_BRIDGE_RESTORED: '1' } : {}) }, onSpawn: (pid, stop) => {
-          watch.setChildPid(pid, Boolean(attempt)); stopChild = stop; currentPid = Number.isSafeInteger(pid) ? pid : undefined;
+      code = await deps.launch({ executable: launch.executable, args: attempt || again ? argsFor(true) : args, cwd: settings.cwd,
+        env: { ...withoutControllerSecret(planLogin ? planEnv(process.env) : process.env), ...environment, ...(attempt || again ? { OMP_BRIDGE_RESTORED: '1' } : {}) }, onSpawn: (pid, stop) => {
+          watch.setChildPid(pid, Boolean(attempt || again)); stopChild = stop; currentPid = Number.isSafeInteger(pid) ? pid : undefined; childSince = deps.now();
           if (attempt && Number.isSafeInteger(pid)) {
             const currentAttempt = attempt;
             followUp = continueWhenReady(pid, () => currentAttempt.active).catch(() => ({ ok: false, step: 'exception' })).then(currentAttempt.resolve);
@@ -688,7 +728,14 @@ async function start(target, confirm, deps, { restore = false, limits: given = [
       // Only the child the watcher asked to close is put back.
       attempt = pendingRestart;
       pendingRestart = null;
-      if (!attempt?.active) return code;
+      if (!attempt?.active) {
+        if (!closer || !await closer.closedByUs() || await finishClose().catch(() => { deps.stderr('This lane was closed because it had finished, but the lane list could not be updated.'); return true; })) return code;
+        again = true;
+        await clearCloseFiles(settings.root);
+        try { await freeForRestore(root, deps); await checkTarget(root, deps.now); }
+        catch { deps.stderr('A task arrived while the lane was closing, and the lane could not be opened again. The task is saved. Next: run pots lane restore with the lane name.'); return code; }
+        continue;
+      }
       if (!await attempt.stopped || !attempt.active) {
         deps.stderr('Could not confirm that the lane and its tools closed. The lane was not restored.');
         return code;
@@ -705,6 +752,7 @@ async function start(target, confirm, deps, { restore = false, limits: given = [
     }
   } finally {
     if (attempt) attempt.active = false;
+    if (closeTimer) clearInterval(closeTimer);
     await followUp;
     attempt?.resolve({ ok: false, step: 'restore' }); pendingRestart?.resolve({ ok: false, step: 'restore' });
     await watch.stop({ exitCode: code }).catch(() => {});
@@ -727,15 +775,26 @@ async function update(action, rest, deps) {
   // behavior remain in applyUpdate; the old runtime is never edited in place.
   else if (action === 'migrate') result = await applyUpdate(args[1], { ...options, managed: path.resolve(args[0]) });
   else result = await rollbackUpdate(args[0], options);
-  deps.stdout(JSON.stringify({ ...result, note: noteOf(result) }, null, 2));
+  // Versions before 1.0.26 do not know the files of auto-close.
+  const older = action === 'rollback' && result.status === 'rolled-back' && result.current?.localeCompare('1.0.26', 'en', { numeric: true }) < 0;
+  deps.stdout(JSON.stringify({ ...result, note: noteOf(result) + (older ? ' If you used pots lane auto-close: run pots upgrade, turn it off, restore any lane it closed, then roll back again, or this version\'s uninstall stops at files it does not know.' : '') }, null, 2));
   return SUCCESS.has(result.status) ? 0 : 1;
+}
+
+// A command is refused while the closing mark is there (an unseen one would time out); a task is saved and its sender is told.
+const closedNoCommand = name => `${name ? `Lane ${name}` : 'This lane'} was closed because it had finished, so the command was not saved. Next: run pots lane restore ${name ?? '<lane-name>'}, then send it again.`;
+// Looked at after the task is saved: the closing lane marks itself first and then looks for tasks, so one of the two sees the other.
+async function toldClosed(store, deps, name) {
+  if (!await closeMarked(store.config.root)) return false;
+  deps.stderr(`${name ? `Lane ${name}` : 'This lane'} was closed because it had finished. The task is saved and waits up to 24 hours. Next: run pots lane list. If ${name ?? 'the lane'} is not running there, run pots lane restore ${name ?? '<lane-name>'} and it starts the task.`);
+  return true;
 }
 
 // A lane on the list, loaded, by its name; undefined when there is no lane of that name or it cannot be read.
 async function findLane(name, deps) {
   const registry = path.join(installRoot(deps), 'connections');
   const saved = (await exists(path.join(registry, 'connections.json'))) ? (await readConnections(registry)).connections : [];
-  const row = saved.find(item => item.name === name);
+  const row = saved.find(item => item.name === name) ?? (await closedLanes(registry)).find(item => item.name === name);
   return row ? (await loadConnections({ connections: [row] }, deps.now)).rows[0] : undefined;
 }
 
@@ -760,9 +819,30 @@ async function dispatch(argv, deps) {
   if (command === 'lane' && target === 'list' && argv.length === 2) {
     const registry = path.join(installRoot(deps), 'connections');
     if (!(await exists(path.join(registry, 'connections.json')))) { deps.stdout('No lanes are on the list yet.'); return 0; }
-    const { lanes, offTheList } = await laneOverview(registry);
+    const { lanes, closed, offTheList } = await laneOverview(registry);
     deps.stdout([`Lanes on the list (${lanes.length} of ${MAX_CONNECTIONS}):`, ...lanes.map(lane => `  ${lane.name}: ${lane.state}`),
+      ...(closed.length ? ['Closed automatically because they had finished (bring one back with pots lane restore <lane-name>):', ...[...closed].sort((a, b) => b.at - a.at).slice(0, 10).map(lane => `  ${lane.name}: closed ${new Date(lane.at).toLocaleString()}`), ...(closed.length > 10 ? [`  and ${closed.length - 10} more`] : [])] : []),
       ...(offTheList.length ? ['Off the list, can be brought back with pots lane restore <lane-name>:', `  ${offTheList.join(', ')}`] : [])].join('\n'));
+    return 0;
+  }
+  if (command === 'lane' && target === 'auto-close') {
+    requireNode();
+    const [action, minutesText, extra] = argv.slice(2), home = installRoot(deps), current = await readAutoClose(home);
+    const minutes = minutesText === undefined ? current.minutes : /^\d{1,5}$/.test(minutesText) ? Number(minutesText) : NaN;
+    if (extra !== undefined || ![undefined, 'on', 'off'].includes(action) || (action !== 'on' && minutesText !== undefined) || action === 'on' && !(minutes >= MIN_CLOSE_MINUTES && minutes <= MAX_CLOSE_MINUTES)) {
+      deps.stderr(`Use: pots lane auto-close on [minutes from ${MIN_CLOSE_MINUTES} to ${MAX_CLOSE_MINUTES}] | off, or pots lane auto-close to see the setting. Nothing was changed.`);
+      return 2;
+    }
+    // Off removes the saved setting: nothing of the feature is left behind for an earlier version to trip over.
+    if (action === 'on') await writeAutoClose(home, { enabled: true, minutes });
+    else if (action === 'off') {
+      await unlinkRetry(path.join(home, AUTO_CLOSE_FILE));
+      // A lane that has ended cannot remove its own notes. The closing mark stays: senders need it.
+      for (const id of await fs.readdir(path.join(home, 'sessions')).catch(() => [])) for (const name of [AUTO_CLOSE_STATE, AUTO_CLOSE_REQUEST]) await unlinkRetry(path.join(home, 'sessions', id, 'control', name));
+    }
+    const on = action ? action === 'on' : current.enabled;
+    deps.stdout(on ? `Closing finished lanes is on: a lane that completed its last task and has had nothing left to do for ${minutes} minutes is closed and taken off the list. Any doubt keeps it open. Bring one back with: pots lane restore <lane-name>. A lane that is already open, or was opened before this version, is closed by this only after you close and restore it once.`
+      : `Closing finished lanes is off.${current.unreadable && !action ? ' The saved setting could not be read, so nothing is closed.' : ''}`);
     return 0;
   }
   // The credit-first helper: `pots credit setup | status | on | off`.
@@ -778,7 +858,7 @@ async function dispatch(argv, deps) {
     const registry = path.join(installRoot(deps), 'connections'), names = [...new Set(argv.slice(2))];
     const saved = (await exists(path.join(registry, 'connections.json'))) ? (await readConnections(registry)).connections : [];
     const { rows } = await loadConnections({ connections: saved.filter(row => names.includes(row.name)) }, deps.now);
-    for (const lane of await laneBriefs(rows, names)) deps.stdout(lane.model === undefined ? `${lane.lane}: ${lane.state}` : `${lane.lane}: ${lane.state}${lane.waiting ? `; ${lane.waiting}` : ''}; model ${lane.model ?? 'unknown'}; last plan ${lane.lastPlan}${lane.restored ? `; ${lane.restored}` : ''}${lane.released ? `; ${lane.released}` : ''}; last event ${lane.lastEvent ?? 'none'}${lane.turn ? `; ${lane.turn}` : ''}${lane.advisor ? `; ${lane.advisor}${advisorNext(lane.advisor)}` : ''}`);
+    for (const lane of await laneBriefs(rows, names, await closedLanes(registry))) deps.stdout(lane.model === undefined ? `${lane.lane}: ${lane.state}` : `${lane.lane}: ${lane.state}${lane.waiting ? `; ${lane.waiting}` : ''}; model ${lane.model ?? 'unknown'}; last plan ${lane.lastPlan}${lane.restored ? `; ${lane.restored}` : ''}${lane.released ? `; ${lane.released}` : ''}; last event ${lane.lastEvent ?? 'none'}${lane.turn ? `; ${lane.turn}` : ''}${lane.advisor ? `; ${lane.advisor}${advisorNext(lane.advisor)}` : ''}`);
     return 0;
   }
   // Queues one task into a running lane by its name.
@@ -789,6 +869,7 @@ async function dispatch(argv, deps) {
     const store = loaded.loaded.store;
     await requireModelProven(store);
     deps.stdout(`Queued task ${await queuePrompt(store, argv[3], deps)} for lane ${name}.`);
+    if (await toldClosed(store, deps, name)) return 3;
     if (!await laneSessionRunning(store)) { deps.stderr(NOT_RUNNING_WARNING); return 3; }
     if ((await lanesStatus([loaded])).lanes[0]?.status === 'busy') deps.stdout(`Lane ${name} is busy now, so this task waits until its current work ends. Next: run pots lane state ${name} to see what it is doing.`);
     return 0;
@@ -819,6 +900,7 @@ async function dispatch(argv, deps) {
     if (!loaded) { deps.stderr(say('no-lane', { lane: name.slice(0, 40) })); return 1; }
     const store = loaded.loaded.store, env = writeOf(deps);
     if (target === 'command') {
+      if (await closeMarked(store.config.root)) { deps.stderr(closedNoCommand(name)); return 1; }
       const sent = await sendCommand(store, options[0], { env });
       if (!sent.sent) { deps.stderr(say(sent.key, { cmd: sent.cmd, lane: name })); return sent.key === 'queue-full' ? 1 : 2; }
       deps.stdout(`${say(sent.busy ? 'saved-busy' : 'saved', { cmd: sent.cmd, lane: name })}\nCommand id: ${sent.id}`);
@@ -992,6 +1074,7 @@ async function dispatch(argv, deps) {
     case 'command': {
       if (rest.length < 2) usage();
       const store = await storeFor(target, deps.now), id = rest[0], commandText = rest.slice(1).join(' ');
+      if (await closeMarked(store.config.root)) { deps.stderr(closedNoCommand()); return 1; }
       deps.stdout(await write(store, deps, () => store.requestCommand(id, commandText)));
       return 0;
     }
@@ -1021,6 +1104,7 @@ async function dispatch(argv, deps) {
       const enqueue = () => queuePrompt(store, prompt, deps);
       if (!laneTask && !queueModel) {
         await requireModelProven(store); deps.stdout(await enqueue());
+        if (await toldClosed(store, deps)) return 3;
         // Queued, but no running session will take it: say so, with a different exit code (3) from a plain success.
         if (!await laneSessionRunning(store)) { deps.stderr(NOT_RUNNING_WARNING); return 3; }
         return 0;
@@ -1032,11 +1116,11 @@ async function dispatch(argv, deps) {
       if (laneTask) {
         if (!started.started) throw new Error(started.model.state === 'invalid' ? 'invalid model id' : 'model switch not verified; task not sent');
         deps.stdout(JSON.stringify({ started: true, model: rest[0], planId: started.planId, proof: started.model }, null, 2));
-        return 0;
+        return await toldClosed(store, deps) ? 3 : 0;
       }
       deps.stdout(JSON.stringify(started.started ? { queued: true, planId: started.planId, model: started.model }
         : { queued: false, note: 'The model switch was not proven by OMP, so no task was queued.', model: started.model }, null, 2));
-      return started.started ? 0 : 1;
+      return !started.started ? 1 : await toldClosed(store, deps) ? 3 : 0;
     }
     case 'status': {
       arity(0);
@@ -1078,6 +1162,7 @@ async function dispatch(argv, deps) {
       await store.ready();
       const input = await readJson(path.resolve(rest[0]));
       deps.stdout(await write(store, deps, () => store.enqueue(input)));
+      if (await toldClosed(store, deps)) return 3;
       if (!await laneSessionRunning(store)) { deps.stderr(NOT_RUNNING_WARNING); return 3; }
       return 0;
     }

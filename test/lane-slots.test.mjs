@@ -244,3 +244,12 @@ test('a session saved in two places is skipped with a reason that says so', asyn
   assert.notEqual(code, 0);
   assert.match(err.join('\n'), /already connected through another saved copy of its file/);
 });
+
+test('an upgrade rewriting a finished lane\'s settings does not make it look recently stopped', async t => {
+  const dir = await base(t), run = pots(dir), hub = hubOf(dir);
+  const rows = [await lane(dir, 'alpha', { hours: 5 }), await lane(dir, 'bravo', { hours: 9 })];
+  await fs.writeFile(path.join(hub, 'connections.json'), JSON.stringify({ version: 1, connections: rows.map(r => ({ name: r.name, root: r.state, binding: identity(r.loaded) })) }) + '\n');
+  const file = path.join(rows[0].state, 'config.json');
+  await fs.writeFile(file, await fs.readFile(file));
+  assert.match((await run(['lane', 'list'])).out, /alpha: finished/);
+});

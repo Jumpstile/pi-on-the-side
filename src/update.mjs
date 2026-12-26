@@ -33,7 +33,7 @@ const HEX = /^[0-9a-f]{64}$/;
 // changing this list never blocks an update or an upgrade: only a name that is
 // not a runtime-shaped file, or a missing launcher-critical file, is refused.
 export const RELEASE_FILES = Object.freeze(['NOTICE.md', 'SECURITY.md', 'bin/bridge.mjs', 'bin/coordinator-resume.mjs', 'bin/mcp.mjs', 'extension/bridge.ts',
-    'package.json', 'src/advisor-roster.mjs', 'src/autosetup.mjs', 'src/cli.mjs', 'src/client-state.mjs', 'src/clients.mjs', 'src/commands.mjs', 'src/connections.mjs', 'src/control.mjs', 'src/controller.mjs', 'src/coordinator-heartbeat.mjs', 'src/coordinator-resume.mjs', 'src/coordinator-resume-setup.mjs', 'src/credit-setup.mjs', 'src/credit.mjs', 'src/host.mjs', 'src/icon.mjs', 'src/lane-advisor.mjs', 'src/lane-command.mjs', 'src/lane-new.mjs', 'src/lane-status.mjs', 'src/lane-watch.mjs', 'src/live.mjs', 'src/mcp.mjs', 'src/setup.mjs', 'src/transcript.mjs',
+    'package.json', 'src/advisor-roster.mjs', 'src/autosetup.mjs', 'src/cli.mjs', 'src/client-state.mjs', 'src/clients.mjs', 'src/commands.mjs', 'src/connections.mjs', 'src/control.mjs', 'src/controller.mjs', 'src/coordinator-heartbeat.mjs', 'src/coordinator-resume.mjs', 'src/coordinator-resume-setup.mjs', 'src/credit-setup.mjs', 'src/credit.mjs', 'src/host.mjs', 'src/icon.mjs', 'src/lane-advisor.mjs', 'src/lane-close.mjs', 'src/lane-command.mjs', 'src/lane-new.mjs', 'src/lane-status.mjs', 'src/lane-watch.mjs', 'src/live.mjs', 'src/mcp.mjs', 'src/setup.mjs', 'src/transcript.mjs',
   'src/model-setup.mjs', 'src/node-runtime.mjs', 'src/uninstall.mjs', 'src/update.mjs', 'src/zip.mjs'].sort());
 const RUNTIME_NAME = /^(?:NOTICE\.md|SECURITY\.md|package\.json|(?:bin|src|extension)\/[A-Za-z0-9][A-Za-z0-9._-]*\.(?:mjs|ts))$/;
 const CORE_FILES = ['bin/bridge.mjs', 'bin/mcp.mjs', 'extension/bridge.ts', 'package.json', 'src/cli.mjs'];
@@ -633,7 +633,9 @@ export async function prepareManagedRuntime(target, { probe = startCheck, backup
       throw e;
     }
     return { kind: 'fresh', created: true, upgraded: false, from: null, to: local.version, target: dir(local.version), launcher, previous: null,
-      commit: async () => {}, rollback: async () => ({ left: [] }) };
+      commit: async () => {}, rollback: async () => ({ left: [] }),
+      // For a failed first install: removes the program copy this run built, only if it holds exactly that.
+      discard: () => removeCreated(root, local) };
   }
   // An install this code does not recognise is reported as such (MESSAGES.incomplete), never reused or replaced here.
   const install = await loadInstall(root);
@@ -690,16 +692,38 @@ export async function prepareManagedRuntime(target, { probe = startCheck, backup
     },
     // Undo of a commit that succeeded when a LATER step failed. Only a pointer this call wrote is put back.
     async rollback() {
-      if (!wrote) return { left: [] };
-      return locked(async () => {
+      const result = wrote ? await locked(async () => {
         const now = await fs.readFile(install.file).catch(() => null);
         if (!now || !now.equals(wrote)) return { left: ['The version pointer changed after Setup switched it, so it was left as it is.'] };
         await writeJson(install.file, install.pointer, false, io);
         wrote = null;
         const restored = await fs.readFile(install.file);
         return restored.equals(Buffer.from(JSON.stringify(install.pointer) + '\n')) ? { left: [] } : { left: ['The previous version pointer could not be verified after putting it back.'] };
-      });
+      }) : { left: [] };
+      // The copy this run added goes again, so a failed install leaves no staged version. Never while the pointer may name it.
+      if (staged && !result.left.length && (await readJson(install.file).catch(() => null))?.current !== local.version) await removeVerifiedVersion(root, local);
+      return result;
     } };
+}
+
+// Copies of a version the pointer never moved to, left by a failed install: newer than the version to roll back to and not the current one.
+// Each is checked against its own record first, then moved out in one step and deleted. Returns how many were removed.
+export async function pruneUnusedVersions(target) {
+  const root = path.resolve(target);
+  let removed = 0;
+  const { pointer } = await loadInstall(root);
+  if (!pointer.previous) return removed;
+  for (const version of await fs.readdir(path.join(root, VERSIONS))) {
+    if (!validVersion(version) || version === pointer.current || compareVersions(version, pointer.previous) <= 0) continue;
+    try {
+      await verifyVersion(root, version);
+      const aside = path.join(root, STAGING, crypto.randomUUID());
+      await fs.rename(path.join(root, VERSIONS, version), aside);
+      await fs.rm(aside, { recursive: true, force: true });
+      removed++;
+    } catch { /* not provably ours, or in use: left as it is */ }
+  }
+  return removed;
 }
 
 // Without confirmation: check and stage only. With confirmation: take the

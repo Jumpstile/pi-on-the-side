@@ -1,6 +1,7 @@
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { acquireLock, commandRunning, plain, readJson, unlinkRetry, writeJson } from './control.mjs';
 import { laneNotice, MAX_RECOVERIES, NO_REPLY_MS, noticeWords, readDiagnostic, readLaneEvents, readSessionTail, RECOVER_GAP_MS, RECOVERY_FILE, STOP_WAIT_MS } from './lane-status.mjs';
 
@@ -146,7 +147,10 @@ export function stepWatchMachine(m, { now, signal = null, src = 'events', alive 
       ? null : laneNotice(true, tail, now, workGraceMs);
     // Tools started together differ by a millisecond or two; when one of them ends, the stall is still the same one.
     const same = notice && m.noticeKey?.kind === notice.kind && Math.abs(notice.since - m.noticeKey.since) < 1000;
-    if (notice && !same) out.push({ kind: notice.kind === 'question' ? 'QUESTION' : 'NOTRESPONDING', fields: { pid: m.pid, since: iso(notice.since), ...(toolsBusy && notice.kind !== 'question' ? { tools: 'busy' } : {}) } });
+    // A tool call that has no result yet is a wait (on a download, a server, a timer), not a stuck lane, however little CPU it uses.
+    m.toolOpen = tail?.kind === 'tool';
+    const tools = notice?.kind === 'question' ? undefined : toolsBusy ? 'busy' : m.toolOpen ? 'open' : undefined;
+    if (notice && !same) out.push({ kind: notice.kind === 'question' ? 'QUESTION' : 'NOTRESPONDING', fields: { pid: m.pid, since: iso(notice.since), ...(tools ? { tools } : {}) } });
     if (!same) m.noticeKey = notice;
     m.flag = notice ? (notice.kind === 'question' ? 'waiting_for_answer' : 'not_responding') : null; m.stallSince = notice?.since ?? null;
     if (tail === null) m.recover.count = m.recover.held = 0; // a reply, not simply a tool that has not finished
@@ -154,7 +158,7 @@ export function stepWatchMachine(m, { now, signal = null, src = 'events', alive 
   // Recover only a stopped lane whose wait is over, or a lane that has stopped answering.
   // never for a question (nothing safe answers it). At most MAX_RECOVERIES per stall, RECOVER_GAP_MS apart; after that only the owner line, once per stall.
   const stall = !alive || !canAct ? null : m.flag === 'stopped_by_error' && m.stop ? { action: 'continue', since: m.stop.since, due: m.stop.retryAt ?? m.stop.since + STOP_WAIT_MS }
-    : m.flag === 'not_responding' ? { action: 'restart', since: m.stallSince, due: Math.max(m.stallSince, quietSince ?? 0) + NO_REPLY_MS } : null;
+    : m.flag === 'not_responding' && !m.toolOpen ? { action: 'restart', since: m.stallSince, due: Math.max(m.stallSince, quietSince ?? 0) + NO_REPLY_MS } : null;
   if (stall && now >= stall.due && now - m.recover.lastAt >= RECOVER_GAP_MS) {
     const r = m.recover;
     if (r.count < MAX_RECOVERIES) { r.count++; r.lastAt = now; out.push({ kind: 'RECOVER', fields: { action: stall.action, count: r.count, since: iso(stall.since) } }); }
@@ -282,7 +286,7 @@ const ADVISOR_WORDS = {
   changed: f => f.from && f.to ? ` - the advisor that answered changed from ${f.from.replace(':', '/')} to ${f.to.replace(':', '/')}${f.why === 'usage_limit' ? ' because the first one reached its usage limit' : ''}` : '' };
 const watchWords = (row, name, now) => NOTICE_KINDS[row.kind]
   ? ' - ' + noticeWords({ kind: NOTICE_KINDS[row.kind], reason: row.fields.reason, retryAt: Date.parse(row.fields.retry) || undefined, since: Date.parse(row.fields.since) }, now, name)
-    + (row.fields.tools === 'busy' ? '; a tool it started is still using CPU, so it is not restarted while that goes on' : '')
+    + (row.fields.tools === 'busy' ? '; a tool it started is still using CPU, so it is not restarted while that goes on' : row.fields.tools === 'open' ? '; a tool it started has not finished, so it is not restarted by itself' : '')
   : row.kind === 'RECOVER' ? ` - recovering by itself: ${row.fields.action === 'restart' ? "closing the lane's OMP process, restoring it and asking it to continue" : 'asking it to continue'} (try ${row.fields.count} of ${MAX_RECOVERIES})`
   : row.kind === 'GONE' && row.fields.reason === 'closed' ? ' - closed while idle: nothing was running, so there is nothing to restore'
   : row.kind === 'ADVISOR' ? ADVISOR_WORDS[row.fields.act]?.(row.fields) ?? ''
@@ -498,6 +502,13 @@ export function createLaneWatch({ root, sessionId, sessionFile, settings, now = 
       await run(false);
       loop();
     },
+    // A newer installed version takes this lane over: this watcher only finishes what it is doing. No GONE or STOP line, because the lane goes on.
+    async handover() {
+      if (stopped || !started) return;
+      stopped = true; clearTimer(timer);
+      await inflight.catch(() => {});
+      try { await flush(); } catch { /* the next watcher goes on from what is on disk */ }
+    },
     // Called when OMP has exited (or never started): reports the result files that
     // landed just before exit, then GONE and STOP, and releases the timer.
     async stop({ exitCode } = {}) {
@@ -519,6 +530,33 @@ export async function startLaneWatch(options) {
   const watch = createLaneWatch({ ...options, settings: { ...settings, resultFolders: settings.resultFolders.length ? settings.resultFolders : [options.cwd] } });
   try { await watch.start(); } catch { await watch.stop().catch(() => {}); return { ...idle, status: 'failed' }; }
   return watch;
+}
+
+// A lane that is running while `pots` is upgraded takes up the new watcher without being stopped: once a newer version is current, its
+// watcher module is loaded next to the running one, and it goes on from the lane's files. OMP itself is not touched. `options` is what
+// startLaneWatch was given, so a later version must keep accepting it.
+export function followUpgrades(watch, { managed, version, options, every = 60000,
+  load = found => import(pathToFileURL(path.join(managed, 'versions', found, 'src', 'lane-watch.mjs')).href) }) {
+  if (watch.status !== 'running' || !managed || !version) return watch;
+  let inner = watch, running = version, childPid, stopped = false, timer, busy = Promise.resolve();
+  const check = async () => {
+    const { current } = await readJson(path.join(managed, 'current.json'));
+    if (stopped || typeof current !== 'string' || current.localeCompare(running, 'en', { numeric: true }) <= 0) return;
+    const next = await load(current), previous = inner;
+    await previous.handover();
+    let started = await next.startLaneWatch(options);
+    // A new watcher that cannot start leaves the lane watched by the code it had.
+    if (started.status !== 'running') started = await startLaneWatch(options); else running = current;
+    inner = started;
+    if (childPid !== undefined) inner.setChildPid(childPid);
+  };
+  const loop = () => { if (!stopped) { timer = setTimeout(() => { busy = check().catch(() => {}).then(loop); }, every); timer.unref?.(); } };
+  loop();
+  return { status: watch.status,
+    setChildPid(pid, recovering) { if (Number.isSafeInteger(pid) && pid > 0) childPid = pid; inner.setChildPid(pid, recovering); },
+    check: () => busy = busy.then(check).catch(() => {}),
+    async stop(exit) { stopped = true; clearTimeout(timer); await busy; await inner.stop(exit); },
+  };
 }
 
 // ---- Coordinator side -------------------------------------------------------------------

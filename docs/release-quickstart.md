@@ -28,6 +28,7 @@ After the install, `pots` is a real command, like `omp`:
 - `pots lane list` - shows every lane as running or finished, and the lanes you can bring back.
 - `pots lane close <name>` - takes a lane that is not running off the list. `pots lane close --finished` takes every finished lane off at once (one lane always stays).
 - `pots lane restore <name>` - continues a lane that a restart or crash stopped, or puts a closed lane back and continues it.
+- `pots lane auto-close on [minutes]` - optional, off unless you turn it on: closes a finished lane after 60 minutes with nothing left to do (you can set 15 or more); `off` turns it off. See [Operations](operations.md#closing-finished-lanes-by-itself).
 - `pots credit setup` - optional, Windows only: guided setup so new lanes can use your API credit first, and your normal login when the credit is empty (also `pots credit status`, `pots credit on` and `pots credit off`). See [credit-first](credit-first.md).
 - `pots instructions` - prints the text to paste into ChatGPT, and says which file holds it.
 - `pots --version` - the version.
