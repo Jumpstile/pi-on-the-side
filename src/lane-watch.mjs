@@ -285,8 +285,9 @@ const ADVISOR_WORDS = {
   // A line cut short (no `from` or no `to`) is shown as it is, without words: the reader must never throw after it has moved its place past the lines it is about to show.
   changed: f => f.from && f.to ? ` - the advisor that answered changed from ${f.from.replace(':', '/')} to ${f.to.replace(':', '/')}${f.why === 'usage_limit' ? ' because the first one reached its usage limit' : ''}` : '' };
 const watchWords = (row, name, now) => NOTICE_KINDS[row.kind]
-  ? ' - ' + noticeWords({ kind: NOTICE_KINDS[row.kind], reason: row.fields.reason, retryAt: Date.parse(row.fields.retry) || undefined, since: Date.parse(row.fields.since) }, now, name)
-    + (row.fields.tools === 'busy' ? '; a tool it started is still using CPU, so it is not restarted while that goes on' : row.fields.tools === 'open' ? '; a tool it started has not finished, so it is not restarted by itself' : '')
+  // Only a watcher that holds back such a restart writes `tools`, so the words about restarting are true for the one that wrote the line.
+  ? ' - ' + noticeWords({ kind: NOTICE_KINDS[row.kind], reason: row.fields.reason, retryAt: Date.parse(row.fields.retry) || undefined, since: Date.parse(row.fields.since), openStep: row.fields.tools === 'open', toolsBusy: row.fields.tools === 'busy' }, now, name)
+    + (row.fields.tools === 'open' ? '; it is not restarted by itself while the step is unfinished' : '')
   : row.kind === 'RECOVER' ? ` - recovering by itself: ${row.fields.action === 'restart' ? "closing the lane's OMP process, restoring it and asking it to continue" : 'asking it to continue'} (try ${row.fields.count} of ${MAX_RECOVERIES})`
   : row.kind === 'GONE' && row.fields.reason === 'closed' ? ' - closed while idle: nothing was running, so there is nothing to restore'
   : row.kind === 'ADVISOR' ? ADVISOR_WORDS[row.fields.act]?.(row.fields) ?? ''
@@ -340,6 +341,11 @@ function validState(value) {
     Number.isSafeInteger(value.startedAt) && Number.isSafeInteger(value.lastSeq) && Number.isSafeInteger(value.pollMs) && Number.isSafeInteger(value.idleMs) &&
     (value.lastResult === null || (typeof value.lastResult?.prefix === 'string' && Number.isSafeInteger(value.lastResult.time))) &&
     (value.error === null || ['read', 'scan', 'write'].includes(value.error));
+}
+// Whether the stall that began at `since` was logged as `tools=busy`. The log says it; the state file does not.
+export async function stallToolsBusy(root, since) {
+  const { rows } = await readLog(controlFolder(root));
+  return rows.findLast(row => row.kind === 'NOTRESPONDING' && Math.abs(Date.parse(row.fields.since) - since) < 1000)?.fields.tools === 'busy';
 }
 // The watcher replaces this file atomically; a read that lands on the swap ("file changed") is simply read again.
 export async function readWatchState(root) {

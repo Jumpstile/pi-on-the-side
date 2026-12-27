@@ -224,6 +224,30 @@ test('the watcher shows a rate limit as stopped, in plain words, with the time t
   assert.deepEqual(await shownFor(t, { signal: 'idle', rows: [user(T0), reply(T0 + 1000, 'stop')] }), [], 'a lane that finished normally is only idle');
 });
 
+test('lane list and status: the watcher\'s not responding over an unfinished step is said as waiting, with no restart promise; without an open step the words stay', async t => {
+  const now = Date.now(), since = now - 40 * MINUTE;
+  const judged = async rows => {
+    const f = await lane(t, { events: [busy], rows });
+    await writeJson(path.join(f.state, 'control', 'lane-watch-state.json'), { version: 1, updatedAt: Date.now(), state: 'not_responding', since, pid: process.pid,
+      source: 'events', watcherPid: process.pid, startedAt: since, lastSeq: 1, pollMs: 5000, idleMs: 8000, lastResult: null, error: null });
+    return f;
+  };
+  const open = await judged([user(since - MINUTE), reply(since - 1000), start(since, 'bash', 'a')]);
+  const words = /^waiting since (?:[A-Z][a-z]{2} \d{1,2} at )?\d{1,2}:\d\d [ap]m \(the lane's local time\) on a step that has not finished; close its window only if that step should have ended, because closing stops it \(then run pots lane restore lane-a\)$/;
+  assert.match(await listed(open), words);
+  const status = (await lanesStatus([open.row])).lanes[0];
+  assert.match(status.notice.text, words);
+  assert.equal(status.needsAttention, true);
+  // The watcher's line said a program was using CPU: the views say the same, also while the step is open.
+  await fs.writeFile(path.join(open.state, 'control', 'lane-watch.log'), `${iso(now)} 1 NOTRESPONDING pid=${process.pid} since=${iso(since)} tools=busy\n`);
+  assert.match(await listed(open), /^waiting since .*: a program it started was using CPU when this was flagged, so it may still be working; it is not restarted while that goes on$/);
+  const unanswered = await judged([reply(since - MINUTE, 'stop'), user(since)]);
+  assert.match(await listed(unanswered), /^not responding: no reply to a message since /);
+  // The step returned but a program is still using CPU: only the watcher's own line says so.
+  await fs.writeFile(path.join(unanswered.state, 'control', 'lane-watch.log'), `${iso(now)} 1 NOTRESPONDING pid=${process.pid} since=${iso(since)} tools=busy\n`);
+  assert.match(await listed(unanswered), /^waiting since .*: a program it started was using CPU when this was flagged, so it may still be working; it is not restarted while that goes on$/);
+});
+
 test('the watcher says a lane is waiting for a question, and not responding for an unanswered message, in plain words', async t => {
   const asked = await shownFor(t, { signal: 'busy', rows: [user(T0), reply(T0 + 1000), start(T0 + 1100, 'ask', 'q'), usage(T0 + 2000)] });
   assert.equal(asked.length, 1);
@@ -231,6 +255,9 @@ test('the watcher says a lane is waiting for a question, and not responding for 
   const silent = await shownFor(t, { signal: 'busy', rows: [reply(T0, 'stop'), user(T0 + 1000), usage(T0 + 2000)] });
   assert.equal(silent.length, 1);
   assert.match(silent[0], /^lane-a \S+ \d+ NOTRESPONDING pid=4242 since=\S+ - not responding: .* run pots lane restore lane-a$/);
+  const step = await shownFor(t, { signal: 'busy', rows: [user(T0), reply(T0 + 1000), start(T0 + 1100, 'bash', 'a')] });
+  assert.equal(step.length, 1);
+  assert.match(step[0], /^lane-a \S+ \d+ NOTRESPONDING pid=4242 since=\S+ tools=open - waiting since .* \(the lane's local time\) on a step that has not finished; close its window only if that step should have ended, because closing stops it \(then run pots lane restore lane-a\); it is not restarted by itself while the step is unfinished$/);
 });
 
 test('the watcher stays quiet for a recent message, an answered one, or a tool that is still running', async t => {
@@ -303,7 +330,7 @@ test('a lane whose tool has not finished is only reported, never restarted, busy
   assert.deepEqual(run.calls, []);
   const said = await run.shown();
   assert.equal(said.length, 1);
-  assert.match(said[0], / NOTRESPONDING pid=\d+ since=\S+ tools=busy - not responding: .*; a tool it started is still using CPU, so it is not restarted while that goes on$/);
+  assert.match(said[0], / NOTRESPONDING pid=\d+ since=\S+ tools=busy - waiting since .* \(the lane's local time\): a program it started was using CPU when this was flagged, so it may still be working; it is not restarted while that goes on$/);
   run.toolWorks = false;
   await run.until(200);
   assert.deepEqual(run.calls, [], 'a tool that waits without using CPU is not a stuck lane');
@@ -320,7 +347,7 @@ test('a lane where only OMP itself uses CPU is restarted once no tool is open; o
   await stuck.until(29);
   assert.deepEqual(stuck.calls, []);
   await stuck.until(31); // the call began 2 ms after minute 0
-  assert.match((await stuck.shown())[0], / NOTRESPONDING pid=\d+ since=\S+ tools=open - .*not restarted by itself$/);
+  assert.match((await stuck.shown())[0], / NOTRESPONDING pid=\d+ since=\S+ tools=open - waiting since .*not restarted by itself while the step is unfinished$/);
   await stuck.answered();
   await stuck.until(67);
   assert.deepEqual(stuck.calls, ['restart']);
@@ -337,7 +364,7 @@ test('a lane where only OMP itself uses CPU is restarted once no tool is open; o
   assert.deepEqual(blind.calls, []);
   const said = await blind.shown();
   assert.equal(said.length, 1);
-  assert.match(said[0], / NOTRESPONDING pid=\d+ since=\S+ tools=open - not responding: /);
+  assert.match(said[0], / NOTRESPONDING pid=\d+ since=\S+ tools=open - waiting since /);
   await blind.answered();
   blind.unmeasured = true;
   await blind.until(110);

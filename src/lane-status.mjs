@@ -5,7 +5,7 @@ import { isModelSelector, LaneEvents, plain, readJson, UUID } from './control.mj
 import { COMMANDS, isFinishedView, say } from './commands.mjs';
 import { withWriter } from './controller.mjs';
 import { exists } from './setup.mjs';
-import { readWatchState } from './lane-watch.mjs';
+import { readWatchState, stallToolsBusy } from './lane-watch.mjs';
 import { advisorBrief } from './lane-advisor.mjs';
 
 const fail = message => { throw new Error(message); };
@@ -167,6 +167,8 @@ const clockWords = (ms, now) => {
 export function noticeWords(notice, now, lane) {
   const named = lane && lane !== 'default';
   if (notice.kind === 'question') return `waiting for your answer to a question (asked ${clockWords(notice.since, now)}, the lane's local time); answer or cancel it in the lane's window, because restoring the lane would ask it again`;
+  if (notice.toolsBusy) return `waiting since ${clockWords(notice.since, now)} (the lane's local time): a program it started was using CPU when this was flagged, so it may still be working; it is not restarted while that goes on`;
+  if (notice.openStep) return `waiting since ${clockWords(notice.since, now)} (the lane's local time) on a step that has not finished; close its window only if that step should have ended, because closing stops it` + (named ? ` (then run pots lane restore ${lane})` : '');
   if (notice.kind === 'silent') return `not responding: no reply to a message since ${clockWords(notice.since, now)} (the lane's local time)` + (named ? `; if it does not recover by itself, close its window (this stops any tool still running), then run pots lane restore ${lane}` : '');
   if (notice.retryAt > now) return `stopped by a rate limit; try again after ${clockWords(notice.retryAt, now)} (the lane's local time)`;
   return `stopped by ${notice.reason === 'rate_limited' ? 'a rate limit' : 'an error'}; ready to retry` + (named ? `: run pots lane retry ${lane}` : '');
@@ -175,10 +177,14 @@ export function noticeWords(notice, now, lane) {
 export async function runningLaneNotice(events, sessionFile, now, lane, root) {
   const last = events.filter(row => row.event === 'idle' || row.event === 'busy').at(-1);
   const watch = root && await readWatchState(root).catch(() => null);
-  let notice = last && laneNotice(last.event === 'busy', await readSessionTail(sessionFile).catch(() => null), now);
+  const tail = await readSessionTail(sessionFile).catch(() => null);
+  let notice = last && laneNotice(last.event === 'busy', tail, now);
   if (watch?.pid && now - watch.updatedAt <= 2 * Math.max(watch.pollMs, 15000) &&
       (!last || watch.updatedAt >= last.time && watch.pid === last.pid)) {
-    if (watch.state === 'not_responding' && watch.since !== null) notice = { kind: 'silent', since: watch.since };
+    // The watcher's state says neither that a program is using CPU (its log line does) nor that a step is still running (the session does). Either way the lane is waiting, not silent.
+    // CPU first, so that these words and the watcher's line say the same about one stall.
+    if (watch.state === 'not_responding' && watch.since !== null) notice = { kind: 'silent', since: watch.since,
+      ...(await stallToolsBusy(root, watch.since).catch(() => false) ? { toolsBusy: true } : tail?.kind === 'tool' ? { openStep: true } : {}) };
     else if (watch.state === 'busy' && notice?.kind === 'silent') notice = null;
   }
   return notice && { ...notice, ...(notice.kind === 'stopped' ? { ready: !(notice.retryAt > now) } : {}), text: noticeWords(notice, now, lane) };

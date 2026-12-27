@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Fixed: `pots lane state`, `pots lane list` and the watcher's alert line no longer say a lane is not responding while a step it started (such as a long test run) has not finished. They say since when it has been waiting, and to close its window only if that step should have ended. When a program the lane started was still using CPU, they say it may still be working and do not tell you to close the window. A lane started before 1.0.26 and not restored since keeps its old watcher, which does not record an unfinished step: its alert line can still say not responding.
+
 ## 1.0.26
 
 - New (off until you turn it on): `pots lane auto-close on [minutes]` closes the OMP of a finished lane and takes it off the list after that many minutes (60 unless you say otherwise, at least 15). Finished means its last task completed since it was opened, its last reply ends with `LANE-FINISHED`, and nothing is left: no queued work, question, scheduled prompt, typed text or running program. Any doubt keeps it open; `pots lane list` shows the most common reasons. One exception: OMP's Python helper may still be there if it did nothing for the whole wait; values Python held are not kept, and such a lane may close later than the wait you set. `pots lane restore <name>` brings a lane back, and a task sent while it closes is not lost. Lanes already open are never closed until you close and restore them. See docs/operations.md.
