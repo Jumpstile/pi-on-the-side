@@ -12,7 +12,7 @@ $ErrorActionPreference = 'Stop'
 # GH_HOST to github.com for every gh call it makes (and puts the person's own value back when it ends), and no environment
 # variable, URL or mirror can redirect where the code comes from. Every gh call has a time limit and a cap on its output.
 $repo = 'Jumpstile/pi-on-the-side'
-$oldHost = $env:GH_HOST; $oldPrompt = $env:GH_PROMPT_DISABLED
+$oldHost = $env:GH_HOST; $oldPrompt = $env:GH_PROMPT_DISABLED; $oldModules = $env:PSModulePath
 $env:GH_HOST = 'github.com'; $env:GH_PROMPT_DISABLED = '1'
 $failed = $false
 function Invoke-Gh([string[]]$GhArgs, [int]$Seconds = 120, [int]$MaxChars = 4194304) {
@@ -81,17 +81,21 @@ try {
     $download = Invoke-Gh @('release', 'download', $release.tag_name, '--repo', $repo, '--pattern', $name, '--output', $zip) 300
     if ($download.Code -ne 0 -or -not (Test-Path -LiteralPath $zip)) { throw 'The download did not finish. Check your internet connection, then run this line again.' }
     if ((Get-Item -LiteralPath $zip).Length -ne $asset[0].size) { throw 'The download does not have the published size, so nothing was installed.' }
+    # A Windows PowerShell started from PowerShell 7 through another program (cmd, node) is handed PowerShell 7's module
+    # folders and cannot load Get-FileHash. Check and unpack with this shell's own modules; setup gets the path back.
+    $env:PSModulePath = Join-Path $PSHOME 'Modules'
     $actual = 'sha256:' + (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
     if ($actual -ne $digest) { throw 'The download does not match its published checksum, so nothing was installed.' }
     Write-Host 'Unpacking and installing...'
     Expand-Archive -LiteralPath $zip -DestinationPath (Join-Path $work 'bundle')
+    $env:PSModulePath = $oldModules
     & node (Join-Path $work 'bundle\bin\bridge.mjs') install
     if ($LASTEXITCODE -ne 0) { Write-Host 'Setup reported a problem. The lines above say what it is and what to do; running this line again is safe.'; $global:LASTEXITCODE = 1; $failed = $true }
 } catch {
     Write-Host ('Pi on the Side was not installed. ' + $_.Exception.Message)
     $global:LASTEXITCODE = 1; $failed = $true
 } finally {
-    $env:GH_HOST = $oldHost; $env:GH_PROMPT_DISABLED = $oldPrompt
+    $env:GH_HOST = $oldHost; $env:GH_PROMPT_DISABLED = $oldPrompt; $env:PSModulePath = $oldModules
     if (Test-Path -LiteralPath $work) { Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue }
 }
 # Run as a file the exit code says it; pasted into a window (iex) an exit would close the person's own window, so only the variable is set.

@@ -582,7 +582,8 @@ test('pots install that meets a damaged program folder does not tell the person 
   assert.doesNotMatch(said, /pots uninstall/);
 });
 
-test('the one-line installer takes the newest release (prereleases included), checks its sha256 first, and only then installs', async t => {
+// The one-line installer against a stand-in gh and made-up releases, in real Windows PowerShell.
+async function installerStandIn(t) {
   const temp = await fs.realpath(os.tmpdir());
   const base = await fs.realpath(await fs.mkdtemp(path.join(temp, 'bridge-ps-')));
   t.after(() => fs.rm(base, { recursive: true, force: true, maxRetries: 3 }));
@@ -590,7 +591,7 @@ test('the one-line installer takes the newest release (prereleases included), ch
   // Each bundle is a stub whose `install` leaves its version in a marker, so only the choice, the download and the check are tested here.
   const marker = path.join(base, 'ran.txt'), listFile = path.join(base, 'list.json');
   const entry = async (version, { prerelease = false, draft = false, digest, twice = false } = {}) => {
-    const stub = Buffer.from(`import fs from 'node:fs'; fs.writeFileSync(${JSON.stringify(marker)}, ${JSON.stringify(version)} + ' ' + process.argv.slice(2).join(' ')); console.log('Installed Pi on the Side ${version}.');\n`);
+    const stub = Buffer.from(`import fs from 'node:fs'; fs.writeFileSync(${JSON.stringify(marker)}, ${JSON.stringify(version)} + ' ' + process.argv.slice(2).join(' ')); fs.writeFileSync(${JSON.stringify(marker + '.modules')}, process.env.PSModulePath ?? ''); console.log('Installed Pi on the Side ${version}.');\n`);
     const bytes = zip([{ name: 'bin/bridge.mjs', data: stub }]), name = `omp-session-bridge-${version}.zip`, asset = { name, size: bytes.length, digest: digest ?? 'sha256:' + sha(bytes) };
     await fs.writeFile(path.join(base, `v${version}.zip`), bytes);
     return { draft, prerelease, tag_name: 'v' + version, assets: twice ? [asset, asset] : [asset] };
@@ -614,12 +615,18 @@ test('the one-line installer takes the newest release (prereleases included), ch
       else fs.copyFileSync(${JSON.stringify(base)} + '/' + a[2] + '.zip', a[a.indexOf('--output') + 1]);
     }\n`);
   await fs.writeFile(path.join(bin, 'gh.cmd'), `@echo off\r\n"${process.execPath}" "${path.join(bin, 'fake-gh.mjs')}" %*\r\n`);
-  const run = async (command = `Get-Content -Raw -LiteralPath '${script}' | iex`) => {
+  const run = async (command = `Get-Content -Raw -LiteralPath '${script}' | iex`, modules) => {
     await fs.rm(marker, { force: true });
     const env = { ...process.env, GH_HOST: 'ghe.example.invalid', PATH: [bin, path.dirname(process.execPath), path.join(process.env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0'), path.join(process.env.SystemRoot, 'System32')].join(';') };
+    if (modules) { for (const key of Object.keys(env)) if (/^psmodulepath$/i.test(key)) delete env[key]; env.PSModulePath = modules; }
     return new Promise(resolve => execFile('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', command], { env, windowsHide: true }, (error, stdout, stderr) => resolve({ stdout, stderr })));
   };
   const installed = async (...entries) => { await list(...entries); const out = await run(); return { out, ran: await fs.readFile(marker, 'utf8').catch(() => null) }; };
+  return { base, marker, entry, list, script, bootstrap, bootstrapped, run, installed };
+}
+
+test('the one-line installer takes the newest release (prereleases included), checks its sha256 first, and only then installs', async t => {
+  const { base, marker, entry, list, bootstrap, bootstrapped, run, installed } = await installerStandIn(t);
   // Stable only, prerelease only, and both (in either order): the newest version wins, and its own `install` runs.
   let got = await installed(await entry('1.0.0'));
   assert.equal(got.ran, '1.0.0 install', got.out.stdout + got.out.stderr); assert.match(got.out.stdout, /Installed Pi on the Side 1\.0\.0\./);
@@ -646,6 +653,27 @@ test('the one-line installer takes the newest release (prereleases included), ch
   assert.match(got.out.stdout, /exactly one file named omp-session-bridge-9\.9\.9\.zip/); assert.equal(got.ran, null);
   // A GH_HOST set in the person's environment never redirects where the release comes from.
   assert.deepEqual([...new Set((await fs.readFile(path.join(base, 'hosts.txt'), 'utf8')).split('\n').filter(Boolean))], ['github.com']);
+});
+
+test('the one-line installer works when Windows PowerShell was handed PowerShell 7 modules, and still refuses a wrong checksum', async t => {
+  const { base, marker, entry, list, script, run } = await installerStandIn(t);
+  // What PowerShell 7 hands down through cmd or node: its own modules first, which Windows PowerShell cannot load.
+  const modules = path.join(base, 'pwsh-modules');
+  for (const [name, exported] of [['Microsoft.PowerShell.Utility', "CmdletsToExport = @('Get-FileHash')"], ['Microsoft.PowerShell.Archive', "FunctionsToExport = @('Expand-Archive')"]]) {
+    await fs.mkdir(path.join(modules, name), { recursive: true });
+    await fs.writeFile(path.join(modules, name, name + '.psd1'), `@{ ModuleVersion = '99.0.0'; PowerShellVersion = '7.0'; CompatiblePSEditions = @('Core'); ${exported} }`);
+  }
+  const handed = modules + ';' + path.join(process.env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'Modules');
+  const pasted = async release => { await list(release); return run(`$before = $env:PSModulePath; Get-Content -Raw -LiteralPath '${script}' | iex; "SAME=$($env:PSModulePath -ceq $before)"`, handed); };
+  let out = await pasted(await entry('1.0.0'));
+  assert.equal(await fs.readFile(marker, 'utf8'), '1.0.0 install', out.stdout + out.stderr);
+  // Setup and the person's window keep the module path they had.
+  assert.ok((await fs.readFile(marker + '.modules', 'utf8')).includes(modules));
+  assert.match(out.stdout, /SAME=True/);
+  out = await pasted(await entry('9.9.9', { digest: 'sha256:' + '0'.repeat(64) }));
+  assert.match(out.stdout, /Pi on the Side was not installed\. The download does not match its published checksum, so nothing was installed\./);
+  assert.match(out.stdout, /SAME=True/);
+  await assert.rejects(fs.stat(marker), { code: 'ENOENT' });
 });
 
 test('pots status removes, on its own, a connection whose saved session was deleted, and touches nothing else', async t => {
