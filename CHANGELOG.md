@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.0.27
 
 - Fixed: `pots lane state`, `pots lane list` and the watcher's alert line no longer say a lane is not responding while a step it started (such as a long test run) has not finished. They say since when it has been waiting, and to close its window only if that step should have ended. When a program the lane started was still using CPU, they say it may still be working and do not tell you to close the window. A lane started before 1.0.26 and not restored since keeps its old watcher, which does not record an unfinished step: its alert line can still say not responding.
 
