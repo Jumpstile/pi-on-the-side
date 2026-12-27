@@ -5,7 +5,7 @@ import readline from 'node:readline/promises';
 import { execFile, spawn } from 'node:child_process';
 import { plain, writeJson } from './control.mjs';
 import { withoutControllerSecret } from './controller.mjs';
-import { runPowerShell, KEY_PROBE as PROBE, VAULT as SETUP } from './uninstall.mjs';
+import { powerShellEnv, powerShellExe, runPowerShell, KEY_PROBE as PROBE, VAULT as SETUP } from './uninstall.mjs';
 import { defaultRun } from './lane-new.mjs';
 import { appendCreditLog, CHECK, cheapestAnthropic, creditFile, creditLogFile, CREDIT_PROFILE as PROFILE, CREDIT_RESOURCE as RESOURCE, CREDIT_USER as ACCOUNT, readCheck, readCreditSetting, redact } from './credit.mjs';
 
@@ -67,8 +67,8 @@ const ask = async question => { const rl = readline.createInterface({ input: pro
 // Resolves with the one line the script wrote (a sentence from M, or '' when it wrote nothing). Keyboard and prompt stay on the console; only standard error is read here.
 const saveKey = env => new Promise(resolve => {
   const system = env.SystemRoot || env.SYSTEMROOT; if (!system) return resolve(M.novault);
-  const exe = path.join(system, 'System32/WindowsPowerShell/v1.0/powershell.exe');
-  try { const child = spawn(exe, ['-NoProfile', '-Command', SAVE], { env: { ...withoutControllerSecret(env), PSModulePath: path.join(path.dirname(exe), 'Modules') }, stdio: ['inherit', 'inherit', 'pipe'], shell: false });
+  const exe = powerShellExe(system);
+  try { const child = spawn(exe, ['-NoProfile', '-Command', SAVE], { env: powerShellEnv(withoutControllerSecret(env), exe), stdio: ['inherit', 'inherit', 'pipe'], shell: false });
     let said = ''; child.stderr.setEncoding('utf8'); child.stderr.on('data', chunk => { said += chunk; });
     child.once('error', () => resolve(M.novault)); child.once('close', () => resolve(said.split(/\r?\n/).map(line => line.trim()).filter(Boolean).pop() ?? '')); } catch { resolve(M.novault); }
 });

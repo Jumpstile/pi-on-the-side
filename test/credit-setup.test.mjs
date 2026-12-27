@@ -3,6 +3,10 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
+import childProcess from 'node:child_process';
+import { EventEmitter } from 'node:events';
+import { syncBuiltinESMExports } from 'node:module';
+import { PassThrough } from 'node:stream';
 import { main } from '../src/cli.mjs';
 import { SAVE } from '../src/credit-setup.mjs';
 
@@ -159,6 +163,30 @@ test('started from PowerShell 7, the key helper still runs as the Windows folder
     assert.equal(call.exe.replaceAll('\\', '/'), 'C:/Windows/System32/WindowsPowerShell/v1.0/powershell.exe');
     assert.equal(call.env.PSModulePath.replaceAll('\\', '/'), 'C:/Windows/System32/WindowsPowerShell/v1.0/Modules');
     assert.ok(!call.args.some(arg => /sk-ant|\bpwsh\b/.test(arg)));
+  }
+});
+
+test('an inherited module path cannot win over the 5.1 one, however the program that started Pi on the Side spelled its name', async t => {
+  const envs = [], pwsh7 = 'C:\\Program Files\\PowerShell\\7\\Modules';
+  // The key prompt is its own powershell.exe: stand in for it, so no console or credential store is touched.
+  const spawn = t.mock.method(childProcess, 'spawn', (exe, args, options) => {
+    envs.push(options.env);
+    const child = Object.assign(new EventEmitter(), { stderr: new PassThrough() });
+    process.nextTick(() => { child.stderr.write(SAID.nothingTyped + '\n'); setImmediate(() => child.emit('close', 0)); });
+    return child;
+  });
+  syncBuiltinESMExports();
+  t.after(() => { spawn.mock.restore(); syncBuiltinESMExports(); });
+  const w = await rig(t); w.answers.push('y');
+  const exec = (exe, args, options, done) => { envs.push(options.env); done(null, 'NOKEY\n', ''); };
+  const r = await w.run(['setup'], { creditPs: undefined, creditSecret: undefined, creditExec: exec, env: { SystemRoot: 'C:\\Windows', PSMODULEPATH: pwsh7 } });
+  assert.equal(r.err, SAID.nothingTyped);
+  assert.equal(spawn.mock.callCount(), 1, 'the key prompt was reached');
+  assert.ok(envs.length >= 2, 'the look for a saved key ran too');
+  for (const env of envs) {
+    // Node hands a child only the first of two spellings in sort order, so the inherited one must be gone, not just outvoted.
+    const found = Object.entries(env).filter(([name]) => name.toUpperCase() === 'PSMODULEPATH').map(([name, value]) => [name, value.replaceAll('\\', '/')]);
+    assert.deepEqual(found, [['PSModulePath', 'C:/Windows/System32/WindowsPowerShell/v1.0/Modules']]);
   }
 });
 

@@ -87,12 +87,15 @@ export function runWindowsHelper(step,exe,args,{env=process.env,timeout=60000,ma
 }
 // The Windows folder's own Windows PowerShell 5.1, never a bare name and never PowerShell 7 (which cannot open the Windows credential store).
 export const powerShellExe=system=>path.join(system,'System32/WindowsPowerShell/v1.0/powershell.exe');
+// Its environment with its own modules only. The inherited PSModulePath is dropped however its name is spelled: of two
+// spellings Node hands a child the first in sort order, so PSMODULEPATH would beat the PSModulePath set here.
+export const powerShellEnv=(env,exe)=>({...Object.fromEntries(Object.entries(env).filter(([name])=>name.toUpperCase()!=='PSMODULEPATH')),PSModulePath:path.join(path.dirname(exe),'Modules')});
 export function runPowerShell(step,script,{env=process.env,system=env.SystemRoot||env.SYSTEMROOT,timeout=60000,maxBuffer=1048576,exec}={}){
  if(!system)return Promise.reject(new HelperFailure(`Setup could not find the Windows folder it needs to ${step}.`,`${step}: SystemRoot is not set`,'start'));
  const exe=powerShellExe(system);
  // Windows PowerShell 5 must load its own OS modules, not inherited PowerShell 7 modules. This child-only environment change
  // does not alter any ACL policy. Progress output would only add noise to stderr.
- return runWindowsHelper(step,exe,['-NoProfile','-NonInteractive','-Command',"$ProgressPreference='SilentlyContinue';"+script],{env:{...env,PSModulePath:path.join(path.dirname(exe),'Modules')},timeout,maxBuffer,exec});
+ return runWindowsHelper(step,exe,['-NoProfile','-NonInteractive','-Command',"$ProgressPreference='SilentlyContinue';"+script],{env:powerShellEnv(env,exe),timeout,maxBuffer,exec});
 }
 const psRun=(script,env={},timeout=60000,step='show a Windows window',options={})=>runPowerShell(step,script,{env:{...process.env,...env},timeout,...options});
 const answer=(step,out)=>{try{return JSON.parse(out);}catch{throw new HelperFailure(`Windows gave an answer Setup could not read when it tried to ${step}.`,`${step}: not valid JSON: ${clip(out)}`,'script');}};
