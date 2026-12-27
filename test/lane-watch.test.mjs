@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { main } from '../src/cli.mjs';
 const FIXTURE_HOST = 'omp/1.2.3';
 import { writeJson } from '../src/control.mjs';
@@ -349,6 +349,18 @@ test('coordinator reader: several lanes merge by time; a watcher that died witho
   assert.deepEqual((await readNewWatchLines(rows, { alive, now: () => T0 + 60000 })).lines, [], 'reported once only');
   assert.deepEqual((await readWatchStates(rows)).map(row => [row.connection, row.state]), [['alpha', 'gone'], ['bravo', 'idle']]);
   await wb.stop();
+});
+
+test('coordinator reader: a watcher whose process number another program has now gets its GONE line', { skip: process.platform !== 'win32' }, async t => {
+  const f = await lane(t);
+  f.clock.t = Date.now() - 3600000; // the watcher ran an hour ago and was killed
+  const other = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore', windowsHide: true });
+  t.after(() => other.kill());
+  const watch = f.make({ watcherPid: other.pid });
+  await watch.start(); await f.emit('idle'); f.clock.t += 11000; await watch.tick();
+  const out = await readNewWatchLines([{ name: 'alpha', loaded: f.loaded }]);
+  assert.deepEqual(out.lines.map(line => line.split(' ')[3]), ['IDLE', 'GONE']);
+  assert.equal((await readWatchState(f.root)).state, 'gone');
 });
 
 test('coordinator reader: a lane whose log cannot be read is named, and the other lanes are still shown', async t => {

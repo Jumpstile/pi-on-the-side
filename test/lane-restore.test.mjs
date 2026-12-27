@@ -4,7 +4,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
 import crypto from 'node:crypto';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { main } from '../src/cli.mjs';
 import { registerConnection, loadConnections, readConnections } from '../src/connections.mjs';
 import { withoutControllerSecret } from '../src/controller.mjs';
@@ -200,6 +200,25 @@ test('a restored OMP is told it was restored, so its bridge can let go of the ho
   assert.equal(started.calls[0].env.OMP_BRIDGE_RESTORED, undefined);
   await writeLock(w, deadPid());
   assert.equal((await w.run(['lane', 'restore', 'alpha'])).calls[0].env.OMP_BRIDGE_RESTORED, '1');
+});
+
+test('a lane whose OMP is gone and whose process number another program now has is not running: list and state say so, and restore starts it', { skip: process.platform !== 'win32' }, async t => {
+  const w = await world(t), { store } = await loadSetup(w.state), id = crypto.randomUUID(), hourAgo = Date.now() - 3600000, control = path.join(w.state, 'control');
+  const other = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore', windowsHide: true });
+  t.after(() => other.kill());
+  // What an OMP that ended an hour ago left behind: its lock, its last event and its last status snapshot, naming a number another program has now.
+  await fs.writeFile(w.lock, JSON.stringify({ version: 1, pid: other.pid, up: Math.max(0, os.uptime() - 3600), startedAt: hourAgo, sessionId: w.sessionId }));
+  await fs.utimes(w.lock, new Date(hourAgo), new Date(hourAgo));
+  await fs.writeFile(path.join(control, 'lane-events.jsonl'), JSON.stringify({ version: 1, seq: 1, time: hourAgo, pid: other.pid, sessionId: w.sessionId, event: 'busy', reason: 'native_busy' }) + '\n');
+  await fs.writeFile(path.join(control, 'dispatch-diagnostic.json'), JSON.stringify({ version: 1, pid: other.pid, observedAt: hourAgo, supervisorClosed: false }));
+  await store.enqueue({ version: 1, id, sessionId: w.sessionId, expiresAt: Date.now() + 3600000, steps: [{ prompt: 'x', continueAfterEnd: false }] });
+  await store.save({ version: 1, id, sessionId: w.sessionId, state: 'submitted', nextStep: 0, updatedAt: hourAgo });
+
+  assert.match((await w.run(['lane', 'list'])).out, /\n  alpha: stopped less than 2 hours ago/);
+  assert.match((await w.run(['lane', 'state', 'alpha'])).out, /^alpha: stopped: a task was running and no bridge is running it;/);
+  const restored = await w.run(['lane', 'restore', 'alpha']);
+  assert.equal(restored.code, 0, restored.err);
+  assert.equal(restored.calls.length, 1);
 });
 
 // A lane that is running now (its lock names this process) and shows busy.

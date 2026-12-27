@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
+import { spawn } from 'node:child_process';
 import { acquireLock, isStaleLock, STALE_LOCK_MS } from '../src/control.mjs';
 
 // A guard file left by a crash is reclaimed; one whose owner may still be working never is.
@@ -12,6 +13,13 @@ async function folder(t) {
   return dir;
 }
 const age = (file, ms) => fs.utimes(file, new Date(Date.now() - ms), new Date(Date.now() - ms));
+// A program that starts now, so it is younger than any lock aged into the past.
+function program(t) {
+  const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore', windowsHide: true });
+  t.after(() => child.kill());
+  return child.pid;
+}
+const hourAgoUptime = () => Math.max(0, os.uptime() - 3600);
 
 test('a lock whose owner process is gone is taken over and now names this process', async t => {
   const file = path.join(await folder(t), 'setup.lock');
@@ -62,6 +70,40 @@ test('a lock written before the PC last restarted is taken even though its proce
   await fs.writeFile(file, JSON.stringify({ pid: process.pid, up: os.uptime() + 3600 }));
   assert.equal(await isStaleLock(file), true);
   await acquireLock(file).then(handle => handle.close());
+});
+
+test('a lock whose number another program got after the lock was written is taken over, though that program is running', { skip: process.platform !== 'win32' }, async t => {
+  const file = path.join(await folder(t), 'setup.lock');
+  await fs.writeFile(file, JSON.stringify({ pid: program(t), up: hourAgoUptime() }));
+  await age(file, 3600000);
+  assert.equal(await isStaleLock(file), true);
+  await acquireLock(file).then(handle => handle.close());
+});
+
+test('an old lock of a program that already ran when it was written is kept', { skip: process.platform !== 'win32' }, async t => {
+  const file = path.join(await folder(t), 'setup.lock');
+  await fs.writeFile(file, JSON.stringify({ pid: program(t), up: os.uptime() }));
+  assert.equal(await isStaleLock(file, { now: () => Date.now() + 2 * 3600000 }), false);
+});
+
+test('when Windows cannot say when the program started, its live number still keeps the lock', async t => {
+  const file = path.join(await folder(t), 'setup.lock');
+  await fs.writeFile(file, JSON.stringify({ pid: process.pid, up: hourAgoUptime() }));
+  await age(file, 3600000);
+  assert.equal(await isStaleLock(file, { started: async () => null }), false);
+});
+
+test('a lane lock is kept while the lane\'s own bridge reports from that number, whatever the lock\'s time says', async t => {
+  const root = await folder(t), file = path.join(root, 'supervisor-00000000-0000-4000-8000-000000000001.lock');
+  const snapshot = pid => fs.writeFile(path.join(root, 'control', 'dispatch-diagnostic.json'), JSON.stringify({ version: 1, pid, observedAt: Date.now() }));
+  await fs.mkdir(path.join(root, 'control'));
+  await fs.writeFile(file, JSON.stringify({ pid: process.pid, up: hourAgoUptime() }));
+  await age(file, 3600000);
+  const options = { started: async () => Date.now() };
+  await snapshot(process.pid + 1);
+  assert.equal(await isStaleLock(file, options), true, 'another number\'s report proves nothing');
+  await snapshot(process.pid);
+  assert.equal(await isStaleLock(file, options), false);
 });
 
 test('a lock with no owner that was written before this PC last started is stale', async t => {

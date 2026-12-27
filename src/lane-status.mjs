@@ -1,7 +1,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { isModelSelector, LaneEvents, plain, readJson, UUID } from './control.mjs';
+import { isModelSelector, LaneEvents, lockOwnerRunning, ownerRunning, plain, readJson, UUID } from './control.mjs';
 import { COMMANDS, isFinishedView, say } from './commands.mjs';
 import { withWriter } from './controller.mjs';
 import { exists } from './setup.mjs';
@@ -247,18 +247,19 @@ export async function requireModelProven(store) {
   if (hold) fail('model switch not verified; task not sent');
 }
 
-// A lane is running only while its supervisor lock names a live process. A task queued for a lane that is not running waits until the lane is restored.
+// A lane is running only while its supervisor lock names the live process that wrote it. A task queued for a lane that is not running waits until the lane is restored.
 // The lock row of a running lane ({ pid, startedAt, ... }: startedAt is when this OMP process's bridge opened), or null.
 export async function laneSessionLock(store, expectedPid) {
+  const file = path.join(store.config.root, 'supervisor-' + store.config.sessionId + '.lock');
   let lock;
-  try { lock = await readJson(path.join(store.config.root, 'supervisor-' + store.config.sessionId + '.lock')); } catch { return null; }
+  try { lock = await readJson(file); } catch { return null; }
   if (!Number.isSafeInteger(lock?.pid) || lock.pid < 1) return null;
   if (expectedPid !== undefined) {
     if (lock.sessionId !== store.config.sessionId) return null;
     // The launched OMP starts a second OMP that holds the session; its own snapshot names the launched one as its parent.
     if (lock.pid !== expectedPid) { const snap = await readDiagnostic(store).catch(() => null); if (snap?.pid !== lock.pid || snap.parentPid !== expectedPid) return null; }
   }
-  try { process.kill(lock.pid, 0); return lock; } catch (error) { return error.code === 'EPERM' ? lock : null; }
+  return await lockOwnerRunning(file, lock.pid) ? lock : null;
 }
 export async function laneSessionRunning(store, expectedPid) { return await laneSessionLock(store, expectedPid) !== null; }
 // Any queued task, or one that is running: nothing more may be queued for the lane then. A task that ran out of time before it started is neither.
@@ -382,8 +383,10 @@ async function laneSummary({ store, lockFile, launch }, connection) {
   // Busy or idle comes only from the last idle/busy row: a finished or cancelled plan says nothing about whether OMP itself stopped.
   // A busy lane whose OMP process no longer exists (killed, crashed) is gone.
   const lastState = events.filter(row => row.event === 'idle' || row.event === 'busy').at(-1);
-  const pidGone = pid => { try { process.kill(pid, 0); return false; } catch (error) { return error.code === 'ESRCH'; } };
-  const goneUnexpectedly = lastState?.event === 'busy' && (!lockPresent || pidGone(lastState.pid) ||
+  const lock = await laneSessionLock(store), alive = lock !== null;
+  // The OMP that wrote a row is gone when no program has its process number, or another program has it now.
+  const pidGone = async row => row.pid !== lock?.pid && !await ownerRunning(row.pid, row.time, { now: store.now });
+  const goneUnexpectedly = lastState?.event === 'busy' && (!lockPresent || await pidGone(lastState) ||
     (diagnosticRow?.supervisorClosed === true && diagnosticRow.observedAt >= lastState.time));
   const status = goneUnexpectedly ? 'gone' : lastState?.event === 'busy' ? 'busy' : 'idle';
   // A plan that was running when its bridge stopped (OMP restarted, crashed or was closed, or only the bridge was switched off) and never finished: no supervisor lock, or the OMP process that wrote the last state is gone.
@@ -397,7 +400,7 @@ async function laneSummary({ store, lockFile, launch }, connection) {
   const reasonSource = eventReceipt || (lastEvent?.state ? lastEvent : lastEvent?.event === 'busy' ? null : lastReceipt);
   const lastPlanContinued = lastPlanState === 'failed' && continuedEnd(reasonSource);
   const lastPlanReason = ['failed','malformed','aborted','expired'].includes(lastPlanState) ? planReasonWords(reasonSource?.reason, reasonSource?.resumed === true, lastPlanContinued) : null;
-  const stopped = Boolean(running) && lastPlanState !== 'completed' && (!lockPresent || (lastState !== undefined && pidGone(lastState.pid)));
+  const stopped = Boolean(running) && lastPlanState !== 'completed' && (!lockPresent || (lastState !== undefined && await pidGone(lastState)));
   const finishedIdle = status === 'idle' && ['completed','failed','aborted','expired','malformed'].includes(lastPlanState);
   // `actual` is OMP's own live report written by the adapter each sample; the last
   // switch row supplies what was requested and whether OMP proved it.
@@ -412,7 +415,6 @@ async function laneSummary({ store, lockFile, launch }, connection) {
   const lastSwitch = sideEvents.filter(row => row.event === 'model_switched').at(-1);
   const startFailed = Boolean(lastStart) && ![lastEvent, lastSwitch].some(row => row && row.time > lastStart.time);
   // What a person must be told about a lane that is running now (see laneNotice); it never changes the busy/idle status or how finished lanes are reported.
-  const lock = await laneSessionLock(store), alive = lock !== null;
   const notice = alive && status !== 'gone' ? await runningLaneNotice(events, launch?.sessionFile, Date.now(), connection, store.config.root) : null;
   // When the OMP running now was restored: its own lock says so (`restored`, written when its bridge opened: control.mjs, Supervisor.open), whether or not a task was running then. A plan that was running then also carries `resumed`, stamped just after; the later time wins.
   // Only the OMP running now counts: its lock, or a receipt stamped at or after that lock. A lock without `restored` (an older version, or a lane that was never restored) says nothing.

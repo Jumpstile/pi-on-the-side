@@ -788,7 +788,7 @@ test('gone-lane event identity does not follow diagnostic refresh time', async t
 test('lane status: a cancelled plan does not make a busy OMP look idle; a killed OMP is reported gone', async t => {
   const f = await fixture(t), lane = '11111111-1111-4111-8111-111111111111', plan = '22222222-2222-4222-8222-222222222222';
   const lockFile = path.join(f.state, 'supervisor.lock'); await fs.writeFile(lockFile, '{}');
-  const loaded = { lockFile, store: { config: { root: f.state, sessionId: lane }, ids: async () => [], receipt: async () => null } };
+  const loaded = { lockFile, store: { config: { root: f.state, sessionId: lane }, ids: async () => [], receipt: async () => null, now: f.now } };
   const control = path.join(f.state, 'control'), time = f.now();
   const row = (seq, event, extra = {}) => JSON.stringify({ version: 1, seq, time: time + seq, pid: process.pid, sessionId: lane, event, ...extra }) + '\n';
   const status = async () => (await lanesStatus([{ name: 'alpha', loaded }])).lanes[0];

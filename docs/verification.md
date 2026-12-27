@@ -5,10 +5,12 @@ What was checked for this version and what was not. Older run records were remov
 ## Checked by the automated tests (disposable folders and fake scheduled tasks; no real install, registry, GitHub or network)
 
 - A full run on Windows on 2026-12-27 (Node 26.15.1), on the final program code of this version, of every file in `test/` (62 test files, one process per file): 1411 tests, 1411 passed, 0 failed, 0 skipped, in throwaway profile folders that held no `.omp`, `.claude` or `.codex` afterwards. `npm run check` passed. The run inherited the `PSModulePath` PowerShell 7 hands down, left in place.
+- For the unreleased fix for a reused process number, a full run on Windows on 2026-12-27 (Node 26.15.1) of every file in `test/` (62 test files, one process per file): 1418 tests, 1417 passed, 1 failed, 0 skipped. The failure was a test whose stand-in for a lane's store had no clock; the test was corrected and its file run again (81 of 81). `npm run check` passed, and the throwaway profile held no `.omp`, `.claude` or `.codex` afterwards. This run also inherited PowerShell 7's `PSModulePath`.
 - The install and upgrade path, the `pots` commands, uninstall (keeping or removing your settings, ownership checks, locks, scheduled task), the Claude Code, Claude Desktop and Codex registrations, the lane watcher, the wake-up watchdog (quota, dedupe, event list, lock takeover), the self-test, the MCP adapter and the update bundle.
 
 ## Checked once on a real Windows PC (throwaway scheduled tasks, removed afterwards)
 
+- The lock a real lane had left behind, whose process number Windows had since given to an unrelated program (a copy from the incident report, with its original write time): 1.0.27 took the lane for running, and the unreleased fix takes the lock for left over and the lane for not running (2026-12-27).
 - `schtasks /Create /XML` accepts the task XML the installer generates, and the task can be queried, started and deleted.
 - `schtasks /End` and `/Delete` do not stop the node program the task started through `wscript`. That is why uninstall and a restart first write the pause marker and wait for the watchdog to exit by itself; they never rely on stopping the task.
 - A detached command-line program started with a hidden window still receives its prompt on standard input.
@@ -53,6 +55,7 @@ Throwaway profiles on a real PC: real OMP 19.8.14 and the real Windows process l
 
 ## Not checked
 
+- The unreleased fix for a reused process number on a real install: `pots lane list`, `pots lane state` and `pots lane restore` of a lane an OMP really left behind.
 - This version with a real model or account.
 - An install, upgrade, rollback or uninstall of this version on a real PC, and the new words for a lane waiting on an unfinished step on a real lane (automated tests only).
 - Closing finished lanes with a real assistant app, and after a lane has worked for hours.

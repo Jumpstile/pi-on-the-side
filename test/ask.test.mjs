@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { spawn } from 'node:child_process';
 import { askAnswer, askFields, askFinish, askPublish, askRead, askReceipt, askWait } from '../src/control.mjs';
 
 const FORM = '<form><fieldset><legend>Pick</legend><label><input type="radio" name="color" value="red"> Red</label>' +
@@ -48,6 +49,17 @@ test('a question left behind by a lane that is gone is not offered', async t => 
   const row = JSON.parse(await fs.readFile(file, 'utf8'));
   await fs.writeFile(file, JSON.stringify({ ...row, pid: 2 ** 22 + 12345 }));
   assert.equal((await askRead(dir)).pending, null);
+});
+
+test('a question of a lane that is gone is not offered when another program has its process number now', { skip: process.platform !== 'win32' }, async t => {
+  const dir = await root(t), id = await askPublish(dir, FORM);
+  const other = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore', windowsHide: true });
+  t.after(() => other.kill());
+  const file = path.join(dir, 'control', 'ask-pending.json');
+  const row = JSON.parse(await fs.readFile(file, 'utf8'));
+  await fs.writeFile(file, JSON.stringify({ ...row, pid: other.pid, time: Date.now() - 3600000 }));
+  assert.equal((await askRead(dir)).pending, null);
+  await assert.rejects(askAnswer(dir, id, { color: 'red' }), /no question is waiting/);
 });
 
 test('askFields reads select options and yes/no cards, and skips hidden inputs', () => {

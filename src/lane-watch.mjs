@@ -2,7 +2,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { acquireLock, commandRunning, plain, readJson, unlinkRetry, writeJson } from './control.mjs';
+import { acquireLock, commandRunning, ownerRunning, pidAlive, plain, readJson, unlinkRetry, writeJson } from './control.mjs';
 import { laneNotice, MAX_RECOVERIES, NO_REPLY_MS, noticeWords, readDiagnostic, readLaneEvents, readSessionTail, RECOVER_GAP_MS, RECOVERY_FILE, STOP_WAIT_MS } from './lane-status.mjs';
 
 // Lane watcher: tells a coordinator, within seconds and with zero network and
@@ -566,9 +566,6 @@ export function followUpgrades(watch, { managed, version, options, every = 60000
 }
 
 // ---- Coordinator side -------------------------------------------------------------------
-function isProcessAlive(pid) {
-  try { process.kill(pid, 0); return true; } catch (error) { return error.code === 'EPERM'; }
-}
 // Same swap as the state file: a read that lands on it ("file changed") is simply read again.
 async function readCursor(directory) {
   for (let attempt = 0; ; attempt++) {
@@ -585,7 +582,7 @@ async function readCursor(directory) {
 // a trace (the wrapper was killed) gets one GONE line, appended here: reason=closed when the lane was idle (nothing was running), reason=lost otherwise.
 // A lane whose files cannot be read is named in `unreadable`; a lane whose place cannot be saved is named in `unsaved`.
 // The other lanes are still shown.
-export async function readNewWatchLines(rows, { peek = false, now = Date.now, alive = isProcessAlive, max = WATCH_LIMITS.outputLines } = {}) {
+export async function readNewWatchLines(rows, { peek = false, now = Date.now, alive = pidAlive, max = WATCH_LIMITS.outputLines } = {}) {
   const collected = [], cursors = [], unreadable = [], unsaved = [], locks = [], held = new Set(), saved = new Map();
   let shown, rest;
   try {
@@ -607,7 +604,7 @@ export async function readNewWatchLines(rows, { peek = false, now = Date.now, al
     let log;
     try { log = await readLog(directory); } catch (error) { if (error.code === 'ENOENT') continue; throw error; }
     let state = await readWatchState(root);
-    const lost = () => state && state.state !== 'gone' && !alive(state.watcherPid);
+    const lost = async () => state && state.state !== 'gone' && !await ownerRunning(state.watcherPid, state.updatedAt, { alive, now });
     const addGone = async write => {
       // A call that wrote this line but could not save the state left it as the last line: only the state is saved again, so the line is never written twice.
       const last = log.rows.at(-1), written = last?.kind === 'GONE' && ['lost', 'closed'].includes(last.fields.reason);
@@ -619,7 +616,7 @@ export async function readNewWatchLines(rows, { peek = false, now = Date.now, al
       }
       if (!written) { log.rows.push({ raw, ...parseWatchLine(raw) }); log.maxSeq = row.seq; }
     };
-    if (lost() && (peek || locked)) await addGone(!peek); // a peek shows the line the next real read writes, and writes nothing itself
+    if ((peek || locked) && await lost()) await addGone(!peek); // a peek shows the line the next real read writes, and writes nothing itself
     let seen = await readCursor(directory);
     if (seen > log.maxSeq) seen = 0; // The log was recreated; sequence numbers restarted.
     // Order by a per-lane running maximum of the time so a lane's lines always keep their sequence order.

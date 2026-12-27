@@ -199,7 +199,7 @@ ChatGPT reaches this PC only through the local desktop (STDIO) connection descri
 ## Limits
 
 - The watcher sees lanes started through the launcher only, and only while the launcher window runs.
-- `reason=lost` detection depends on the launcher's process number; a recycled number can hide a killed launcher until the next start.
+- `reason=lost` detection uses the launcher's process number and the start time of the program that has it now, so a number Windows gave to another program does not hide a killed launcher. When Windows cannot tell the start time, or the number was reused within a minute of the launcher's last note, it can still hide it until the next start.
 - The OMP-log fallback is a heuristic: a new turn within 15 seconds of the previous turn end can look idle.
 - Detection is local and per PC. It says nothing about the provider, quota, approvals or whether the task succeeded.
 

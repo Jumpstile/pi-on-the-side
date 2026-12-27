@@ -2,6 +2,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import os from 'node:os';
+import { execFile } from 'node:child_process';
 import { COMMAND_EXPIRY_MS, COMMAND_HOLD_MS, COMMAND_IN_TASK, FINISHED_KEPT_MS, INFLIGHT_MS, MAX_OPEN_COMMANDS, isFinishedView, isReason, parseCommand, startsWithCommand, ticketView } from './commands.mjs';
 
 export const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
@@ -1192,15 +1193,62 @@ export class LaneEvents {
   flush() { return this.tail; }
 }
 
+// Windows gives an ended program's process number to another one, so a live number alone proves nothing. A program that started
+// more than a minute (room for a clock correction) after the owner was last known to run is not the owner. When its start time
+// cannot be read, the live number is still taken to be the owner's.
+const REUSE_SLACK_MS = 60000;
+export const pidAlive = pid => { try { process.kill(pid, 0); return true; } catch (error) { return error.code === 'EPERM'; } };
+// WMI writes a moment as local time plus its offset from UTC in minutes: 20261227124100.000000-300.
+const wmiTime = text => { const m = /^(\d{4})(\d\d)(\d\d)(\d\d)(\d\d)(\d\d)\.(\d{3})\d{3}([+-]\d{3})$/.exec(text); return m ? Date.UTC(m[1], m[2] - 1, m[3], m[4], m[5], m[6], m[7]) - m[8] * 60000 : null; };
+// When the program that has `pid` now started (epoch ms), or null when Windows cannot say. WMI answers for every program, also for
+// those of Windows itself. An answer is kept for 30 seconds: an outdated one is of an earlier program, so it reads as the owner.
+const startTimes = new Map();
+function processStartTime(pid) {
+  const system = process.env.SystemRoot || process.env.SYSTEMROOT;
+  if (process.platform !== 'win32' || !system || !Number.isSafeInteger(pid) || pid < 1) return null;
+  const known = startTimes.get(pid);
+  if (known && Date.now() - known.at < 30000) return known.born;
+  const born = new Promise(resolve => {
+    try {
+      execFile(path.join(system, 'System32/WindowsPowerShell/v1.0/powershell.exe'),
+        ['-NoProfile', '-NonInteractive', '-Command', `([wmi]'Win32_Process.Handle=''${pid}''').CreationDate`], { windowsHide: true, timeout: 15000 },
+        (error, stdout) => resolve(error ? null : wmiTime(String(stdout).trim())));
+    } catch { resolve(null); }
+  });
+  startTimes.set(pid, { at: Date.now(), born });
+  return born;
+}
+const taken = new Set(); // "pid:seenAt" proven to be another program's: an owner that ended never comes back
+// Whether the program that has `pid` now can still be the one last known to run at `seenAt` (epoch ms).
+export async function ownerRunning(pid, seenAt, { alive = pidAlive, started = processStartTime, now = Date.now } = {}) {
+  if (!alive(pid)) return false;
+  if (!(now() - seenAt > REUSE_SLACK_MS)) return true; // no program can have started more than the minute after it yet: nothing to ask
+  if (taken.has(`${pid}:${seenAt}`)) return false;
+  const born = await started(pid);
+  if (born === null) return alive(pid);
+  if (born <= seenAt + REUSE_SLACK_MS) return true;
+  taken.add(`${pid}:${seenAt}`);
+  return false;
+}
+// The latest moment `pid` is known to have run for the lane in `root`: `time`, or a newer status report of its bridge (every 2 seconds).
+async function lastSeen(root, pid, time) {
+  const report = await readJson(path.join(root, 'control', 'dispatch-diagnostic.json')).catch(() => null);
+  return report?.pid === pid && report.observedAt > time ? report.observedAt : time;
+}
+// Whether the program that has `pid` now can still be the one that wrote the lock `file`. Only a lane's own lock has a report beside it.
+export async function lockOwnerRunning(file, pid, options) {
+  const written = await fs.lstat(file).then(stat => stat.mtimeMs, () => NaN);
+  return ownerRunning(pid, await lastSeen(path.dirname(file), pid, written), options);
+}
+
 // A guard file left by a crash must not block uninstall or upgrade forever. It is stale only when its owner is provably
-// gone: it names a process that no longer runs, the PC has restarted since it was written (any process id in it was handed
-// to someone else), or it names nobody and is older than any real run. A lock records how long the PC had been running when
-// it was written (`up`); a restart makes that number start again from zero, and a corrected clock cannot change it, so a live
-// run's lock never looks old when the clock is set forward. A lock without `up` (an older version wrote it) is judged by the
-// clock. (Supervisor locks have their own rule.)
+// gone: it names a process that no longer runs or whose number another program has now, the PC has restarted since it was
+// written (any process id in it was handed to someone else), or it names nobody and is older than any real run. A lock records
+// how long the PC had been running when it was written (`up`); a restart makes that number start again from zero, and a
+// corrected clock cannot change it, so a live run's lock never looks old when the clock is set forward. A lock without `up`
+// (an older version wrote it) is judged by the clock. (Supervisor locks have their own rule.)
 export const STALE_LOCK_MS = 30 * 60 * 1000;
-const pidAlive = pid => { try { process.kill(pid, 0); return true; } catch (error) { return error.code === 'EPERM'; } };
-export async function isStaleLock(file, { now = Date.now, alive = pidAlive, uptime = os.uptime, heldMs = Infinity } = {}) {
+export async function isStaleLock(file, { now = Date.now, alive = pidAlive, uptime = os.uptime, heldMs = Infinity, started } = {}) {
   let stat, pid, up, kept;
   try {
     stat = await fs.lstat(file);
@@ -1209,7 +1257,10 @@ export async function isStaleLock(file, { now = Date.now, alive = pidAlive, upti
   } catch { return false; }
   if (kept === true) return false; // marked by keepLock: only a person (or the documented check) removes it
   const beforeStart = stat.mtimeMs < now() - uptime() * 1000, old = now() - stat.mtimeMs > STALE_LOCK_MS;
-  if (Number.isSafeInteger(pid) && pid > 0) return !alive(pid) || (typeof up === 'number' ? uptime() < up || (uptime() - up) * 1000 > heldMs : beforeStart && old);
+  if (Number.isSafeInteger(pid) && pid > 0) {
+    if (!alive(pid) || (typeof up === 'number' ? uptime() < up || (uptime() - up) * 1000 > heldMs : beforeStart && old)) return true;
+    return !await lockOwnerRunning(file, pid, { alive, started, now });
+  }
   return beforeStart || old;
 }
 // An update that could not confirm its version pointer keeps its lock and marks it, so a later update cannot take it over as a dead owner's.
@@ -1254,11 +1305,10 @@ export function askFields(html) {
   }
   return [...fields.values()];
 }
-const alive = pid => { try { process.kill(pid, 0); return true; } catch (error) { return error.code === 'EPERM'; } };
 // The question waiting now; a left-over file of a lane that is gone is not a question.
 async function askPending(root) {
   const row = await readOrNull(askFile(root, 'pending'));
-  return row && UUID.test(row.id) && alive(row.pid) ? row : null;
+  return row && UUID.test(row.id) && await ownerRunning(row.pid, await lastSeen(root, row.pid, row.time)) ? row : null;
 }
 export async function askPublish(root, html) {
   const id = crypto.randomUUID();

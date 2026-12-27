@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Fixed: a lane whose OMP is gone is no longer shown as running, and `pots lane restore` no longer refuses it as locked, just because Windows has since given its process number to another program. Pi on the Side now also checks when the program with that number started; when Windows cannot say, it treats the lane as running, as before. The same check covers Pi on the Side's other lock files, a lane's waiting question and the watcher's `GONE` line.
+
 ## 1.0.27
 
 - Fixed: the one-line install no longer stops with "Get-FileHash is not recognized" when Windows PowerShell was started from PowerShell 7 through another program, such as a command prompt.
