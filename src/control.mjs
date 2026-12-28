@@ -858,7 +858,7 @@ export class Supervisor {
     const controller = new AbortController();
     active.admissionAbort = controller;
     let admission = false;
-    let admissionFinished = false, cancellationObserved = false, cancellationCheckFailed = false, finalizingAdmission = false;
+    let admissionFinished = false, cancellationObserved = false, cancellationCheckFailed = false, deadlinePassed = false, finalizingAdmission = false;
     let cancellationMonitorWake;
     const waitForNextCancellationCheck = () => new Promise(resolve => {
       let settled = false, timer;
@@ -873,6 +873,8 @@ export class Supervisor {
     });
     const cancellationMonitor = (async () => {
       while (!admissionFinished && !controller.signal.aborted) {
+        // The time limit is watched here too: this check holds the serial lane, so tick() cannot expire a plan whose record OMP never finishes saving.
+        if (this.store.now() >= active.value.expiresAt) { deadlinePassed = true; controller.abort(); return; }
         try {
           if (await bounded(() => this.store.cancelled(active.row.id), 1000, 'cancel status timeout')) {
             cancellationObserved = true; controller.abort(); return;
@@ -920,12 +922,14 @@ export class Supervisor {
       if (this.closed || this.admissionInterrupted) return await this.finish('failed', 'supervisor_shutdown');
       if (cancellationCheckFailed) return await this.finish('failed', 'cancel_check_failed');
       if (cancellationObserved) return await this.finish('aborted', 'future_steps_cancelled_execution_may_continue');
+      if (deadlinePassed) return await this.finish('expired', 'execution_may_continue');
       let cancelled = false;
       try { cancelled = await bounded(() => this.store.cancelled(active.row.id), 1000, 'cancel status timeout'); }
       catch { return await this.finish('failed', 'cancel_check_failed'); }
       if (this.closed || this.admissionInterrupted) return await this.finish('failed', 'supervisor_shutdown');
       if (cancellationCheckFailed) return await this.finish('failed', 'cancel_check_failed');
       if (cancelled || cancellationObserved) return await this.finish('aborted', 'future_steps_cancelled_execution_may_continue');
+      if (deadlinePassed) return await this.finish('expired', 'execution_may_continue');
       if (controller.signal.aborted) return await this.finish('failed', 'supervisor_shutdown');
       if (admission !== true || (typeof this.adapter.receiptFence === 'function' &&
           active.row.outcomes.at(-1).admissionProof === undefined))
@@ -942,6 +946,7 @@ export class Supervisor {
       if (this.closed || this.admissionInterrupted) return await this.finish('failed', 'supervisor_shutdown');
       if (cancellationCheckFailed) return await this.finish('failed', 'cancel_check_failed');
       if (cancellationObserved) return await this.finish('aborted', 'future_steps_cancelled_execution_may_continue');
+      if (deadlinePassed) return await this.finish('expired', 'execution_may_continue');
       if (controller.signal.aborted) return await this.finish('failed', 'supervisor_shutdown');
       if (admission !== true) return await this.finish('failed', 'message_not_confirmed_in_transcript');
       // No await may separate this final live-owner/token gate from advancement.

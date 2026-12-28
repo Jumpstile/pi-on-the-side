@@ -8,6 +8,7 @@
 - Fixed: two commands that found the same left-over lock at the same moment could both take it over. Two updates or setups could then run at once, a second `pots lane restore` could remove the running lane's new lock, and the watcher could show a line twice. Only one of them takes it over now.
 - Fixed: a lock that Pi on the Side cannot read for a moment is no longer treated as left over.
 - Fixed: a task could be recorded as failed although OMP had taken it, when OMP was slow or raised an error while taking it. It now shows as not confirmed, is never sent again, and ends when OMP's own run for it ends, you cancel it or its time runs out.
+- Fixed: a task could stay running past its time limit when OMP never saved its end, so the next waiting task never started. It now ends as expired on time.
 
 ## 1.0.27
 

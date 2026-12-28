@@ -641,6 +641,18 @@ test('malformed or replaced transcript evidence is failed', async t => {
   await fs.appendFile(file, 'not-json\n'); assert.equal(await admitted(proof), false);
   await fs.writeFile(file, content.replace('version', 'changed')); assert.equal(await admitted(proof), false);
 });
+test('a task whose end OMP never finishes saving still ends as expired at its time limit', { timeout: 20000 }, async t => {
+  let time = now;
+  // The saved-session proof never comes; it only stops when the bridge stops waiting for it.
+  const s = await setup(t, { admitted: (fence, { signal }) => new Promise(resolve => signal.addEventListener('abort', () => resolve(false))) });
+  s.store.now = () => time;
+  const p = value(); await s.store.enqueue(p); await s.supervisor.tick(); await startRun(s, 1);
+  const end = endStep(s, p, 1, false);
+  await new Promise(resolve => setTimeout(resolve, 100));
+  time = now + 60000;
+  await end;
+  assert.equal((await s.store.receipt(p.id)).state, 'expired');
+});
 test('exclusive atomic publication preserves original record', async t => {
   const s = await setup(t); const file = path.join(s.root, 'control', crypto.randomUUID() + '.json');
   await writeJson(file, { original: true }, true); await assert.rejects(writeJson(file, { replaced: true }, true));
