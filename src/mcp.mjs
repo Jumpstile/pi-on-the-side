@@ -1,7 +1,7 @@
 import path from 'node:path';
 import { withWriter, CONTROLLER_ERRORS } from './controller.mjs';
 import { NAME, CONNECTION_ERRORS, readConnections, loadConnections, loadConnectionsTidy, closedLanes, say as plainSay } from './connections.mjs';
-import { ASK_ERRORS, askAnswer, askRead, askReceipt, MODEL_SELECTOR, isModelSelector, plan, QUEUE_LIMIT_MS, readJson, TERMINAL, UUID } from './control.mjs';
+import { ASK_ERRORS, askAnswer, askRead, askReceipt, isStaleLock, MODEL_SELECTOR, isModelSelector, plan, QUEUE_LIMIT_MS, readJson, TERMINAL, UUID } from './control.mjs';
 import { CANCEL_NOTE, diagnostic, exists, FIXED, loadSetup, MESSAGES } from './setup.mjs';
 import { isOmpVersion } from './host.mjs';
 import { lanesStatus, laneBriefs, LANE_ERRORS, requireModelProven, startLaneTask } from './lane-status.mjs';
@@ -213,8 +213,8 @@ const OPERATIONS = {
       try { plans.push(await view(store, id)); }
       catch { plans.push({ id, state: 'unreadable', problem: 'This plan or its receipt file could not be read. The other plans are shown normally.', taskSuccess: 'unverified', automaticReplay: false }); }
     }
-    return { supervisorLock: await exists(lockFile) ? 'present' : 'absent', plans,
-      note: 'A lock does not prove OMP is running. Receipts are observations; taskSuccess is always unverified. A failed plan with resumed: true was running when its lane was restored: OMP went on with the same work, but the plan is not replayed. A failed plan with continued: true ended a turn in which OMP said it would go on by itself; the bridge could not match what followed, so it cannot confirm the result. Check the lane\'s files before running it again.' };
+    return { supervisorLock: !await exists(lockFile) ? 'absent' : await isStaleLock(lockFile) ? 'left over' : 'present', plans,
+      note: 'A lock does not prove OMP is running; one said to be left over is held by no running bridge. Receipts are observations; taskSuccess is always unverified. A failed plan with resumed: true was running when its lane was restored: OMP went on with the same work, but the plan is not replayed. A failed plan with continued: true ended a turn in which OMP said it would go on by itself; the bridge could not match what followed, so it cannot confirm the result. Check the lane\'s files before running it again.' };
   },
   async bridge_enqueue({ store }, { id, prompt }, now) {
     const value = single(id, store.config.sessionId, prompt, now() + QUEUE_LIMIT_MS);

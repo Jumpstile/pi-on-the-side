@@ -93,6 +93,15 @@ test('when Windows cannot say when the program started, its live number still ke
   assert.equal(await isStaleLock(file, { started: async () => null }), false);
 });
 
+test('a lock that cannot be read just now is never judged left over, however old', async t => {
+  const file = path.join(await folder(t), 'setup.lock'), readFile = fs.readFile;
+  await fs.writeFile(file, JSON.stringify({ pid: process.pid }));
+  await age(file, os.uptime() * 1000 + STALE_LOCK_MS + 60000);
+  fs.readFile = async (target, ...rest) => { if (target === file) throw Object.assign(new Error('held'), { code: 'EBUSY' }); return readFile.call(fs, target, ...rest); };
+  t.after(() => { fs.readFile = readFile; });
+  assert.equal(await isStaleLock(file), false);
+});
+
 test('a lane lock is kept while the lane\'s own bridge reports from that number, whatever the lock\'s time says', async t => {
   const root = await folder(t), file = path.join(root, 'supervisor-00000000-0000-4000-8000-000000000001.lock');
   const snapshot = pid => fs.writeFile(path.join(root, 'control', 'dispatch-diagnostic.json'), JSON.stringify({ version: 1, pid, observedAt: Date.now() }));

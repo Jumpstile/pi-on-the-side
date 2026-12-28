@@ -813,7 +813,8 @@ async function waitingPlan(f, id) {
 test('lane status: a malformed end is shown as its own finished state, needs attention, and does not hold the queue', async t => {
   const f = await fixture(t), lane = '11111111-1111-4111-8111-111111111111', plan = '22222222-2222-4222-8222-222222222222', queued = '33333333-3333-4333-8333-333333333333';
   const receipt = { version: 1, id: plan, sessionId: lane, state: 'malformed', reason: 'malformed_end', nextStep: 0, updatedAt: f.now(), outcomes: [], taskSuccess: 'unverified', automaticReplay: false };
-  const loaded = { lockFile: path.join(f.state, 'absent.lock'), store: {
+  const lockFile = path.join(f.state, 'supervisor.lock'); await fs.writeFile(lockFile, '{}'); // the lane is running
+  const loaded = { lockFile, store: {
     config: { root: f.state, sessionId: lane }, ids: async () => [plan, queued],
     receipt: async id => id === plan ? receipt : null, ...await waitingPlan(f, queued),
   } };

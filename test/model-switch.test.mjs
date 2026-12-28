@@ -538,7 +538,8 @@ test('one lane whose event file is far too big is marked by itself; a file a lit
     let text = '', seq = 0;
     while (Buffer.byteLength(text) < size) text += JSON.stringify({ version: 1, seq: ++seq, time: 1000 + seq, pid: process.pid, sessionId, event: 'idle' }) + '\n';
     await fs.writeFile(file, text);
-    lanes.push({ name: 'lane' + size, loaded: { store, lockFile: path.join(store.config.root, 'none.lock') } });
+    const lockFile = path.join(store.config.root, 'running.lock'); await fs.writeFile(lockFile, '{}'); // the lane is running
+    lanes.push({ name: 'lane' + size, loaded: { store, lockFile } });
   }
   const report = await lanesStatus(lanes);
   assert.deepEqual(report.lanes.map(row => [row.connection, row.status, row.needsAttention]), [['lane33000', 'idle', false], ['lane60000', 'unknown', true]]);

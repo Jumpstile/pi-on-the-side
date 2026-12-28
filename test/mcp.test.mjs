@@ -5,7 +5,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { PassThrough, Writable } from 'node:stream';
 import { main } from '../src/cli.mjs';
 import { createServer, serve } from '../src/mcp.mjs';
@@ -933,8 +933,14 @@ test('bridge_lane_state answers for the named lanes only: state, model, last pla
   await laneRows(f, [{ event: 'plan_done', planId: PLAN, state: 'failed', reason: 'restart' }, { event: 'idle' }]);
   const { lanes } = ok(await f.call('bridge_lane_state', { lanes: ['default', 'nolane'] }));
   assert.deepEqual(lanes, [
-    { lane: 'default', state: 'idle', model: null, lastPlan: 'failed (OMP was closed or restarted while the task was running)', lastEvent: new Date(NOW - 999).toISOString() },
+    { lane: 'default', state: 'not running', model: null, lastPlan: 'failed (OMP was closed or restarted while the task was running)', lastEvent: new Date(NOW - 999).toISOString() },
     { lane: 'nolane', state: 'not on the lane list' }]);
+  // No lock: every tool says the same. A lock left by a program that has ended is said to be left over, not held.
+  assert.equal(ok(await f.call('bridge_lanes_status')).lanes[0].status, 'not_running');
+  assert.equal(ok(await f.call('bridge_status')).supervisorLock, 'absent');
+  await fs.writeFile(path.join(f.state, `supervisor-${sessionId}.lock`), JSON.stringify({ version: 1, pid: spawnSync(process.execPath, ['-e', '']).pid, sessionId }));
+  assert.equal(ok(await f.call('bridge_status')).supervisorLock, 'left over');
+  assert.equal(ok(await f.call('bridge_lanes_status')).lanes[0].status, 'not_running');
   for (const bad of [{}, { lanes: [] }, { lanes: ['Bad Name'] }, { lanes: ['default'], connection: 'default' }]) assert.equal((await f.call('bridge_lane_state', bad)).error?.code, -32602, JSON.stringify(bad));
   assert.equal(JSON.stringify(lanes).includes(sessionId), false, 'the assistant is never given the OMP session id');
 });

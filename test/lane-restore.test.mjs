@@ -231,6 +231,43 @@ async function busyLane(w, { snapshot, session = [] }) {
 }
 const at = ms => new Date(ms).toISOString();
 
+// What the views say about lane alpha: `pots lane state`, `pots lane list` and the status behind bridge_lanes_status.
+async function views(w) {
+  const [row] = (await lanesStatus((await loadConnections(await readConnections(path.join(w.root, 'connections')))).rows)).lanes;
+  return [(await w.run(['lane', 'state', 'alpha'])).out.split(';')[0], (await w.run(['lane', 'list'])).out.split('\n')[1].trim(), row.status];
+}
+const idleRow = (w, pid) => fs.writeFile(path.join(w.state, 'control', 'lane-events.jsonl'), JSON.stringify({ version: 1, seq: 1, time: Date.now() - 3600000, pid, sessionId: w.sessionId, event: 'idle', reason: 'native_idle' }) + '\n');
+const NOT_RUNNING_VIEWS = ['alpha: not running (to bring it back: pots lane restore alpha)', 'alpha: stopped less than 2 hours ago', 'not_running'];
+
+test('an idle lane whose OMP was closed or crashed, or whose process number another program has, is not running in any view', async t => {
+  const w = await world(t);
+  await idleRow(w, process.pid);
+  assert.deepEqual(await views(w), NOT_RUNNING_VIEWS, 'closed: no lock');
+  const dead = deadPid();
+  await writeLock(w, dead); await idleRow(w, dead);
+  assert.deepEqual(await views(w), NOT_RUNNING_VIEWS, 'crashed: the lock names a program that has ended');
+  if (process.platform !== 'win32') return;
+  const other = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore', windowsHide: true }), hourAgo = new Date(Date.now() - 3600000);
+  t.after(() => other.kill());
+  await fs.writeFile(w.lock, JSON.stringify({ version: 1, pid: other.pid, up: Math.max(0, os.uptime() - 3600), startedAt: +hourAgo, sessionId: w.sessionId }));
+  await fs.utimes(w.lock, hourAgo, hourAgo); await idleRow(w, other.pid);
+  assert.deepEqual(await views(w), NOT_RUNNING_VIEWS, 'the number now belongs to another program');
+});
+
+test('a running idle lane is idle in every view, also while its lock cannot be understood or is older than the program that holds its number', async t => {
+  const w = await world(t), running = ['alpha: idle', 'alpha: running', 'idle'];
+  await runningLane(w, []);
+  assert.deepEqual(await views(w), running);
+  await fs.writeFile(w.lock, ''); // being written
+  assert.deepEqual(await views(w), running, 'a lock with nothing readable in it');
+  // A lock time from before this program started (a corrected clock), while the bridge reports from the same number.
+  const hourAgo = new Date(Date.now() - 3600000);
+  await fs.writeFile(w.lock, JSON.stringify({ version: 1, pid: process.pid, up: Math.max(0, os.uptime() - 3600), startedAt: +hourAgo, sessionId: w.sessionId }));
+  await fs.utimes(w.lock, hourAgo, hourAgo);
+  await fs.writeFile(path.join(w.state, 'control', 'dispatch-diagnostic.json'), JSON.stringify({ version: 1, pid: process.pid, observedAt: Date.now(), supervisorClosed: false, supervisorLockHeld: true }));
+  assert.deepEqual(await views(w), running, 'the bridge reports from that number');
+});
+
 test('pots lane state for a busy lane says whether OMP is working or has ended its turn while the bridge still shows busy, when the session was last written, and the tool it waits on', async t => {
   const w = await world(t), now = Date.now();
   await busyLane(w, { snapshot: { idle: false }, session: [{ type: 'message', timestamp: at(now - 5000), message: { role: 'user', content: 'go' } },
@@ -360,10 +397,10 @@ test('pots lane state says restored at <time> for a lane restored with no task r
   assert.match((await briefsOf(w))[0].restored, new RegExp(`^restored at ${CLOCK}$`));
   await runningLane(w, session(), { event: 'busy', snapshot: { idle: false }, restored: true });
   assert.match(await line(), new RegExp(`^alpha: busy; model unknown; last plan busy; restored at ${CLOCK}, working again; last event \\S+; turn running`));
-  // Only the OMP running now counts: a marked lock whose OMP is gone says nothing.
+  // Only the OMP running now counts: a marked lock whose OMP is gone says nothing, and the lane is not running.
   const lastEvent = await runningLane(w, session(), { restored: true });
   await fs.writeFile(w.lock, JSON.stringify({ version: 1, pid: deadPid(), up: os.uptime(), startedAt: Date.now() - 600000, sessionId: w.sessionId, restored: true }));
-  assert.equal(await line(), plainLine(lastEvent));
+  assert.equal(await line(), plainLine(lastEvent).replace('idle', 'not running (to bring it back: pots lane restore alpha)'));
 });
 
 test('pots lane state for an ordinary idle lane (OMP running, a finished background job, never restored) reads exactly as before', async t => {

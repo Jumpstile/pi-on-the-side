@@ -1235,11 +1235,6 @@ async function lastSeen(root, pid, time) {
   const report = await readJson(path.join(root, 'control', 'dispatch-diagnostic.json')).catch(() => null);
   return report?.pid === pid && report.observedAt > time ? report.observedAt : time;
 }
-// Whether the program that has `pid` now can still be the one that wrote the lock `file`. Only a lane's own lock has a report beside it.
-export async function lockOwnerRunning(file, pid, options) {
-  const written = await fs.lstat(file).then(stat => stat.mtimeMs, () => NaN);
-  return ownerRunning(pid, await lastSeen(path.dirname(file), pid, written), options);
-}
 
 // A guard file left by a crash must not block uninstall or upgrade forever. It is stale only when its owner is provably
 // gone: it names a process that no longer runs or whose number another program has now, the PC has restarted since it was
@@ -1253,13 +1248,15 @@ export async function isStaleLock(file, { now = Date.now, alive = pidAlive, upti
   try {
     stat = await fs.lstat(file);
     if (!stat.isFile() || stat.size > 4096) return false;
-    try { ({ pid, up, kept } = JSON.parse(await fs.readFile(file, 'utf8'))); } catch { /* no owner recorded */ }
+    const text = await fs.readFile(file, 'utf8'); // a lock that cannot be read just now cannot be judged, so it is not left over
+    try { ({ pid, up, kept } = JSON.parse(text)); } catch { /* no owner recorded */ }
   } catch { return false; }
   if (kept === true) return false; // marked by keepLock: only a person (or the documented check) removes it
   const beforeStart = stat.mtimeMs < now() - uptime() * 1000, old = now() - stat.mtimeMs > STALE_LOCK_MS;
   if (Number.isSafeInteger(pid) && pid > 0) {
     if (!alive(pid) || (typeof up === 'number' ? uptime() < up || (uptime() - up) * 1000 > heldMs : beforeStart && old)) return true;
-    return !await lockOwnerRunning(file, pid, { alive, started, now });
+    // Last, as it may ask Windows. Only a lane's own lock has a status report beside it.
+    return !await ownerRunning(pid, await lastSeen(path.dirname(file), pid, stat.mtimeMs), { alive, started, now });
   }
   return beforeStart || old;
 }

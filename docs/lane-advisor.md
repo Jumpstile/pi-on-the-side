@@ -48,7 +48,7 @@ The parts of the line:
 
 | Part of the line | Meaning | Example |
 | --- | --- | --- |
-| `idle`, `busy`, ... | The lane's state | `idle` |
+| `idle`, `busy`, `not running`, ... | The lane's state; `not running` when no OMP bridge runs the lane | `idle` |
 | `OMP is waiting on ...` | Only for an idle lane: OMP is waiting on a background command or helper that is still running, and since when | `OMP is waiting on a background command that is still running (started 8:04 pm)` |
 | `model ...` | The lane's own model, or `unknown` | `model unknown` |
 | `last plan ...` | Result of the last task, or `none` | `last plan completed` |

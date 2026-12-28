@@ -43,7 +43,7 @@ Words used on this page:
          Saved <lanes folder> as your lanes folder for next time.
        Watch it with: pots lane state docs-fix
 
-5. Watch it: `pots lane state docs-fix`. When the lane is finished, the line says `idle` and the advisor part says `all notes answered`, `no note after the finish`, or how many notes are still open. [Reading the state line](#reading-the-state-line) explains every part.
+5. Watch it: `pots lane state docs-fix`. When the lane is finished, the line says `idle` (`not running` once its window is closed) and the advisor part says `all notes answered`, `no note after the finish`, or how many notes are still open. [Reading the state line](#reading-the-state-line) explains every part.
 6. Read the report the lane wrote, then close the window when you are done. If you turned on `pots lane auto-close`, a finished lane is closed for you after the wait; see [Closing finished lanes by itself](operations.md#closing-finished-lanes-by-itself). The lane's folder stays; delete it yourself when you no longer need it.
 
 Next time you only need `pots lane new <name> --task <file>`.
