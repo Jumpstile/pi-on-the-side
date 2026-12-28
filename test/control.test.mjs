@@ -82,6 +82,17 @@ test('queue IDs cannot be overwritten and session isolation is exact', async t =
   await assert.rejects(s.store.enqueue({ ...value(), sessionId: crypto.randomUUID() }), /wrong session/);
   assert.throws(() => s.store.file('plans', '../x'));
 });
+test('a task cancelled while the lane holds tasks back is closed as cancelled instead of staying queued', async t => {
+  const s = await setup(t), p = value(), command = crypto.randomUUID();
+  await s.store.enqueue(p);
+  // A model change OMP has not proven holds every task back.
+  await writeJson(s.store.commandFile(command), { version: 1, id: command, sessionId, command: '/model gamma', createdAt: now }, true);
+  await s.store.abort(p.id);
+  await s.supervisor.tick();
+  const row = await s.store.receipt(p.id);
+  assert.deepEqual([row?.state, row?.reason], ['aborted', 'cancelled_before_submission']);
+  assert.deepEqual(s.sent, []);
+});
 test('one supervisor owns a session; no automatic stale-lock stealing', async t => {
   const s = await setup(t); const other = new Supervisor(s.store, s.adapter);
   await assert.rejects(other.open(), e => e.code === 'EEXIST');

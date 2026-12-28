@@ -234,7 +234,7 @@ export class Store {
   }
   // A full queue frees room by retiring the plans of tasks that already ended, oldest first. Only the plan file goes: the
   // receipt stays, so the ID is still reserved and the record of how the task ended is kept. Unfinished plans are never touched.
-  // A task that ran out of time before it started has ended too: when the others are not enough, its receipt is written first, as the lane would write it.
+  // A task that was cancelled or ran out of time before it started has ended too: when the others are not enough, its receipt is written first, as the lane would write it.
   async retire(ids, count) {
     const ended = [];
     for (const id of ids) {
@@ -245,15 +245,22 @@ export class Store {
     for (const id of ids) {
       if (oldest.length === count) break;
       try {
-        if (await this.expiredUnstarted(id) === null || (await readJson(this.file('plans', id))).sessionId !== this.config.sessionId) continue;
-        const cancelled = await this.cancelled(id);
-        await writeJson(this.file('receipts', id), { version: 1, id, sessionId: this.config.sessionId, state: cancelled ? 'aborted' : 'expired',
-          reason: cancelled ? 'cancelled_before_submission' : 'expired_before_submission', nextStep: 0, updatedAt: this.now(), outcomes: [], taskSuccess: 'unverified', automaticReplay: false }, true);
-        oldest.push({ id });
+        if (await this.endUnstarted(id)) oldest.push({ id });
       } catch { /* not proven ended, or the lane recorded it first: the plan stays */ }
     }
     if (oldest.length < count) return false;
     for (const { id } of oldest) if (!await unlinkRetry(this.file('plans', id))) return false;
+    return true;
+  }
+  // Writes the receipt of a task that ended before it was sent: cancelled, or (unless `expired` is false) out of time. True when this call wrote it;
+  // nothing is written for a task that has a receipt already, so a sent task is never touched.
+  async endUnstarted(id, { expired = true } = {}) {
+    if (await this.receipt(id)) return false;
+    const cancelled = await this.cancelled(id);
+    if (!cancelled && (!expired || await this.expiredUnstarted(id) === null)) return false;
+    if ((await readJson(this.file('plans', id))).sessionId !== this.config.sessionId) return false;
+    await writeJson(this.file('receipts', id), { version: 1, id, sessionId: this.config.sessionId, state: cancelled ? 'aborted' : 'expired',
+      reason: cancelled ? 'cancelled_before_submission' : 'expired_before_submission', nextStep: 0, updatedAt: this.now(), outcomes: [], taskSuccess: 'unverified', automaticReplay: false }, true);
     return true;
   }
   // A task with no receipt never reached OMP: the lane saves one before it sends anything. Past its time it never will be sent, so it counts as expired,
@@ -640,8 +647,20 @@ export class Supervisor {
     this.laneEvent('plan_done', {planId: row.id, state, reason});
     this.active = null; this.run = null; this.continuationPending = false;
   }
+  // A task cancelled before it was sent ends at once, also while a running task, a busy OMP or a held model or command keeps the queue waiting.
+  // Nothing was handed to OMP, so nothing is stopped. A record that cannot be read here is left for the queue scan, which fails closed on it.
+  async settleCancelled() {
+    const marked = new Set(planNames(await readRetry(() => fs.readdir(path.join(this.store.config.root, 'control')))));
+    if (!marked.size) return;
+    for (const id of await readRetry(() => this.store.ids())) {
+      if (!marked.has(id) || !await this.store.endUnstarted(id, { expired: false }).catch(() => false)) continue;
+      this.trace('task_terminal', {state:'aborted',reason:'cancelled_before_submission',step:0});
+      this.laneEvent('plan_done', {planId: id, state: 'aborted', reason: 'cancelled_before_submission'});
+    }
+  }
   tick() { return this.serial(async () => {
     if (!this.lock) fail('supervisor not opened');
+    await this.settleCancelled();
     if (this.active) {
       if (await this.store.cancelled(this.active.row.id)) await this.finish('aborted', 'future_steps_cancelled_execution_may_continue');
       else if (this.store.now() >= this.active.value.expiresAt) await this.finish('expired', 'execution_may_continue');

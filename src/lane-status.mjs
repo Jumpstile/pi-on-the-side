@@ -266,11 +266,11 @@ export async function laneSessionLock(store, expectedPid) {
   return await isStaleLock(file) ? null : lock;
 }
 export async function laneSessionRunning(store, expectedPid) { return await laneSessionLock(store, expectedPid) !== null; }
-// Any queued task, or one that is running: nothing more may be queued for the lane then. A task that ran out of time before it started is neither.
-export async function planBusy(store, cancelledRecoveryIds) {
+// Any queued task, or one that is running: nothing more may be queued for the lane then. A task that was cancelled or ran out of time before it started is neither.
+export async function planBusy(store) {
   for (const id of await store.ids()) {
     const receipt = await store.receipt(id);
-    if (!receipt && (cancelledRecoveryIds?.has(id) || await store.expiredUnstarted(id) !== null)) continue;
+    if (!receipt && (await store.cancelled(id).catch(() => false) || await store.expiredUnstarted(id) !== null)) continue;
     if (!receipt || ['reserved', 'submitting', 'submitted', 'waiting'].includes(receipt.state)) return true;
   }
   return false;
@@ -374,8 +374,9 @@ async function laneSummary({ store, lockFile, launch }, connection) {
           !['reserved','submitting','submitted','waiting','completed','failed','aborted','expired','malformed'].includes(receipt.state))) fail('invalid receipt identity');
       if (receipt) { receipts.push(receipt); continue; }
       const expiredAt = await store.expiredUnstarted(id);
-      if (expiredAt === null) { queuedCount++; lastQueuedId ||= id; }
-      else receipts.push({ id, state: 'expired', reason: 'expired_before_submission', updatedAt: expiredAt });
+      // A task cancelled before it was sent never runs, so it is not queued (the lane records it as cancelled).
+      if (expiredAt !== null) receipts.push({ id, state: 'expired', reason: 'expired_before_submission', updatedAt: expiredAt });
+      else if (!await store.cancelled(id)) { queuedCount++; lastQueuedId ||= id; }
     } catch { unreadable.push({ id, state: 'unreadable', problem: 'This plan or its receipt file could not be read. The other plans are shown normally.' }); }
   }
   // An unproven model switch holds queued plans (Store.modelHold); a read failure here only hides the flag.

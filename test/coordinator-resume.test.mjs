@@ -807,7 +807,7 @@ async function waitingPlan(f, id) {
   const file = (kind, name) => path.join(f.state, kind, name + '.json');
   await fs.mkdir(path.join(f.state, 'plans'), { recursive: true });
   await writeJson(file('plans', id), { expiresAt: f.now() + 60000 });
-  return { file, now: f.now, expiredUnstarted: Store.prototype.expiredUnstarted };
+  return { file, now: f.now, expiredUnstarted: Store.prototype.expiredUnstarted, cancelled: async () => false };
 }
 
 test('lane status: a malformed end is shown as its own finished state, needs attention, and does not hold the queue', async t => {

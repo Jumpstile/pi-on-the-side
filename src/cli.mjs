@@ -560,7 +560,6 @@ async function start(target, confirm, deps, { restore = false, limits: given = [
   // The one process that is ever closed is the one started just below, with this lane's session file in its arguments.
   const store = current.store, pause = ms => new Promise(resolve => setTimeout(resolve, ms));
   let stopChild = null, pendingRestart = null, followUp = null, currentPid;
-  const cancelledRecoveryIds = new Set();
   const recoveryHold = async () => {
     const model = await store.modelHold().catch(() => ({ state: 'unreadable' }));
     if (model?.state === 'pending' || await store.commandHold().catch(() => true)) return { ok: false, held: true };
@@ -593,19 +592,18 @@ async function start(target, confirm, deps, { restore = false, limits: given = [
     }
     // Retire only this launcher's own task. An active receipt still blocks another queue attempt.
     await write(store, deps, () => store.abort(id));
-    cancelledRecoveryIds.add(id);
     return Boolean(working) && active() && await working() ? { ok: true } : { ok: false, step: 'not_confirmed' };
   };
   const sendContinue = async (pid, active = () => true, working) => {
     if (!active() || !await laneSessionRunning(store, pid)) return { ok: false, step: 'not_running' };
-    if (await planBusy(store, cancelledRecoveryIds)) return { ok: false, step: 'queued_task' };
+    if (await planBusy(store)) return { ok: false, step: 'queued_task' };
     const hold = await recoveryHold();
     if (hold || !active()) return hold ?? { ok: false, step: 'not_running' };
     return queueAndConfirm('continue', pid, active, working);
   };
   // The advisor follow-up: the same guards as continue, for the one OMP this wrapper runs. `beforeQueue` runs once they have passed and before anything is queued.
   const sendFollowUp = async (text, beforeQueue) => {
-    if (!currentPid || pendingRestart || !await laneSessionRunning(store, currentPid) || await planBusy(store, cancelledRecoveryIds)) return { ok: false, skipped: true };
+    if (!currentPid || pendingRestart || !await laneSessionRunning(store, currentPid) || await planBusy(store)) return { ok: false, skipped: true };
     const hold = await recoveryHold();
     if (hold) return { ...hold, skipped: true };
     await beforeQueue();
@@ -615,7 +613,7 @@ async function start(target, confirm, deps, { restore = false, limits: given = [
     const since = Date.now(), deadline = performance.now() + deps.restartWaitMs;
     const working = () => hasReplySince(launch.sessionFile, since).catch(() => false);
     while (active()) {
-      if (await laneSessionRunning(store, pid) && !await planBusy(store, cancelledRecoveryIds)) {
+      if (await laneSessionRunning(store, pid) && !await planBusy(store)) {
         const result = await sendContinue(pid, active, working);
         if (!result.held) return result;
       }
