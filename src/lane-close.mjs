@@ -235,7 +235,9 @@ export function programBlocker({ self, processes, tcp, udp }, { wrapper, child, 
 // `lane` answers { name, others } for this lane on the list, or null. `child` and `since` change when OMP is restored.
 export function createAutoCloser({ home, root, sessionId, sessionFile, cwd, store, child, since, lane, now = Date.now,
   programs = listPrograms, services = serviceBlocker, diagnostic = readDiagnostic, wrapper = process.pid, minuteMs = 60000 }) {
-  let nonce = null, shown = '', refused = null, refusedAt = -Infinity, turnOf = null;
+  let shown = '', refused = null, refusedAt = -Infinity, turnOf = null;
+  // The numbers of the last requests. OMP can take longer to close than one poll, and its mark then carries an earlier one.
+  const asked = [];
   // The saved session can be large: it is read again only when it changed.
   const turnBlocker = async stat => {
     const key = `${stat.size}:${stat.mtimeMs}`;
@@ -285,7 +287,8 @@ export function createAutoCloser({ home, root, sessionId, sessionFile, cwd, stor
     catch (error) { refused = 'could_not_list_programs'; refusedAt = now(); throw error; }
     refusedAt = refused ? now() : -Infinity;
     if (refused) return refused;
-    nonce = crypto.randomUUID();
+    const nonce = crypto.randomUUID();
+    if (asked.push(nonce) > 20) asked.shift();
     await writeJson(control(root, AUTO_CLOSE_REQUEST), { version: 1, nonce, at: now(), waitMs, size: stat.size, console: snap.console, helper: snap.programs[0] ?? null });
     return 'asked_omp_to_close';
   }
@@ -294,7 +297,7 @@ export function createAutoCloser({ home, root, sessionId, sessionFile, cwd, stor
       try { return await note(await check()); }
       catch (error) { return note('could_not_check', String(error?.message ?? error).slice(0, 200)); }
     },
-    // True once, after OMP ended because it accepted this wrapper's request.
-    async closedByUs() { const mark = await readCloseMark(root); return Boolean(nonce) && mark?.nonce === nonce; },
+    // True once, after OMP ended because it accepted a request of this wrapper.
+    async closedByUs() { const mark = await readCloseMark(root); return asked.includes(mark?.nonce); },
   };
 }

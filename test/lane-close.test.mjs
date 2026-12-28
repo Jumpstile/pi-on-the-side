@@ -406,24 +406,20 @@ test('pots lane auto-close turns the option on and off and sets the wait', async
   assert.match((await w.run(['lane', 'auto-close', 'off'])).out, /is off/);
 });
 
-// The stand-in OMP takes the wrapper's request as the bridge does: its supervisor closes and it writes the mark. The wrapper asks
-// again under a new number on every poll until a poll sees OMP closing, so the mark is written only after that. Without this the
-// 20 ms test polls race the mark (the product polls every 30 seconds).
-const closingOmp = () => {
-  let leaving = false, seen = false;
-  return {
-    supervisorClosed() { seen ||= leaving; return leaving; },
-    async take(root) {
-      for (let i = 0; i < 500; i++) {
-        const settled = seen, asked = await fs.readFile(path.join(root, 'control', AUTO_CLOSE_REQUEST), 'utf8').then(JSON.parse, () => null);
-        if (asked && settled) { await writeJson(path.join(root, 'control', AUTO_CLOSE_MARK), { version: 1, nonce: asked.nonce, at: Date.now() }); return true; }
-        leaving ||= Boolean(asked);
-        await new Promise(resolve => setTimeout(resolve, 10));
-      }
-      return false;
-    },
-  };
-};
+// The stand-in OMP takes the wrapper's first request and is slow to close: by the time its mark is there, under that request's number,
+// the wrapper has asked again. OMP can take longer than a poll (30 seconds in the product, 20 ms here).
+const closingOmp = () => ({
+  async take(root) {
+    let first;
+    for (let i = 0; i < 500; i++) {
+      const asked = await fs.readFile(path.join(root, 'control', AUTO_CLOSE_REQUEST), 'utf8').then(JSON.parse, () => null);
+      first ??= asked?.nonce;
+      if (asked && asked.nonce !== first) { await writeJson(path.join(root, 'control', AUTO_CLOSE_MARK), { version: 1, nonce: first, at: Date.now() }); return true; }
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    return false;
+  },
+});
 
 test('a lane closed by itself leaves the list, says how to come back, keeps a task sent to it, and is restored', async t => {
   const w = await cliWorld(t), lane = w.lanes.alpha, { store } = await loadSetup(lane.state);
@@ -450,7 +446,7 @@ test('a lane closed by itself leaves the list, says how to come back, keeps a ta
   const clock = () => Date.now() + later;
   const closed = await w.run(['start', lane.state, '--confirm-offline', '--no-update'], { launch, closePollMs: 20, now: clock,
     closeChecks: { wrapper: 20, services: async () => null, programs: async () => lanePrograms([]),
-      diagnostic: async () => ({ observedAt: clock(), parentPid: 30, pid: 31, autoClose: 1, programs: [], console: [10, 20, 30, 31], idle: true, pendingMessages: false, activeState: null, supervisorClosed: omp.supervisorClosed() }) } });
+      diagnostic: async () => ({ observedAt: clock(), parentPid: 30, pid: 31, autoClose: 1, programs: [], console: [10, 20, 30, 31], idle: true, pendingMessages: false, activeState: null, supervisorClosed: false }) } });
   assert.equal(closed.code, 0, closed.err);
   assert.match(closed.err, /Lane alpha had finished.*OMP was closed.*pots lane restore alpha/);
   // An automatic close does not push out the kept copies of the list.
@@ -504,7 +500,7 @@ test('a task that arrives while the lane closes opens the lane again and keeps i
   };
   const done = await w.run(['start', lane.state, '--confirm-offline', '--no-update'], { launch, closePollMs: 20, now: clock,
     closeChecks: { wrapper: 20, services: async () => null, programs: async () => lanePrograms([]),
-      diagnostic: async () => ({ observedAt: clock(), parentPid: 30, pid: 31, autoClose: 1, programs: [], console: onConsole(), idle: true, pendingMessages: false, activeState: null, supervisorClosed: omp.supervisorClosed() }) } });
+      diagnostic: async () => ({ observedAt: clock(), parentPid: 30, pid: 31, autoClose: 1, programs: [], console: onConsole(), idle: true, pendingMessages: false, activeState: null, supervisorClosed: false }) } });
   assert.equal(launches.length, 2, done.err);
   assert.ok(launches[0].args.includes('--resume') && launches[1].args.includes('--restore'));
   assert.equal(launches[0].env.OMP_BRIDGE_AUTO_CLOSE, '1');

@@ -13,6 +13,7 @@
 - Fixed: a task cancelled before it started could keep showing as waiting, and keep its place in the queue, while the lane held tasks back.
 - Fixed: a lane that was still being opened could be shown as not running, offered for restore or taken off the list. It now shows as starting.
 - Fixed: two restores of one lane at the same moment could both start OMP on the same saved session. Only one does now.
+- Fixed: a finished lane whose OMP took more than about half a minute to close was left on the list, and a task sent while it closed did not open it again. It is now taken off the list, or opened again, as after a quick close.
 - Fixed: after a restore, Pi on the Side said OMP went on with the unfinished task, although it may never have received it. It now says this is not confirmed.
 - Fixed: your assistant was told that a lane used its answer to a question when you had already answered or cancelled it at the lane's window.
 - Fixed: the instructions for your assistant told it to close the window of every lane that needed attention, also one that was asking you a question or still working. It now closes only a finished one. They also no longer ask for a permission that Pi on the Side does not use, and name the command that shows new lane lines.
