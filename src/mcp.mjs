@@ -61,7 +61,7 @@ export const TOOLS = Object.freeze([
     description: "Cancel future bridge steps before they start. This cannot stop work OMP has accepted; use OMP's own controls for that.",
     inputSchema: closed({ id: ID }, ['id']), annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false } },
   { name: 'bridge_command', title: 'Send an OMP command to a lane',
-    description: 'Send one OMP command that starts with a slash (for example "/compact") to the selected lane, check one by its id, or cancel one that has not started. Accepted are a fixed list of built-in OMP commands and the skill, prompt and extension commands that the lane\'s own OMP lists, those only with no words after them (OMP would hand such words to the model as instructions); anything else is refused with the reason, and plain text is never sent as a command. A command OMP offers no call for, which includes every skill, prompt and extension command, runs only when the owner has switched typing on for that lane. The command is saved at once even when the lane is busy, runs in the order sent, and the reply carries its status: waiting, running, done, refused, failed, cancelled or timed out, with a plain reason. Provide a fresh id; sending the same id and command again returns the same ticket.',
+    description: 'Send one OMP command that starts with a slash (for example "/compact") to the selected lane, check one by its id, or cancel one that has not started. Accepted are a fixed list of built-in OMP commands and the skill, prompt and extension commands that the lane\'s own OMP lists, those only with no words after them, as also /goal and /loop (OMP would hand such words to the model as instructions); anything else is refused with the reason, and plain text is never sent as a command. A command OMP offers no call for, which includes every skill, prompt and extension command, runs only when the owner has switched typing on for that lane. The command is saved at once even when the lane is busy, runs in the order sent, and the reply carries its status: waiting, running, done, refused, failed, cancelled or timed out, with a plain reason. Provide a fresh id; sending the same id and command again returns the same ticket.',
     inputSchema: closed({ id: ID, command: { type: 'string', minLength: 2, maxLength: 4096, pattern: '^/', description: 'One line, for example "/compact" or "/effort high". No control characters.' },
       cancel: { type: 'boolean', const: true, description: 'Cancel the command with this id if it has not started.' } }, ['id']),
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false } },
@@ -304,9 +304,9 @@ export function createServer({ stateRoot, env = process.env, now = Date.now, mod
         return result.found ? { ...words(result.row), reason: say(result.cancelled ? 'cancelled' : 'cancel-too-late', { cmd: result.row.command, lane }) } : unknown;
       }
       if (command === undefined) { const row = await ticketRow(store, id); return row ? words(row) : unknown; }
-      // Words after a skill, prompt or extension command reach the model as instructions, which is task authority: this tool sends such a command alone.
+      // Words after a skill, prompt, extension, /goal or /loop command reach the model as instructions, which is task authority: this tool sends such a command alone.
       const asked = parseCommand(command);
-      if (asked.ok && asked.args && !Object.hasOwn(COMMANDS, asked.name)) return { id, command: asked.cmd, status: 'refused', reason: say('refused-custom-args', { cmd: asked.cmd, lane }) };
+      if (asked.ok && asked.args && (!Object.hasOwn(COMMANDS, asked.name) || asked.name === 'goal' || asked.name === 'loop')) return { id, command: asked.cmd, status: 'refused', reason: say('refused-custom-args', { cmd: asked.cmd, lane }) };
       const sent = await sendCommand(store, command, { env, id });
       if (!sent.sent) return { id, ...(sent.cmd ? { command: sent.cmd } : {}), status: 'refused', reason: say(sent.key, { cmd: sent.cmd, lane }) };
       const row = await ticketRow(store, id);

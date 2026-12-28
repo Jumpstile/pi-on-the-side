@@ -25,7 +25,7 @@
 - Fixed: uninstall, and a failed install, could delete a copy of Node in the install folder that Pi on the Side had not put there or that had been changed. Only its own, unchanged downloads are removed now.
 - Fixed: credit-first said your API credit was available when Anthropic had only accepted the key. It now says so and warns that the key can incur charges, and the short call that creates a new lane's session uses your normal login.
 - Fixed: the description of the assistant tool for OMP commands, and the security notes, said that only a fixed list is accepted. The lane's own skill, prompt and extension commands are accepted too, and they now say so.
-- Changed: your assistant can no longer add words after a skill, prompt or extension command, because those words reach the model as instructions. It sends the command on its own, or queues the work as a task. `pots lane command` still takes the words.
+- Changed: your assistant can no longer add words after a skill, prompt or extension command, `/goal` or `/loop`, because those words reach the model as instructions. It sends the command on its own, or queues the work as a task. `pots lane command` still takes the words.
 - Fixed: the start guide promised that there is nothing to answer and did not say which sessions a first install leaves out.
 
 ## 1.0.27

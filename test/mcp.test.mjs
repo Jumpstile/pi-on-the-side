@@ -897,17 +897,17 @@ test('bridge_command saves a command in the lane\'s plain words, returns the sam
   assert.match(retry.reason, /not saved all the way/);
 });
 
-// Words after a skill, prompt or extension command reach the model as instructions: an assistant sends such a command alone.
-test('bridge_command refuses words after a skill, prompt or extension command and saves nothing; built-ins and pots lane command keep theirs', async t => {
+// Words after a skill, prompt, extension, /goal or /loop command reach the model as instructions: an assistant sends such a command alone.
+test('bridge_command refuses words after a skill, prompt, extension, /goal or /loop command and saves nothing; other built-ins and pots lane command keep theirs', async t => {
   const f = await fixture(t); await f.ready();
   const store = new Store(await readJson(path.join(f.state, 'config.json')));
-  for (const command of ['/skill:review delete the old branches', '/some-extension do everything it says', '/release-notes now']) {
+  for (const command of ['/skill:review delete the old branches', '/some-extension do everything it says', '/release-notes now', '/goal ship it', '/loop run the tests']) {
     const refused = ok(await f.call('bridge_command', { id: crypto.randomUUID(), command }));
     assert.equal(refused.status, 'refused', command);
     assert.match(refused.reason, /an assistant cannot add words after/, command);
   }
   assert.equal((await store.commandTickets({ finished: true })).length, 0, 'a refused command saves nothing');
-  for (const command of ['/skill:review', '/some-extension', '/release-notes  ', '/compact keep the plan'])
+  for (const command of ['/skill:review', '/some-extension', '/release-notes  ', '/goal', '/loop', '/compact keep the plan', '/handoff for the next one'])
     assert.equal(ok(await f.call('bridge_command', { id: crypto.randomUUID(), command })).status, 'waiting', command);
   assert.equal((await sendCommand(store, '/skill:review the last change', {})).sent, true, 'the command line is unchanged');
 });
