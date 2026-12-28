@@ -562,6 +562,19 @@ test('a lane that does not answer is closed (only the OMP it started), restored 
   assert.equal(await s.release(), 0);
 });
 
+test('while automatic recovery reopens a lane it shows as starting, so nothing restores it a second time', async t => {
+  const s = await started(t, { closeMs: 600 });
+  await fs.rm(path.join(s.f.state, 'control', 'starting.json'), { force: true }); // as the bridge does once OMP is up
+  const recovery = s.run.recover('restart');
+  while (!s.run.stops.length) await sleep(5);
+  await sleep(200); // OMP has ended; the restart still waits for its programs to close
+  assert.match(await listed(s.f), /^starting; check again in a minute/);
+  const id = await queuedContinue(s.f);
+  await appendMessage(s.f, 'user', planStepText(id, 0, 'continue'));
+  assert.deepEqual(await recovery, { ok: true });
+  assert.equal(await s.release(), 0);
+});
+
 async function queuedContinue(f, exclude) {
   for (let i = 0; i < 200; i++) {
     const id = (await f.loaded.store.ids()).find(id => id !== exclude);

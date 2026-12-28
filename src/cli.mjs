@@ -707,6 +707,7 @@ async function start(target, confirm, deps, { restore = false, limits: given = [
     const row = (await readConnections(registry)).connections.find(thisLane);
     if (!row) return true;
     await recordClosedLane(registry, row);
+    await clearStarting(settings.root).catch(() => {}); // its OMP has ended: a note of this command's own must not stop the removal
     try { await closeConnection(registry, row.name, { remember: false }); }
     catch { await forgetClosedLane(registry, row.name); deps.stderr(`Lane ${row.name} was closed because it had finished, but it could not be taken off the list.`); return true; }
     if (await planBusy(store).catch(() => true) || (await store.commandTickets().catch(() => [1])).length) {
@@ -717,9 +718,10 @@ async function start(target, confirm, deps, { restore = false, limits: given = [
     deps.stderr(`Lane ${row.name} had finished and had nothing left to do for ${(await readAutoClose(home)).minutes} minutes, so OMP was closed and the lane was taken off the list. Its conversation, folder and results are untouched. Bring it back with: pots lane restore ${row.name}`);
     return true;
   };
+  // While OMP is being opened again the lane shows starting, so nothing restores it a second time. Another command's note is left alone.
+  const noteOpening = async () => { if (await startingPid(settings.root) === null) await markStarting(settings.root).catch(() => {}); };
   try {
     for (;;) {
-      if (attempt || again) await markStarting(settings.root).catch(() => {});
       code = await deps.launch({ executable: launch.executable, args: attempt || again ? argsFor(true) : args, cwd: settings.cwd,
         env: { ...withoutControllerSecret(planLogin ? planEnv(process.env) : process.env), ...environment, ...(attempt || again ? { OMP_BRIDGE_RESTORED: '1' } : {}) }, onSpawn: (pid, stop) => {
           watch.setChildPid(pid, Boolean(attempt || again)); stopChild = stop; currentPid = Number.isSafeInteger(pid) ? pid : undefined; childSince = deps.now();
@@ -729,7 +731,6 @@ async function start(target, confirm, deps, { restore = false, limits: given = [
           }
         } });
       stopChild = null; currentPid = undefined;
-      await clearStarting(settings.root).catch(() => {}); // that OMP has ended, so this command is no longer opening the lane
       if (attempt) { attempt.active = false; await followUp; attempt.resolve({ ok: false, step: 'exited' }); }
       // Only the child the watcher asked to close is put back.
       attempt = pendingRestart;
@@ -737,11 +738,13 @@ async function start(target, confirm, deps, { restore = false, limits: given = [
       if (!attempt?.active) {
         if (!closer || !await closer.closedByUs() || await finishClose().catch(() => { deps.stderr('This lane was closed because it had finished, but the lane list could not be updated.'); return true; })) return code;
         again = true;
+        await noteOpening();
         await clearCloseFiles(settings.root);
         try { await freeForRestore(root, deps); await checkTarget(root, deps.now); }
         catch { deps.stderr('A task arrived while the lane was closing, and the lane could not be opened again. The task is saved. Next: run pots lane restore with the lane name.'); return code; }
         continue;
       }
+      await noteOpening();
       if (!await attempt.stopped || !attempt.active) {
         deps.stderr('Could not confirm that the lane and its tools closed. The lane was not restored.');
         return code;
