@@ -2,6 +2,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import os from 'node:os';
+import {createReadStream} from 'node:fs';
 import {claudeLocations,windowsTasks,parseJson,MAX_BYTES} from './clients.mjs';
 import {isKeptLock,isStaleLock,same,writeJson} from './control.mjs';
 import {execFile} from 'node:child_process';
@@ -43,6 +44,8 @@ const stagedFile=`(release\\.json|NOTICE\\.md|SECURITY\\.md|package\\.json|(bin|
 const dataPattern=new RegExp(`^(${plainData}|(${jsonData})(${tmp})?|(coordinator-resume/(config\\.json|resume-prompt\\.txt|claude-cloud-task\\.txt|chatgpt-cloud-task\\.txt|Disable-Resume\\.cmd|Run-Resume\\.vbs|ownership\\.json)|local-setup\\.json|uninstall-record\\.json|runtime/(managed-[0-9a-f-]+|current)/current\\.json|launchers/[a-z][a-z0-9-]{0,63}/launch-settings\\.json)${tmp}|launchers/[a-z][a-z0-9-]{0,63}/(Start-OMP\\.ps1|launch-settings\\.json)\\.[0-9a-f]{8}\\.tmp|runtime/(managed-[0-9a-f-]+|current)/staging/${uuid}/${stagedFile})$`);
 const emptyDirs=new RegExp(`^(credentials|lane-starter|lane-starter/lanes|lane-starter/lanes/${uuid}|connections|launchers|launchers/[a-z][a-z0-9-]{0,63}|backups|backups/\\d{8}T\\d{6}Z(-[0-9a-f]{6})?|runtime|runtime/(managed-[0-9a-f-]+|current)(/(versions|staging(/${uuid}(/[A-Za-z0-9._/-]+)?)?))?|coordinator-resume|coordinator-resume/control(/disabled)?|coordinator-instructions|sessions|sessions/[0-9a-f-]+(/(plans|receipts|control))?)$`);
 const hash=data=>crypto.createHash('sha256').update(data).digest('hex');
+// The same digest, read as a stream: a Node copy is about 80 MB.
+export async function fileHash(file){const digest=crypto.createHash('sha256');for await(const chunk of createReadStream(file))digest.update(chunk);return digest.digest('hex');}
 export const installationId=root=>'PiOnTheSide-'+hash(path.resolve(root).toLowerCase()).slice(0,24);
 // The scheduled task that keeps the wake-up watchdog running. Only a task that still carries the marker is ever removed.
 export const resumeTaskName=root=>installationId(root)+'-Resume';
@@ -54,13 +57,22 @@ async function json(p){const s=await plain(p);if(s.size>1048576)throw Error('uni
 // A record that is not valid JSON (a cut-off write) is "damaged": Setup treats it as absent (lenient); uninstall says what to do.
 const readRecord=async(root,lenient=false)=>{const file=path.join(root,RECORD);if(lenient&&await absent(file))return null;try{return await json(file);}catch(e){if(!(e instanceof SyntaxError))throw e;if(lenient)return null;throw Error(DAMAGED);}};
 async function inventory(root){const files=[],dirs=[];let bytes=0;async function walk(dir){for(const entry of await fs.readdir(dir,{withFileTypes:true})){if(files.length+dirs.length>20000)throw Error('uninstall refused: inventory limit');const p=path.join(dir,entry.name),rel=path.relative(root,p).split(path.sep).join('/');if(rel===NODE_DIR)continue;/* The pause marker is data whatever it is; a link there is removed (never followed) by the removal itself. */if(rel==='coordinator-resume/control/disabled'&&entry.isSymbolicLink())continue;if(entry.isDirectory()){await plain(p,true);dirs.push(rel);await walk(p);}else{const stat=await plain(p);bytes+=stat.size;if(bytes>64*1048576)throw Error('uninstall refused: inventory limit');files.push({path:rel,sha256:hash(await fs.readFile(p))});}}}await walk(root);return {files:files.sort((a,b)=>a.path.localeCompare(b.path)),dirs:dirs.sort()};}
-// Pi on the Side's own Node (downloaded): node/node-<version>/node.exe and the small node/checked.txt time stamp, nothing else. It is left out of the inventory (a copy is about 80 MB) and is proven by its shape instead. null means something else is in there.
+// Pi on the Side's own Node (downloaded): node/node-<version>/node.exe and the small node/checked.txt time stamp. It is left out of the inventory (a copy
+// is about 80 MB) and proven here instead: a copy is Setup's only while its bytes are those the uninstall record lists for that folder (`digests`).
+// `names` are the proven copy folders; `unknown` is everything else in there, which is never removed.
 const NODE_DIR='node';
-async function nodeCopies(root){const base=path.join(root,NODE_DIR);if(await absent(base))return [];await plain(base,true);const names=[];
- for(const e of await fs.readdir(base,{withFileTypes:true})){if(e.name==='checked.txt'&&e.isFile()){await plain(path.join(base,e.name));continue;}if(!e.isDirectory()||!/^node-\d+\.\d+\.\d+$/.test(e.name))return null;const folder=path.join(base,e.name);await plain(folder,true);const inner=await fs.readdir(folder);if(inner.some(n=>n!=='node.exe'))return null;if(inner.length)await plain(path.join(folder,'node.exe'));names.push(e.name);}
- return names;}
-// Only the verified copy folders are removed, then the empty node folder; a copy that is still running keeps its folder and stops the removal.
-async function removeNodeCopies(root){const names=await nodeCopies(root);if(!names)return;for(const name of names)await fs.rm(path.join(root,NODE_DIR,name),{recursive:true,force:false});await fs.rm(path.join(root,NODE_DIR,'checked.txt'),{force:true});if(!await absent(path.join(root,NODE_DIR)))await fs.rmdir(path.join(root,NODE_DIR));}
+async function nodeCopies(root,digests={}){const base=path.join(root,NODE_DIR),names=[],unknown=[];if(await absent(base))return {names,unknown};await plain(base,true);
+ for(const e of await fs.readdir(base,{withFileTypes:true})){
+  if(e.name==='checked.txt'&&e.isFile()){await plain(path.join(base,e.name));continue;}
+  const listed=`${NODE_DIR}/${e.name}${e.isDirectory()?'/':''}`;
+  if(!e.isDirectory()||!/^node-\d+\.\d+\.\d+$/.test(e.name)){unknown.push(listed);continue;}
+  const folder=path.join(base,e.name);await plain(folder,true);const inner=await fs.readdir(folder),file=path.join(folder,'node.exe');
+  if(inner.some(n=>n!=='node.exe')){unknown.push(listed);continue;}
+  if(inner.length){await plain(file);if(await fileHash(file)!==digests[e.name]){unknown.push(listed);continue;}}
+  names.push(e.name);}
+ return {names,unknown};}
+// Only the proven copies are removed, then the empty node folder; a copy that is still running keeps its folder and stops the removal.
+async function removeNodeCopies(root,digests){for(const name of (await nodeCopies(root,digests)).names){const folder=path.join(root,NODE_DIR,name);await fs.rm(path.join(folder,'node.exe'),{force:true});await fs.rmdir(folder);}await fs.rm(path.join(root,NODE_DIR,'checked.txt'),{force:true});if(!await absent(path.join(root,NODE_DIR)))await fs.rmdir(path.join(root,NODE_DIR));}
 const safeRelative=p=>typeof p==='string'&&p&&!p.includes('\\')&&!p.startsWith('/')&&p.split('/').every(x=>x&&x!=='.'&&x!=='..');
 // Any runtime-shaped name: the hash recorded in release.json / runtime-files.json (checked by the callers) is what binds a file, so a release that adds or drops a runtime file never needs a change here.
 const softwareName=p=>/^(NOTICE\.md|SECURITY\.md|package\.json|(bin|src)\/[A-Za-z0-9][A-Za-z0-9._-]*\.mjs|extension\/[A-Za-z0-9][A-Za-z0-9._-]*\.(mjs|ts))$/.test(p);
@@ -436,8 +448,10 @@ export const uninstallDefaults={progress:showProgress,platform:process.platform,
 
 // Record only an already-created, exclusively owned automatic setup. Existing
 // manual copies are not adopted based on a product name or directory location.
-export async function registerInstallation(root,{nodeExecutable=process.execPath,uninstallNode=nodeExecutable,registry=windowsRegistry(),coordinatorInstructions=[],coordinatorResume={files:[],external:[]},added={}}={}){
+export async function registerInstallation(root,{nodeExecutable=process.execPath,uninstallNode=nodeExecutable,registry=windowsRegistry(),coordinatorInstructions=[],coordinatorResume={files:[],external:[]},added={},node={}}={}){
  if(!added||typeof added!=='object'||Array.isArray(added)||Object.entries(added).some(([p,h])=>!(/^launchers\/[a-z][a-z0-9-]{0,63}\/(Start-OMP\.ps1|launch-settings\.json)$/.test(p)||/^runtime\/(?:managed-[0-9a-f-]+|current)\/(bridge\.mjs|current\.json)$/.test(p))||!/^[0-9a-f]{64}$/.test(h)))throw Error('uninstall refused: unverified install file');
+ // `node`: the Node copies Setup proved in this run (folder name -> SHA-256 of its node.exe).
+ if(!node||typeof node!=='object'||Array.isArray(node)||Object.entries(node).some(([name,h])=>!/^node-\d+\.\d+\.\d+$/.test(name)||!/^[0-9a-f]{64}$/.test(h)))throw Error('uninstall refused: unverified install file');
  const managedInstructions=await verifiedCoordinatorInstructions(root,coordinatorInstructions);
  const managedResume=await verifiedResumeFiles(root,coordinatorResume.files),resumeExternal=await verifiedResumeExternal(root,coordinatorResume.external);
  for(const [name,digest] of managedResume)managedInstructions.set(name,digest);
@@ -455,7 +469,7 @@ export async function registerInstallation(root,{nodeExecutable=process.execPath
  const scan=await inventory(root),manifest=await runtimeManifest(root,scan),software={};for(const f of scan.files){if(f.path===RECORD||f.path==='setup.lock'||f.path==='local-setup.json'||dataPattern.test(f.path)||unproven.has(f.path))continue;if(HELPER_FILES.includes(f.path)||managedInstructions.get(f.path)===f.sha256||(f.path.startsWith('runtime/')&&softwareLocation(f.path)&&(runtimeMeta(f.path)||manifest.get(f.path)===f.sha256))||/^launchers\/[a-z][a-z0-9-]{0,63}\/(Start-OMP\.ps1|launch-settings\.json)$/.test(f.path))software[f.path]=f.sha256;/* Any other file is not claimed: uninstall will list it and leave it. */}
  const command=`"${uninstallNode}" "${path.join(root,HELPER)}" "${root}" --all --ui`;
  // The earlier record first: its keys keep their places, so a repeat install writes the same bytes.
- const record={...existing,version:1,type:'pi-on-the-side-uninstall',root,id,nodeExecutable,command,software,resumeExternal};
+ const record={...existing,version:1,type:'pi-on-the-side-uninstall',root,id,nodeExecutable,command,software,resumeExternal,...(existing?.node||Object.keys(node).length?{node:{...existing?.node,...node}}:{})};
  await writeJson(path.join(root,RECORD),record,false,undefined,RECORD_MAX);
  const pkg=await json(path.join(path.dirname(fileURLToPath(import.meta.url)),'../package.json'));
  try{await registry.write(id,{DisplayName:'Pi on the Side!',DisplayVersion:pkg.version,Publisher:'Jumpstile',InstallLocation:root,UninstallString:command,PiOwnedRoot:root,...(software[ICON]?{DisplayIcon:path.join(root,ICON)}:{})});}catch(e){throw Error('uninstall registration failed; setup retained, rerun setup to repair');}
@@ -552,7 +566,7 @@ async function previewUninstall(root,deps=uninstallDefaults){
  const entry=await deps.registry.read(record.id);if(entry&&entry.root&&(!same(entry.root,root)||entry.command!==record.command))return {status:'blocked',reason:'foreign-registry-entry',root};
  // Each recorded assistant's settings file is read and judged now, and nothing is written. An entry that is no longer exactly what Setup wrote stops the removal here and is named. A file that cannot be read is said by the removal itself, so a preview still lists the install.
  try{await planSettings(root,record,Array.isArray(record.assistants)?record.assistants:[],deps);}catch(e){if(e.changed)return {status:'blocked',reason:'host-registration-changed',root,note:`${changedText(e.file,e.label,e.differs)} Nothing was removed. ${changedNext(e)}`};}
- const scan=await inventory(root),software=await qualifiedSoftware(root,record,scan),unknown=[],busy=[];if(await nodeCopies(root)===null)unknown.push(NODE_DIR+'/');
+ const scan=await inventory(root),software=await qualifiedSoftware(root,record,scan),unknown=[...(await nodeCopies(root,record.node)).unknown],busy=[];
  // A file that is not recorded as Setup's own (including a wake-up file the person changed or made) is never moved or purged: it stops the removal and is named under --details.
  for(const f of scan.files){if(ownLock.test(f.path)){if(!await isStaleLock(path.join(root,f.path)))busy.push(f.path);continue;}if(f.path===RECORD||f.path==='local-setup.json'||dataPattern.test(f.path))continue; if(software.get(f.path)!==f.sha256&&!(deps.leftovers&&changeable(f.path))&&!(deps.edited&&editedProgram(software,f.path)))unknown.push(f.path);}
  // Unknown empty directories also matter: never recursively remove them on the
@@ -750,7 +764,8 @@ const editedProgram=(software,p)=>!changeable(p)&&(software.has(p)||HELPER_FILES
 function unknownNote(root,unknown,max=Infinity){
  const folders=unknown.filter(p=>p.endsWith('/')).length,count=[[unknown.length-folders,'file'],[folders,'folder']].filter(([n])=>n).map(([n,word])=>`${n} ${word}${n===1?'':'s'}`).join(' and ');
  const more=unknown.length>max?`, and ${unknown.length-max} more (to see every name, run pots uninstall --all --confirm-offline --keep-settings in PowerShell; nothing is removed while they are there)`:'';
- return `The install folder (${root}) has ${count} that Pi on the Side cannot confirm it wrote, so nothing was removed: ${unknown.slice(0,max).join(', ')}${more}. Next: move ${unknown.length===1?'it':'them'} out of the install folder, then run pots uninstall again.`;
+ const nodes=unknown.some(p=>p.startsWith(NODE_DIR+'/node-'))?' A Node copy under node/ that Pi on the Side downloaded but has not recorded yet is checked against nodejs.org by running pots install once while this PC is online.':'';
+ return `The install folder (${root}) has ${count} that Pi on the Side cannot confirm it wrote, so nothing was removed: ${unknown.slice(0,max).join(', ')}${more}. Next: move ${unknown.length===1?'it':'them'} out of the install folder, then run pots uninstall again.${nodes}`;
 }
 // What the blocked preview says: when every file that stops it is one Setup made, the two ways to go on.
 function changedNote(root,software,unknown){

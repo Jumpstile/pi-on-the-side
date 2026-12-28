@@ -85,6 +85,8 @@ Changed files that were inside the install folder cannot stay there, so copies g
 
 The result lists what was removed, what was kept because you chose to, and what is left for you to do. Records of a lane that keeps its saved state outside the install folder are deleted too; if some cannot be (a file in use, or a folder that is a link), the program is still removed and the result names those folders.
 
+Pi on the Side's own copy of Node (`node\node-<version>` in the install folder) is removed only while it is the download Setup recorded. A copy it did not record (from an older version, or from a start that could not finish) stops the uninstall until `pots install` has run once online and checked it against nodejs.org.
+
 ### What stops an uninstall
 
 Uninstall checks its private ownership record, the installed files, locks, running programs and the entries it made in your assistants' settings before it removes anything. It stops, and `pots uninstall` says why (add `--details` for the reason code), in cases like these:

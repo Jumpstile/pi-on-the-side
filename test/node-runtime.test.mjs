@@ -151,13 +151,20 @@ test('install uses the download; with no network it keeps the system entry; a ne
     nodeVersion: process.versions.node, nodeExecutable: source, locate: async () => process.execPath, detect: async () => 'omp/18.8.6', startCheck: async () => {}, which: async () => null,
     permissions: { protect: async () => {}, verify: async () => {}, verifyTree: async () => {} }, tasks: undefined, selfTest: undefined,
     stderr: () => {}, registerUninstall: (r, o) => registerInstallation(r, { ...o, registry }),
-    ownNode: args => ownNode(options(args.root, source, site, { permissions: args.permissions })) };
+    ownNode: args => ownNode(options(args.root, source, site, { permissions: args.permissions, known: args.known, made: args.made })) };
   const entry = async () => JSON.parse(await fs.readFile(path.join(appData, 'Claude', 'claude_desktop_config.json'), 'utf8')).mcpServers['omp-session-bridge'].command;
   // No network on a first install: the entry stays on the system Node and the summary says so.
   const offline = await autoSetup({ root, clients: 'claude' }, deps);
   assert.equal(await entry(), source);
   assert.ok(offline.summary.some(line => /could not look up Node on nodejs\.org/.test(line)));
   assert.deepEqual(await folders(root), []);
+  // A run that fails takes back only the copy it downloaded itself, never one that appeared meanwhile.
+  site = fakeSite(['24.23.0']);
+  const meanwhile = path.join(root, 'node', 'node-24.99.0', exeName);
+  await assert.rejects(autoSetup({ root, clients: 'claude' }, { ...deps, registerUninstall: async () => { await makeNode(path.join(root, 'node'), 'node-24.99.0', '24.99.0'); throw new Error('cannot register'); } }));
+  assert.deepEqual(await folders(root), ['node-24.99.0']);
+  assert.equal(await fs.readFile(meanwhile, 'utf8'), '24.99.0');
+  await fs.rm(path.dirname(meanwhile), { recursive: true });
   // Online: the entry moves to the download and Claude is told to restart.
   site = fakeSite(['24.23.0']);
   const first = await autoSetup({ root, clients: 'claude' }, deps);
@@ -183,6 +190,11 @@ test('install uses the download; with no network it keeps the system entry; a ne
   assert.equal(await fs.readFile(path.join(root, 'node', 'notes.txt'), 'utf8'), 'mine');
   assert.ok(await fs.stat(copy1));
   await fs.rm(path.join(root, 'node', 'notes.txt'));
+  // A copy whose bytes are no longer the download is not Pi on the Side's to delete.
+  await fs.writeFile(copy1, 'somebody else');
+  assert.notEqual((await uninstall(root, { confirmOffline: true }, udeps)).status, 'uninstalled');
+  assert.equal(await fs.readFile(copy1, 'utf8'), 'somebody else');
+  await fs.writeFile(copy1, '24.23.0');
   const done = await uninstall(root, { confirmOffline: true }, udeps);
   assert.equal(done.status, 'uninstalled');
   await assert.rejects(fs.stat(root));

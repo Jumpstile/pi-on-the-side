@@ -3,6 +3,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { compareVersions } from './update.mjs';
+import { fileHash } from './uninstall.mjs';
 
 // Pi on the Side runs its bridge on its own Node (node/node-<version>/node.exe in the install folder), downloaded from nodejs.org,
 // so a Node update by Windows Installer has no running file of ours to close. It stays on the major version that runs Pi on the
@@ -66,30 +67,54 @@ async function newestRelease(fetcher, major) {
   return found.sort((a, b) => compareVersions(b, a))[0] ?? null;
 }
 
+const distFile = arch => `${arch === 'arm64' ? 'win-arm64' : 'win-x64'}/node.exe`;
+// The SHA-256 nodejs.org publishes for this version's node.exe.
+async function publishedHash(fetcher, version, arch) {
+  const sums = await (await get(fetcher, `${DIST}/v${version}/SHASUMS256.txt`, LOOKUP_MS)).text();
+  const line = sums.split(/\r?\n/).map(row => /^([0-9a-f]{64})\s+\*?(\S+)$/i.exec(row.trim())).find(match => match?.[2] === distFile(arch));
+  if (!line) throw new Error('no checksum line');
+  return line[1].toLowerCase();
+}
+
 // Downloads and verifies Node before any executable is written.
 async function download(fetcher, wanted, arch) {
-  const name = `${arch === 'arm64' ? 'win-arm64' : 'win-x64'}/node.exe`;
-  const sums = await (await get(fetcher, `${DIST}/v${wanted}/SHASUMS256.txt`, LOOKUP_MS)).text();
-  const line = sums.split(/\r?\n/).map(row => /^([0-9a-f]{64})\s+\*?(\S+)$/i.exec(row.trim())).find(match => match?.[2] === name);
-  if (!line) throw new Error('no checksum line');
-  const bytes = Buffer.from(await (await get(fetcher, `${DIST}/v${wanted}/${name}`, DOWNLOAD_MS)).arrayBuffer());
-  if (crypto.createHash('sha256').update(bytes).digest('hex') !== line[1].toLowerCase()) throw new Error('checksum mismatch');
-  return bytes;
+  const expected = await publishedHash(fetcher, wanted, arch);
+  const bytes = Buffer.from(await (await get(fetcher, `${DIST}/v${wanted}/${distFile(arch)}`, DOWNLOAD_MS)).arrayBuffer());
+  if (crypto.createHash('sha256').update(bytes).digest('hex') !== expected) throw new Error('checksum mismatch');
+  return { bytes, sha256: expected };
+}
+
+// The copies proven to be Node as nodejs.org publishes it: listed in the uninstall record with these bytes, or matching the published
+// SHA-256 now. Uninstall removes only such copies, so a copy made by a version that recorded nothing is checked here.
+async function verifiedCopies(root, known, fetcher, arch) {
+  const base = path.join(root, NODE_FOLDER), copies = {};
+  for (const name of await fs.readdir(base).catch(() => [])) {
+    const version = FOLDER.exec(name)?.[1];
+    if (!version) continue;
+    try {
+      const digest = await fileHash(path.join(base, name, exeName));
+      if (known[name] === digest || await publishedHash(fetcher, version, arch) === digest) copies[name] = digest;
+    } catch { /* offline or unreadable: not recorded, so uninstall keeps it */ }
+  }
+  return copies;
 }
 
 // Makes sure the install folder holds a verified download of the newest Node of the major version that runs Pi on the Side, and
 // returns it to use. The lookup for a newer one is made at most once an hour while a copy exists (the time is kept in node/checked.txt),
 // and a lookup that fails is skipped silently. Any problem keeps the best copy already there (or none, so the caller keeps the
 // system Node entry) and says so in plain words in `notes`.
+// An install passes `known` (the digests its uninstall record holds) and gets `copies`, the proven ones to record; `made` is filled with
+// the folder and digest of a copy this call makes, so that a failed install can take back exactly that one.
 export async function ownNode({ root, source = process.execPath, permissions, version = nodeVersion, fetcher = fetch, arch = process.arch, now = Date.now,
-  busy = installerRunning, sleep = sleepFor, say = () => {} }) {
+  busy = installerRunning, sleep = sleepFor, say = () => {}, known, made: mine = {} }) {
   const notes = [];
   await waitForInstaller({ busy, sleep, say });
   const existing = await newestCopy(root, version);
+  const copies = known ? await verifiedCopies(root, known, fetcher, arch) : {};
   // The system Node is the one a pots command runs on and the uninstall command uses: never a copy inside the install folder.
   const inside = file => { const r = path.relative(root, file); return r !== '' && !r.startsWith('..') && !path.isAbsolute(r); };
   const system = inside(source) ? null : source;
-  const kept = extra => ({ exe: existing?.exe ?? null, system, notes: extra });
+  const kept = extra => ({ exe: existing?.exe ?? null, system, notes: extra, copies });
   const base = path.join(root, NODE_FOLDER), stamp = path.join(base, CHECK_FILE);
   if (existing) {
     const last = Number(await fs.readFile(stamp, 'utf8').catch(() => NaN)), at = now();
@@ -106,19 +131,22 @@ export async function ownNode({ root, source = process.execPath, permissions, ve
   }
   if (existing && compareVersions(existing.version, wanted) >= 0) return { ...kept(notes), version: existing.version, changed: false };
   const folder = path.join(base, 'node-' + wanted), target = path.join(folder, exeName);
-  let made = false, bytes;
+  let made = false, bytes, sha256;
   try {
     await fs.mkdir(base, { recursive: true }); await permissions?.protect(base, true);
-    await fs.mkdir(folder); made = true;
+    await fs.mkdir(folder); made = true; mine.folder = folder;
     await permissions?.protect(folder, true);
-    bytes = await download(fetcher, wanted, arch);
+    ({ bytes, sha256 } = await download(fetcher, wanted, arch));
+    mine.sha256 = sha256;
     await fs.writeFile(target, bytes, { flag: 'wx' });
+    mine.written = true;
     if (await version(target) !== wanted) throw new Error('version check failed');
   } catch (error) {
     if (made) {
       // This run made the folder, so a file left in it (even half written) is its own. EEXIST means someone else's file.
       if (error.code !== 'EEXIST' && bytes) await fs.unlink(target).catch(() => {});
       await fs.rmdir(folder).catch(() => {});
+      delete mine.folder; // already taken back here, so a failed install has nothing to undo for it
     } else if (error.code === 'EEXIST') {
       notes.push(`Node ${wanted} was not downloaded because its folder already exists. Pi on the Side left that folder alone and kept using its current Node. Next: move the folder "${folder}" somewhere safe, then run pots install again${existing ? ' in an hour' : ''}.`);
       return kept(notes);
@@ -128,7 +156,7 @@ export async function ownNode({ root, source = process.execPath, permissions, ve
   }
   if (!existing) await fs.writeFile(stamp, String(now())).catch(() => {});
   notes.push(`Pi on the Side now runs on its own Node ${wanted}, downloaded from nodejs.org, so a later Node update on this PC cannot close it.`);
-  return { exe: target, version: wanted, system, changed: true, notes };
+  return { exe: target, version: wanted, system, changed: true, notes, copies: { ...copies, ['node-' + wanted]: sha256 } };
 }
 
 // Before Pi on the Side starts something on its Node: when a copy exists, looks for a newer one (at most once an hour) and downloads it.

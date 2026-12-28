@@ -1,4 +1,4 @@
-import {showProgress,windowsPermissions,registerInstallation,trackClaudeCode,completeClaudeCode,claudeIntegration,trackAssistants,windowsRegistry,uninstallDefaults,removeSaved,installationId,REVIEW,HELPER_FILES,LAUNCH_SCRIPT} from './uninstall.mjs';
+import {showProgress,windowsPermissions,registerInstallation,trackClaudeCode,completeClaudeCode,claudeIntegration,trackAssistants,windowsRegistry,uninstallDefaults,removeSaved,installationId,fileHash,REVIEW,HELPER_FILES,LAUNCH_SCRIPT} from './uninstall.mjs';
 export {windowsPermissions} from './uninstall.mjs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
@@ -819,11 +819,19 @@ async function installOnce(options, deps) {
     const credentialFile = path.join(root, 'credentials/controller.json');
     undo.push(() => runtime.rollback());
     // The bridge, the launchers and the wake-up watchdog run on Pi on the Side's own copy of Node. Any problem keeps the Node already in use.
-    const priorNode = (await readJson(path.join(root, 'uninstall-record.json'), 1048576).catch(() => ({}))).nodeExecutable;
+    const prior = await readJson(path.join(root, 'uninstall-record.json'), 1048576).catch(() => ({})), priorNode = prior.nodeExecutable;
     if (deps.ownNode) deps.progress?.('Checking Node (a download from nodejs.org, if needed, can take a few minutes)...');
-    const nodeFolder = path.join(root, 'node'), copies = () => fs.readdir(nodeFolder).catch(() => []), hadCopies = new Set(await copies());
-    if (deps.ownNode) undo.push(async () => { for (const name of await copies()) if (name.startsWith('node-') && !hadCopies.has(name)) await fs.rm(path.join(nodeFolder, name), { recursive: true, force: true }); });
-    const own = deps.ownNode ? await deps.ownNode({ root, permissions, env: deps.env, say: text => (deps.stderr ?? console.error)(text) }) : { exe: null, notes: [] };
+    // Only the copy this run makes is taken back, and only while it is still that download: any other copy may be in use or somebody's own.
+    const made = {};
+    if (deps.ownNode) undo.push(async () => {
+      if (!made.folder) return;
+      const file = path.join(made.folder, 'node.exe');
+      try {
+        if (made.written && await fileHash(file) !== made.sha256) throw new Error('changed');
+        await fs.rm(file, { force: true }); await fs.rmdir(made.folder);
+      } catch (error) { if (error.code !== 'ENOENT') return { left: [`The Node copy Setup had just downloaded was left in ${made.folder}, because it was changed or is in use.`] }; }
+    });
+    const own = deps.ownNode ? await deps.ownNode({ root, permissions, env: deps.env, say: text => (deps.stderr ?? console.error)(text), known: prior.node ?? {}, made }) : { exe: null, notes: [] };
     const systemNode = own.system ?? deps.nodeExecutable;
     if (own.exe) deps = { ...deps, nodeExecutable: own.exe };
     const credentialCreated = !await exists(credentialFile);
@@ -956,7 +964,7 @@ async function installOnce(options, deps) {
       const id = installationId(root);
       if (deps.registry && !await deps.registry.read(id).catch(() => true)) undo.push(() => deps.registry.remove(id));
       try {
-        try { await deps.registerUninstall(root, { nodeExecutable: deps.nodeExecutable, uninstallNode: systemNode, coordinatorInstructions, coordinatorResume: resume, added }); }
+        try { await deps.registerUninstall(root, { nodeExecutable: deps.nodeExecutable, uninstallNode: systemNode, coordinatorInstructions, coordinatorResume: resume, added, node: own.copies }); }
         catch (e) { if (!upgrading || e?.constructor !== Error || e.message !== 'uninstall refused: unverified install file') throw e; recordLeft = true; }
         // The settings file Claude Code really uses is recorded with its program, so uninstall edits that file even if CLAUDE_CONFIG_DIR changes later.
         const claude = assistants.claudeCode ?? assistants.claudeLeft, claudeSettings = claudeIntegration({ home: deps.home, env: deps.env });
