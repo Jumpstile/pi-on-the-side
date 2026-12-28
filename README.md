@@ -54,7 +54,7 @@ OMP's own help says `ANTHROPIC_OAUTH_TOKEN` takes precedence over the API key, a
 
 ## What it does
 
-- **One line installs everything.** Paste it in PowerShell. A first install connects your saved OMP sessions (at most 64; an upgrade keeps your lane list), your assistants are connected and wake-ups are set up. There is nothing to pick and nothing to answer.
+- **One line installs everything.** Paste it in PowerShell. A first install connects your saved OMP sessions (at most 64, leaving out temporary folders; an upgrade keeps your lane list), your assistants are connected and wake-ups are set up. There is nothing to pick; it asks one question only when an earlier uninstall kept your settings.
 - **Your assistant does the sending, you stay in charge.** You approve a task and the assistant hands it to one project's OMP session, then checks on it. Any of your assistants can send or cancel work, with no setup. `/bridge disable` pauses new work and `/bridge enable` resumes it.
 - **You are told when work finishes.** A built-in watcher notices within seconds, and a scheduled wake-up starts Claude Code or Codex for you. Waiting costs no network and no model. See [lane watcher](docs/lane-watch.md) and [waking an assistant](#waking-an-assistant-when-a-lane-finishes).
 - **Cancel safely.** Cancel work before OMP accepts it. Use OMP's own controls to stop work it already accepted.
