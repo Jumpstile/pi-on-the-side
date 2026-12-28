@@ -174,7 +174,9 @@ One cursor per lane is shared by every reader. If two assistants consume the lin
 
 Short and mechanical, so the cheap model run does nothing when nothing happened:
 
-> Pi on the Side check: call `bridge_lane_watch_lines`. No lines: say nothing and stop. Lines: follow the coordinator protocol.
+> Pi on the Side check: refresh `bridge_coordinator_heartbeat` for each relevant lane, then call `bridge_lane_watch_lines`. No lines: say nothing and stop. Lines: follow the coordinator protocol.
+
+The heartbeat tells the watchdog that an assistant is at work. Use a repeating reminder and cancel it when no lane is running; a one-time reminder has to be scheduled again each time.
 
 If the assistant can run local commands, replace the tool name with the command above. When there are IDLE, STOPPED, QUESTION, NOTRESPONDING, RESULT, GONE or EXPIRED lines it then calls `bridge_lanes_status` and continues the normal [wake-up protocol](coordinator-wakeups.md). STOPPED, QUESTION and NOTRESPONDING lines are lanes that need a person, not finished lanes: `bridge_lanes_status` shows the same thing as `notice` (`kind` is `stopped`, `question` or `silent`, with `text`) and sets `needsAttention`, while `status` stays `idle` or `busy`. Tell the owner what `notice.text` says; do not retry, requeue or close the lane yourself. BUSY lines are informational. An EXPIRED line means a queued task was not started because its time ran out: tell the user and say it has to be queued again. An ERROR line means the watcher could not read its files or an automatic recovery did not work: it is not a result, so check that lane locally.
 

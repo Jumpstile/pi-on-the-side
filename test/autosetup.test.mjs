@@ -942,11 +942,16 @@ test('an unreadable old wake-up record with wake-ups on says so, skips the self-
   assert.equal(tested, 0); assert.equal(fake.tasks.size, 1, 'the old task was not touched');
 });
 
+// Every build before this one wrote the reminder as a check that did nothing else.
+const earlierReminder = text => text.replace('Each scheduled reminder does this: refresh bridge_coordinator_heartbeat for each relevant lane, then call', 'Make each scheduled reminder do ONLY this: call')
+  .replace('schedule the next reminder if none is pending, ', '')
+  .replace('check: refresh bridge_coordinator_heartbeat for each relevant lane, then call', 'check: call').replace(' Cancel it when no lane is running.', '');
+
 test('the coordinator text of the earlier 0.2.23 build is upgraded in place to the one that names EXPIRED, not kept as an edited file', async t => {
   const f = await fixture(t); await f.run({});
   const file = path.join(f.root, 'coordinator-instructions', 'claude-skill.md'), current = await fs.readFile(file, 'utf8');
   assert.match(current, /EXPIRED line means a queued task was not started/);
-  const earlier = current.replace('run `pots watch-lines "<Assistant folder>"` (`pots install --details` lists that folder)', 'the exact watch-lines command shown by Setup')
+  const earlier = earlierReminder(current).replace('run `pots watch-lines "<Assistant folder>"` (`pots install --details` lists that folder)', 'the exact watch-lines command shown by Setup')
     .replace(/lines on this PC\. With the default settings .*? 5 minutes or more\./, 'lines on this PC within about 15 seconds.').replace('about 15 seconds for a finished turn,', 'about 15 seconds,')
     .replace('STOPPED, QUESTION, NOTRESPONDING, RECOVER, OWNERNEEDED, RESULT, GONE, ERROR, EXPIRED and ADVISOR lines', 'RESULT, GONE and ERROR lines')
     .replace('IDLE, STOPPED, QUESTION, NOTRESPONDING, RESULT, GONE or EXPIRED lines', 'IDLE, RESULT or GONE lines')
@@ -962,7 +967,7 @@ test('the coordinator text of the earlier 0.2.23 build is upgraded in place to t
 test('the coordinator text of the earlier builds is upgraded in place in both files, not kept as an edited file, and closes only a finished lane\'s window', async t => {
   const sentence = ' A stopped lane (stopped is true) is continued with `pots lane restore <name>`, or with `/bridge status` then `/bridge enable` in its window if that window is still open; never queue a new step on it and never close its window.';
   // The texts earlier builds wrote: close every lane needing attention, hold controller authority for a heartbeat, a watch command "shown by Setup".
-  const previousBuild = text => text.replace(', and queue the next approved step', ", close that lane's OMP window, and queue the next approved step")
+  const previousBuild = text => earlierReminder(text).replace(', and queue the next approved step', ", close that lane's OMP window, and queue the next approved step")
     .replace(/ Close a lane's OMP window only when .*? tell the user what it needs\./, '')
     .replace(/ A heartbeat needs no credential: .*? for lanes you are directing\./, ' Heartbeat writes require current controller authority for that lane; never claim authority over another lane.')
     .replace('run `pots watch-lines "<Assistant folder>"` (`pots install --details` lists that folder)', 'the exact watch-lines command shown by Setup')

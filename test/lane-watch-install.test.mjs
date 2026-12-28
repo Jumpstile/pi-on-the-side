@@ -72,7 +72,13 @@ test('installer: generated coordinator instructions carry the reminder text and 
     assert.match(text, /A process on the PC cannot wake you/);
     assert.match(text, /reminder interval plus about 15 seconds/);
   }
-  assert.match(claude, /Pi on the Side check: call bridge_lane_watch_lines\. No lines: say nothing and stop\./);
+  // The reminder keeps the heartbeat fresh and the chain of reminders going, also when the watcher has nothing new.
+  for (const text of [claude, chatgpt]) {
+    assert.match(text, /Each scheduled reminder does this: refresh bridge_coordinator_heartbeat for each relevant lane, then call bridge_lane_watch_lines/);
+    assert.match(text, /If it returns no lines, schedule the next reminder if none is pending, reply with nothing and stop\./);
+    assert.doesNotMatch(text, /do ONLY/);
+  }
+  assert.match(claude, /Pi on the Side check: refresh bridge_coordinator_heartbeat for each relevant lane, then call bridge_lane_watch_lines\. No lines: say nothing and stop\..* Cancel it when no lane is running\./);
   assert.match(chatgpt, /cloud cannot call bridge_lane_watch_lines or reach this PC/);
   assert.equal(claude.includes('cloud cannot call'), false);
   // Pre-watcher instruction files (what earlier versions generated) are recognised, not treated as owner edits.

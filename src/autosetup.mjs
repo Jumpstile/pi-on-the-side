@@ -95,10 +95,16 @@ const WATCH_TEXT_V4 = WATCH_TEXT_V3.replace('RESULT, GONE, ERROR and EXPIRED lin
 // The delay is also stated as it is: about 15 seconds holds for a finished turn, not for every line.
 const WATCH_TEXT = WATCH_TEXT_V4.replace('the exact watch-lines command shown by Setup', 'run `pots watch-lines "<Assistant folder>"` (`pots install --details` lists that folder)')
   .replace('lines on this PC within about 15 seconds.', 'lines on this PC. With the default settings a finished turn is logged within about 15 seconds; a lane that stopped answering is logged only after 5 minutes or more.')
-  .replace('plus about 15 seconds, plus your own run time.', 'plus about 15 seconds for a finished turn, plus your own run time.');
-const WATCH_CLIENT_TEXT = {
+  .replace('plus about 15 seconds, plus your own run time.', 'plus about 15 seconds for a finished turn, plus your own run time.')
+  // A reminder that did "ONLY" the line check let the heartbeat run out, and a one-time reminder was never scheduled again.
+  .replace('Make each scheduled reminder do ONLY this: call', 'Each scheduled reminder does this: refresh bridge_coordinator_heartbeat for each relevant lane, then call')
+  .replace('If it returns no lines, reply', 'If it returns no lines, schedule the next reminder if none is pending, reply');
+const EARLIER_CLIENT_TEXT = {
   'claude-skill.md': '\nSchedule the shortest repeating reminder your Claude client allows, with this prompt: "Pi on the Side check: call bridge_lane_watch_lines. No lines: say nothing and stop. Lines: follow the coordinator protocol."',
   'chatgpt-custom-instructions.txt': '\nChatGPT reaches this PC only through its local desktop connection. A ChatGPT scheduled task that runs in the cloud cannot call bridge_lane_watch_lines or reach this PC; use this reminder only in a session that has the local connection open, or use the opt-in CLI resume described in the Pi on the Side docs.',
+};
+const WATCH_CLIENT_TEXT = { ...EARLIER_CLIENT_TEXT,
+  'claude-skill.md': EARLIER_CLIENT_TEXT['claude-skill.md'].replace('check: call', 'check: refresh bridge_coordinator_heartbeat for each relevant lane, then call') + ' Cancel it when no lane is running.',
 };
 
 async function installCoordinatorInstructions(root, clients, wakeupsEnabled, permissions, backup) {
@@ -112,7 +118,7 @@ async function installCoordinatorInstructions(root, clients, wakeupsEnabled, per
     const rule = enabled && !prior ? '\nSchedule exactly one next wake-up; before scheduling, list and delete other pending ones. If this invocation has a watchdog-bound cycleId, retain that original ID and authority path in every reminder. Before reading the handoff, doing work or scheduling, compare it with the current version-2 state.json cycleId; never adopt a newer ID. A stale, missing, malformed or unreadable authority exits with exactly one line: POTS resume superseded or unavailable. Do no work or rearming in that case. If reminder listing/cancellation is unavailable, report the limitation rather than claiming the queue is clear.' : '';
     const base = [COORDINATOR_WAKEUP_TEXT, WAKEUP_TEXT_CLOSE_ALL, WAKEUP_TEXT_STOP_V1, WAKEUP_TEXT_BEFORE_STOP][stage];
     const wakeText = oldInterval ? base.replace(NEW_INTERVAL, OLD_INTERVAL) : base;
-    return titled(name, (enabled ? wakeText + (watch ? watch + WATCH_CLIENT_TEXT[name] : '') : COORDINATOR_WAKEUP_DISABLED_TEXT) + rule);
+    return titled(name, (enabled ? wakeText + (watch ? watch + (watch === WATCH_TEXT ? WATCH_CLIENT_TEXT : EARLIER_CLIENT_TEXT)[name] : '') : COORDINATOR_WAKEUP_DISABLED_TEXT) + rule);
   };
   // Every text an earlier Setup wrote is one combination of: wake-ups on or off, the wake-up rule line, the lane-watcher text, the stopped-lane sentence and
   // the old interval wording (or the very first wording). Only a file that is exactly one of them is Setup's own and may be replaced
