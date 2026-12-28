@@ -10,7 +10,7 @@ import { PassThrough, Writable } from 'node:stream';
 import { main } from '../src/cli.mjs';
 import { createServer, serve } from '../src/mcp.mjs';
 import { createCredential, acquireController } from '../src/controller.mjs';
-import { Store, readJson, writeJson } from '../src/control.mjs';
+import { Store, readJson, writeJson, askPublish, askFinish } from '../src/control.mjs';
 import { MESSAGES } from '../src/setup.mjs';
 const FIXTURE_HOST = 'omp/1.2.3';
 import { formatWatchLine } from '../src/lane-watch.mjs';
@@ -62,6 +62,18 @@ const protocolError = (reply, code) => { assert.equal(reply.result, undefined); 
 const exposed = (f, text) => [f.base, f.base.replaceAll('\\', '\\\\'), f.base.replaceAll('\\', '/'), sessionId, SECRET].filter(value => text.includes(value));
 
 const notify = (server, method, params) => server.handle(JSON.stringify({ jsonrpc: '2.0', method, ...(params ? { params } : {}) }));
+
+test('an answer that lost to the lane window is reported as not used', async t => {
+  const f = await fixture(t); await f.ready();
+  for (const [state, said] of [['answered_by_user', /answered at the lane window first, so your answer was not used/], ['cancelled', /cancelled at the lane window, so your answer was not used/]]) {
+    const id = await askPublish(f.state, '<form><input type="text" name="notes"></form>');
+    const answering = f.call('bridge_ask_answer', { id, answer: { notes: 'mine' } });
+    // The window wins: the person answers or cancels before the lane reads the queued answer.
+    while (!await fs.stat(path.join(f.state, 'control', 'ask-answer.json')).then(() => true, () => false)) await new Promise(resolve => setTimeout(resolve, 10));
+    await askFinish(f.state, id, state);
+    assert.match(ok(await answering).note, said);
+  }
+});
 
 test('initialize negotiates 2025-06-18 on a fresh server for any requested version and declares only tools', async t => {
   const f = await fixture(t);

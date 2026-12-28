@@ -312,7 +312,12 @@ export function createServer({ stateRoot, env = process.env, now = Date.now, mod
     if (name === 'bridge_ask_answer') {
       await withWriter(loaded.store, () => OPERATIONS[name](loaded, args, now), { env });
       const receipt = await askReceipt(loaded.store.config.root, args.id, modelTiming.askWaitMs ?? 3000);
-      return { id: args.id, answerQueued: true, receipt, note: receipt ? 'The lane used the answer.' : 'No receipt yet: read bridge_ask_read again shortly. A lane that is not running never uses the answer.' };
+      // A person can answer or cancel at the window before the lane takes this answer: the receipt says which happened.
+      const note = !receipt ? 'No receipt yet, so it is not known whether the lane used the answer: read bridge_ask_read again shortly. A lane that is not running never uses the answer.'
+        : receipt.state === 'answered_by_bridge' ? 'The lane used your answer.'
+          : receipt.state === 'answered_by_user' ? 'The question was answered at the lane window first, so your answer was not used.'
+            : 'The question was cancelled at the lane window, so your answer was not used.';
+      return { id: args.id, answerQueued: true, receipt, note };
     }
     if (name === 'bridge_enqueue' || name === 'bridge_cancel' || name === 'bridge_coordinator_heartbeat') {
       return withWriter(loaded.store, () => OPERATIONS[name](loaded, args, now), { env });
