@@ -11,6 +11,7 @@
 - Fixed: typing in a lane while a task was still not confirmed marked the task failed, although OMP could still run it, and let the next task start. The task now keeps waiting, and so do the tasks behind it.
 - Fixed: a task could stay running past its time limit when OMP never saved its end, so the next waiting task never started. It now ends as expired on time.
 - Fixed: a task cancelled before it started could keep showing as waiting, and keep its place in the queue, while the lane held tasks back.
+- Fixed: `pots status <state-folder>` still called a cancelled task queued until a running lane closed it. It now shows that the cancel is recorded.
 - Fixed: a lane that was still being opened could be shown as not running, offered for restore or taken off the list. It now shows as starting.
 - Fixed: two restores of one lane at the same moment could both start OMP on the same saved session. Only one does now.
 - Fixed: a finished lane whose OMP took more than about half a minute to close was left on the list, and a task sent while it closed did not open it again. It is now taken off the list, or opened again, as after a quick close.

@@ -1160,8 +1160,8 @@ async function dispatch(argv, deps) {
         if (receipt) { rows.push(receipt); continue; }
         if (await store.expiredUnstarted(id) !== null) { rows.push({ id, state: 'expired', reason: 'expired_before_submission', taskSuccess: 'unverified' }); continue; }
         // A cancel is recorded at once, but the task only ends when a running lane reads it: say so instead of a bare queued.
-        const note = await store.cancelled(id) ? CANCEL_RECORDED_NOTE : up ? null : NOT_RUNNING_NOTE;
-        rows.push({ id, state: 'queued', taskSuccess: 'unverified', ...(note ? { note } : {}) });
+        const cancelled = await store.cancelled(id), note = cancelled ? CANCEL_RECORDED_NOTE : up ? null : NOT_RUNNING_NOTE;
+        rows.push({ id, state: cancelled ? 'cancel_recorded' : 'queued', taskSuccess: 'unverified', ...(note ? { note } : {}) });
       }
       deps.stdout(JSON.stringify(rows, null, 2));
       return 0;

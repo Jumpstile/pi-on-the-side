@@ -445,5 +445,6 @@ test('a cancelled task for a lane that is not running says the cancel is recorde
   const id = (await f.call(['queue', f.state, 'Synthetic fixture prompt.'])).out.trim();
   assert.equal((await f.call(['cancel', f.state, id])).code, 0);
   const rows = JSON.parse((await f.call(['status', f.state])).out);
-  assert.deepEqual(rows.map(row => [row.id, row.state, row.note]), [[id, 'queued', 'cancel recorded; the task will not run and is marked cancelled when the lane is next running']]);
+  // Not "queued": the task will never run.
+  assert.deepEqual(rows.map(row => [row.id, row.state, row.note]), [[id, 'cancel_recorded', 'cancel recorded; the task will not run and is marked cancelled when the lane is next running']]);
 });
