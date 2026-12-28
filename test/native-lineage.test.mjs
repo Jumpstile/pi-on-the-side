@@ -285,6 +285,21 @@ for(const call of ['call-1','call-other'])test(`compaction ownership: a paused e
   const row=await reach(h.store,h.id,call==='call-1'?'completed':'failed');
   assert.equal(row.nextStep,call==='call-1'?1:0);assert.equal(h.sent.length,1);
 });
+// OMP hands a finished background job's result straight to the agent: the next run has no before_agent_start of its own.
+test('native lineage: a task that waits for two background jobs in turn ends completed',async t=>{
+  const h=await fixture(t),id=await h.enqueue();
+  for(const phase of [1,2]) {
+    const waiting=h.assistant(phase);h.append(waiting);await h.rewrite();
+    h.emit('message_end',{message:waiting});
+    h.emit('agent_end',{messages:h.entries.filter(e=>e.type==='message').map(e=>e.message),willContinue:true,awaitingAsyncWork:true});
+    h.append(undefined,'custom_message',{customType:'async-result',content:'job finished',display:true});
+    h.emit('agent_start');
+  }
+  const last=h.assistant(3);h.append(last);await h.rewrite();
+  h.emit('message_end',{message:last});h.end(false);
+  const row=await reach(h.store,id,'completed');
+  assert.equal(row.nextStep,1);assert.equal(h.sent.length,1);
+});
 // OMP keeps writing after it reports the end: an advisor card (custom_message) and, for a new session, the generated name
 // (title slot rewritten in place, then a title_change row). Verification has to survive that, and nothing more.
 const titleSlot=title=>{

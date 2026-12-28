@@ -900,7 +900,8 @@ export function observeNativeAdmission(capture, phase, event, ownedPhaseToken) {
   try {
     guard(capture);
     if (phase === 'phase_continuation') {
-      if (!event.token || event.token.valid === false || capture.continuationToken) fail('native_continuation_conflict');
+      // OMP resumes on a background job's result without a prompt, so the earlier paused END can still be unclaimed: the newer one takes its place.
+      if (!event.token || event.token.valid === false || capture.continuationToken?.valid === false) fail('native_continuation_conflict');
       validateNative(capture, true);
       if (capture.pendingPreparation) {
         if (capture.pendingPreparation !== event.token) fail('native_continuation_conflict');
