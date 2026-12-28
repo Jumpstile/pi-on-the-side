@@ -166,6 +166,7 @@ const clockWords = (ms, now) => {
 };
 export function noticeWords(notice, now, lane) {
   const named = lane && lane !== 'default';
+  if (notice.kind === 'unconfirmed') return `delivery not confirmed: OMP has not confirmed it took the last task (sent ${clockWords(notice.since, now)}, the lane's local time) and may still run it; it is not sent again. Look at the lane's window before you send it again; to give up on it, cancel the task`;
   if (notice.kind === 'question') return `waiting for your answer to a question (asked ${clockWords(notice.since, now)}, the lane's local time); answer or cancel it in the lane's window, because restoring the lane would ask it again`;
   if (notice.toolsBusy) return `waiting since ${clockWords(notice.since, now)} (the lane's local time): a program it started was using CPU when this was flagged, so it may still be working; it is not restarted while that goes on`;
   if (notice.openStep) return `waiting since ${clockWords(notice.since, now)} (the lane's local time) on a step that has not finished; close its window only if that step should have ended, because closing stops it` + (named ? ` (then run pots lane restore ${lane})` : '');
@@ -187,6 +188,9 @@ export async function runningLaneNotice(events, sessionFile, now, lane, root) {
       ...(await stallToolsBusy(root, watch.since).catch(() => false) ? { toolsBusy: true } : tail?.kind === 'tool' ? { openStep: true } : {}) };
     else if (watch.state === 'busy' && notice?.kind === 'silent') notice = null;
   }
+  // A task OMP has not confirmed it took says so first: the session cannot show a message that may never arrive.
+  const snapshot = root && await readDiagnostic({ config: { root } }).catch(() => null);
+  if (Number.isSafeInteger(snapshot?.unconfirmedSince) && now - snapshot.observedAt < SNAPSHOT_FRESH_MS) notice = { kind: 'unconfirmed', since: snapshot.unconfirmedSince };
   return notice && { ...notice, ...(notice.kind === 'stopped' ? { ready: !(notice.retryAt > now) } : {}), text: noticeWords(notice, now, lane) };
 }
 
@@ -563,7 +567,7 @@ export async function laneBriefs(connections, names, closed = []) {
       : row.status === 'not_running' ? `not running${name === 'default' ? '' : ` (to bring it back: pots lane restore ${name})`}` : row.notice?.text ?? row.status;
     const now = Date.now(), store = stores.get(name), sessionFile = sessions.get(name);
     const lock = row.status === 'idle' || row.status === 'busy' ? await laneSessionLock(store).catch(() => null) : null; // the OMP running now
-    const turn = row.status === 'busy' && !row.stopped ? await turnWords(store, sessionFile, now, lock?.pid).catch(() => undefined) : undefined;
+    const turn = row.status === 'busy' && !row.stopped && row.notice?.kind !== 'unconfirmed' ? await turnWords(store, sessionFile, now, lock?.pid).catch(() => undefined) : undefined;
     // OMP is idle when the lane shows idle, or shows busy while its turn has ended (the bridge is holding it). A lane with a notice of its own (stopped, question, not responding) keeps its words.
     const waiting = lock && !row.notice && (row.status === 'idle' || turn?.ended) ? await waitingWords(sessionFile, lock.startedAt, now).catch(() => undefined) : undefined;
     const restored = row.restoredAt ? `restored at ${clockWords(row.restoredAt, now)}${turn?.working ? ', working again' : ''}` : undefined;

@@ -100,7 +100,7 @@ const STATES = new Set(['reserved', 'submitting', 'submitted', 'waiting', 'compl
 // text, however harmless it looks, could be private content and is refused.
 const REASONS = new Set(['restart', 'future_steps_cancelled_execution_may_continue', 'execution_may_continue',
   'cancelled_before_submission', 'expired_before_submission', 'invalid_plan', 'plan_identity_mismatch',
-  'session_changed_before_submission', 'admission_fence_unavailable', 'context_changed_before_submission', 'submission_exception',
+  'session_changed_before_submission', 'admission_fence_unavailable', 'context_changed_before_submission', 'submission_exception', 'delivery_unconfirmed',
   'overlapping_or_unexpected_run', 'start_event_missing', 'end_not_matched_to_message', 'cancel_check_failed', 'malformed_end', 'message_not_confirmed_in_transcript',
   'all_planned_submissions_ended_success_unverified', 'continuation_not_authorized', 'supervisor_shutdown']);
 const RECEIPT_KEYS = new Set(['version', 'id', 'sessionId', 'state', 'reason', 'resumed', 'continued', 'nextStep', 'updatedAt', 'outcomes', 'taskSuccess', 'automaticReplay']);

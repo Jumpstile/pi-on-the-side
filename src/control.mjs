@@ -702,7 +702,7 @@ export class Supervisor {
     const step = row.nextStep;
     this.active.submissionInvoked = false;
     this.active.prematureStart = false; this.active.startSeen = false; this.active.continued = false; // per step: an earlier step's continuation is not this step's
-    row.state = 'submitting'; row.updatedAt = this.store.now();
+    row.state = 'submitting'; row.updatedAt = this.store.now(); delete row.reason;
     row.outcomes.push({ step, submission: 'not_seen', terminalObservation: 'not_seen' });
     await this.store.save(row);
     const text = planStepText(row.id, step, value.steps[step].prompt);
@@ -722,7 +722,7 @@ export class Supervisor {
       return this.finish('failed', 'context_changed_before_submission');
     // Fence/persistence awaits and bounded()'s microtask can yield to context changes.
     // Recheck the exact idle/session binding inside the callback, adjacent to the API.
-    let invoked = false, invocationBlocked = false;
+    let invoked = false, invocationBlocked = false, sendError;
     const sending = this.active;
     try { await bounded(() => {
       if (this.closed) return;
@@ -736,20 +736,25 @@ export class Supervisor {
       return this.adapter.send(text);
     }, 5000, 'submission timeout'); }
     catch (error) {
-      // Some OMP versions keep the send call open until the whole run ends. A call still open
-      // after the wait is not a failure when this plan's run was seen to start (startSeen is set
-      // as the START arrives, before the queued callback runs). The saved-session check at the run's
-      // end is the proof of delivery. A call that stays open with no START seen was never taken, and an
-      // error from the call is always a failure.
-      if (!(invoked && error?.message === 'submission timeout' && sending.startSeen)) { await this.finish('failed', 'submission_exception'); return; }
+      // An error before OMP was handed the message means it was not sent. After that, neither a refusal nor a long wait shows OMP did not take it.
+      if (!invoked) { await this.finish('failed', 'submission_exception'); return; }
+      sendError = error;
     }
     // A changed native context before send is a durable unknown reservation; never retry it.
     if (!invoked) {
       if (invocationBlocked && !this.closed) await this.finish('failed', 'context_changed_before_submission');
       return;
     }
-    row.outcomes.at(-1).submission = 'returned';
-    this.trace('dispatch_returned', {state:'submitted',step});
+    // Some OMP versions keep the send call open until the whole run ends, so a call still open once this plan's run was seen
+    // to start is normal (startSeen is set as the START arrives, before the queued callback runs).
+    const timedOut = sendError?.message === 'submission timeout';
+    if (!sendError || (timedOut && sending.startSeen)) {
+      row.outcomes.at(-1).submission = 'returned';
+      this.trace('dispatch_returned', {state:'submitted',step});
+    } else this.trace('dispatch_unconfirmed', {state:'submitted',step,reason:timedOut ? 'send_timeout' : 'send_rejected',startObserved:Boolean(sending.startSeen)});
+    // With no start seen, whether OMP took it is unknown. The reservation stays: only this plan's own start and end, a cancel or its
+    // time limit settle it, and nothing is sent again. The saved-session check at the run's end is the proof of delivery.
+    if (sendError && !sending.startSeen) row.reason = 'delivery_unconfirmed';
     row.state = 'submitted'; row.updatedAt = this.store.now();
     await this.store.save(row);
   }
@@ -775,6 +780,9 @@ export class Supervisor {
       return this.finish('failed', 'overlapping_or_unexpected_run');
     if (this.continuationPending) this.continuationPending = false;
     this.run = token;
+    // The run this plan's message started is here: its delivery is no longer in doubt.
+    const row = this.active.row;
+    if (row.reason === 'delivery_unconfirmed') { delete row.reason; row.updatedAt = this.store.now(); await this.store.save(row); }
   }); }
   invalidateRun(token, planId, step) {
     if (!planId || !Number.isSafeInteger(step) || step < 0) return Promise.resolve(false);
@@ -1000,10 +1008,10 @@ export class Supervisor {
 
 
 // Private best-effort traces never control admission, receipts or authentication.
-const TRACE_EVENTS = new Set(['connection_bound','session_start','supervisor_open','heartbeat','gate','reserved','dispatch_call','dispatch_returned','task_terminal','supervisor_close','error','admission_failure','run_correlation']);
+const TRACE_EVENTS = new Set(['connection_bound','session_start','supervisor_open','heartbeat','gate','reserved','dispatch_call','dispatch_returned','dispatch_unconfirmed','task_terminal','supervisor_close','error','admission_failure','run_correlation']);
 const TRACE_CODES = new Set(['EPERM','EACCES','EBUSY','ENOENT','EIO','FILE_CHANGED','other']);
 const TRACE_STATES = new Set(['reserved','submitting','submitted','waiting','completed','failed','aborted','expired','malformed']);
-const TRACE_REASONS = new Set(['native-busy-or-pending','settle-wait','current-active','cancelled_before_submission','expired_before_submission','execution_may_continue','invalid_plan','plan_identity_mismatch','admission_fence_unavailable','session_changed_before_submission','context_changed_before_submission','submission_exception','overlapping_or_unexpected_run','start_event_missing','end_not_matched_to_message','cancel_check_failed','future_steps_cancelled_execution_may_continue','message_not_confirmed_in_transcript','all_planned_submissions_ended_success_unverified','continuation_not_authorized','supervisor_shutdown','model-switch-unproven','command-pending','malformed_end']);
+const TRACE_REASONS = new Set(['native-busy-or-pending','settle-wait','current-active','cancelled_before_submission','expired_before_submission','execution_may_continue','invalid_plan','plan_identity_mismatch','admission_fence_unavailable','session_changed_before_submission','context_changed_before_submission','submission_exception','overlapping_or_unexpected_run','start_event_missing','end_not_matched_to_message','cancel_check_failed','future_steps_cancelled_execution_may_continue','message_not_confirmed_in_transcript','all_planned_submissions_ended_success_unverified','continuation_not_authorized','supervisor_shutdown','model-switch-unproven','command-pending','malformed_end','send_timeout','send_rejected']);
 const TRACE_ADMISSION_FAILURES = new Set(['invalid_proof','file_identity_mismatch','file_truncated','fence_changed','malformed_json','branch_switch','ambiguous_compaction','user_count','user_content_shape','user_text_mismatch','probe_error','transcript_changed','append_integrity_mismatch','admission_aborted','admission_checkpoint_failed','admission_proof_persist_failed','native_snapshot_invalid','native_duplicate_id','native_parent_invalid','native_leaf_mismatch','native_branch_mismatch','native_header_invalid','native_owner_changed','native_continuation_conflict','native_prefix_changed','native_anchor_missing','native_boundary','native_user_count','native_user_mismatch','native_user_identity_changed','native_event_order','native_compaction_unconfirmed','native_endpoint_mismatch','native_anchor_moved','native_changed_after_proof','native_changed_at_commit','native_changed_before_accept','native_compaction_disk_mismatch','native_content_changed','native_depth','native_endpoint_disk_mismatch','native_endpoint_moved','native_entries_invalid','native_entry_shape','native_file_changed','native_file_changed_at_open','native_file_error','native_message_after_endpoint','native_partial_row','native_prompt_mismatch','native_prompt_reason','native_proof_reused','native_row_count','native_row_invalid','native_row_length','native_row_mismatch','native_session_changed','native_short_read']);
 const TRACE_CORRELATION_PHASES = new Set(['agent_start','message_end','agent_end','supervisor_start','supervisor_end','admission_start','admission_result']);
 const TRACE_CONTINUATIONS = new Set(['false','true','unreadable']);

@@ -612,6 +612,8 @@ export function createBridge(detect: () => Promise<string | null>, testHooks?: {
         same(sessionContext.sessionManager.getSessionFile(), activeSessionFile)),
       supervisorPresent: Boolean(supervisor), supervisorClosed: supervisor?.closed ?? null,
       supervisorLockHeld: Boolean(supervisor?.lock), activeState: supervisor?.active?.row.state ?? null,
+      // Since when OMP has not confirmed it took the running task (lane-status.mjs tells the person), else null.
+      unconfirmedSince: supervisor?.active?.row.reason === 'delivery_unconfirmed' ? supervisor.active.row.updatedAt : null,
       runPresent: supervisor?.run !== null && supervisor?.run !== undefined, lastSupervisorError, model: runningModel(sessionContext),
       autoClose: inputWatched && programs ? 1 : 0, programs: lanePrograms(), console: laneWindow(), programsStillSince: programsStill() };
     trace?.record('heartbeat', {idle:record.idle,pending:record.pendingMessages,sessionMatches:record.sessionMatches,cwdMatches:record.cwdMatches,sessionFileMatches:record.sessionFileMatches,closed:record.supervisorClosed,active:Boolean(record.activeState),ticks:tickCount});

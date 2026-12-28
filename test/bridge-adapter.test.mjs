@@ -1134,8 +1134,11 @@ test('adapter: prior END requires exact submitted text before replacement work i
     if (text.startsWith(`[OMP bridge ${firstId} step 0]`)) throw new Error('accepted then disconnected');
   };
   h.tick();
-  const first = await reach(h.store, firstId, 'failed', h.notes);
-  assert.equal(first.automaticReplay, false);
+  // A refused send does not show OMP did not take it: the task waits unconfirmed until the person gives up on it.
+  const first = await reach(h.store, firstId, 'submitted', h.notes);
+  assert.equal(first.reason, 'delivery_unconfirmed'); assert.equal(first.automaticReplay, false);
+  await h.store.abort(firstId);
+  h.tick(); await reach(h.store, firstId, 'aborted', h.notes);
   offset = 6000;
   h.tick(); await reach(h.store, nextId, 'submitted', h.notes);
   h.handlers.get('agent_start')({});

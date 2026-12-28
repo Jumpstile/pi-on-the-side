@@ -95,10 +95,12 @@ test('bounded continuation and terminal observation never assert task success', 
   assert.equal(row.state, 'completed'); assert.equal(row.taskSuccess, 'unverified'); assert.equal(s.sent.length, 2);
   await s.supervisor.tick(); assert.equal(s.sent.length, 2);
 });
-test('API acceptance followed by exception is failed and never resent', async t => {
+test('a send that fails after OMP took the task is not reported failed, is never resent, and completes on its own end', async t => {
   let calls = 0; const s = await setup(t, { send: async () => { calls++; throw new Error('accepted then disconnected'); } });
   const p = value(); await s.store.enqueue(p); await s.supervisor.tick(); await s.supervisor.tick();
-  assert.equal((await s.store.receipt(p.id)).state, 'failed'); assert.equal(calls, 1);
+  let row = await s.store.receipt(p.id); assert.deepEqual([row.state, row.reason], ['submitted', 'delivery_unconfirmed']);
+  await startRun(s, 1); await endStep(s, p, 1, false);
+  row = await s.store.receipt(p.id); assert.equal(row.state, 'completed'); assert.equal(calls, 1);
 });
 // Regression: a concurrent receipt reader (status poll) holding the reserved
 // receipt open made the Windows `submitting` rename fail EPERM before fence/send,
@@ -651,11 +653,14 @@ test('post-publication cleanup failure returns committed success, without duplic
   assert.deepEqual(JSON.parse(await fs.readFile(file)), { committed: true });
   await assert.rejects(writeJson(file, { duplicate: true }, true), e => e.code === 'EEXIST');
 });
-test('hanging API invocation times out as failed and is never repeated', async t => {
-  let calls = 0;
+test('a send that never returns stays unconfirmed, is never repeated, and ends at its time limit', async t => {
+  let calls = 0, time = now;
   const s = await setup(t, { send: () => { calls++; return new Promise(() => {}); } });
+  s.store.now = () => time;
   const p = value(); await s.store.enqueue(p); await s.supervisor.tick(); await s.supervisor.tick();
-  assert.equal(calls, 1); const row = await s.store.receipt(p.id); assert.equal(row.state, 'failed'); assert.equal(row.reason, 'submission_exception');
+  let row = await s.store.receipt(p.id); assert.deepEqual([row.state, row.reason], ['submitted', 'delivery_unconfirmed']);
+  time = now + 60000; await s.supervisor.tick();
+  row = await s.store.receipt(p.id); assert.equal(row.state, 'expired'); assert.equal(calls, 1);
 });
 // Regression: some OMP versions keep the send call open until the run ends. START and END
 // arrive while it is open (even if OMP already reads idle again); the plan must finish as
