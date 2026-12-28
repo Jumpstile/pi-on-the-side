@@ -22,7 +22,7 @@ The setting lives in `<install folder>\lane-starter\credit.json`, next to `setti
 
 ## What `pots credit setup` asks
 
-It needs a normal PowerShell window where you can type. It asks one plain question at a time. Answer `y`, `n`, or press Enter for the default shown in capital letters.
+It needs a normal PowerShell window where you can type. It asks one plain question at a time. Answer `y`, `n`, or press Enter for the default (the capital letter, or the value in parentheses).
 
 1. **Do you have an Anthropic API credit?** Answer `n` (or press Enter) and it stops with nothing changed. If the setting was already on, it offers to turn it off instead.
 2. **The key.** If a key is already saved it asks whether to keep it. Otherwise you paste the key; you will not see it as you type. It goes straight into the Windows credential store.

@@ -25,7 +25,7 @@ After the install, `pots` is a real command, like `omp`:
 - `pots doctor` - checks in plain words that an assistant is woken when a lane finishes, and times a test. It also says when OMP's advisor list stops your advisor choice from working (`pots doctor --fix-advisor` shows the fix). Anything that is not working is named, with the next step.
 - `pots status` - the version, where it is installed, how many sessions are connected, which assistants are set up and whether wake-ups work (`pots status --details` says more).
 - `pots lane new <name> --task <file>` - starts a new lane on a task, in its own folder, with your models and lane rules. See [Starting a lane](lane-starter.md).
-- `pots lane list` - shows every lane as running or finished, and the lanes you can bring back.
+- `pots lane list` - shows what every lane is doing, such as running, stopped less than 2 hours ago or finished, and the lanes you can bring back.
 - `pots lane close <name>` - takes a lane that is not running off the list. `pots lane close --finished` takes every finished lane off at once (one lane always stays).
 - `pots lane restore <name>` - continues a lane that a restart or crash stopped, or puts a closed lane back and continues it.
 - `pots lane auto-close on [minutes]` - optional, off unless you turn it on: closes a finished lane after 60 minutes with nothing left to do (you can set 15 or more); `off` turns it off. See [Operations](operations.md#closing-finished-lanes-by-itself).
@@ -49,6 +49,6 @@ Type `pots` alone to see this list.
 
 ## Details
 
-- Windows has the tested path. The installer only changes files it made itself.
+- Windows has the tested path. The installer changes only files it made itself and, in your assistant apps' settings files, only its own entry.
 - The one program path never changes between versions: `<install folder>\runtime\current\bridge.mjs`. The `pots` command is a one-line `pots.cmd` in the WindowsApps folder that runs it.
 - More help: [troubleshooting](windows-setup.md#troubleshooting). To start a lane on a task: [Starting a lane](lane-starter.md).

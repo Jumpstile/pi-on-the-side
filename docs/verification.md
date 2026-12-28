@@ -4,13 +4,13 @@ What was checked for this version and what was not. Older run records were remov
 
 ## Checked by the automated tests (disposable folders and fake scheduled tasks; no real install, registry, GitHub or network)
 
-- A full run on Windows on 2026-12-27 (Node 26.15.1), on the final program code of this version, of every file in `test/` (62 test files, one process per file): 1411 tests, 1411 passed, 0 failed, 0 skipped, in throwaway profile folders that held no `.omp`, `.claude` or `.codex` afterwards. `npm run check` passed. The run inherited the `PSModulePath` PowerShell 7 hands down, left in place.
-- For the unreleased fixes (a process number Windows has reused is not taken for a running lane, an idle lane that no bridge runs is said to be not running, and only one command takes over a left-over lock), a full run on Windows finished on 2026-12-28 (Node 26.15.1), on the final program and test code, of every file in `test/` (62 test files, one process per file): 1432 tests, 1432 passed, 0 failed, 0 skipped. `npm run check` passed, and the throwaway profile held no `.omp`, `.claude` or `.codex` afterwards. This run also inherited PowerShell 7's `PSModulePath`.
+- A full run on Windows on 2026-12-27 (Node 26.15.1), on the final program code of 1.0.27, of every file in `test/` (62 test files, one process per file): 1411 tests, 1411 passed, 0 failed, 0 skipped, in throwaway profile folders that held no `.omp`, `.claude` or `.codex` afterwards. `npm run check` passed. The run inherited the `PSModulePath` PowerShell 7 hands down, left in place.
+- For 1.0.28, a full run on Windows finished on 2026-12-28 (Node 26.15.1) of every file in `test/` (62 test files, one process per file): 1432 tests, 1432 passed, 0 failed, 0 skipped. `npm run check` passed, and the throwaway profile held no `.omp`, `.claude` or `.codex` afterwards. This run also inherited PowerShell 7's `PSModulePath`. **It is not a run of the final code:** it was made before the last fix (a task that waits for a second background job) and the version change. For that fix only the two test files it concerns were run again: `native-lineage` 125 of 125 and `bridge-adapter` 189 of 189 passed.
 - The install and upgrade path, the `pots` commands, uninstall (keeping or removing your settings, ownership checks, locks, scheduled task), the Claude Code, Claude Desktop and Codex registrations, the lane watcher, the wake-up watchdog (quota, dedupe, event list, lock takeover), the self-test, the MCP adapter and the update bundle.
 
-## Checked once on a real Windows PC (throwaway scheduled tasks, removed afterwards)
+## Checked once on a real Windows PC (throwaway scheduled tasks, removed afterward)
 
-- The lock a real lane had left behind, whose process number Windows had since given to an unrelated program (a copy from the incident report, with its original write time): 1.0.27 took the lane for running, and the unreleased fix takes the lock for left over and the lane for not running (2026-12-27).
+- The lock a real lane had left behind, whose process number Windows had since given to an unrelated program (a copy from the incident report, with its original write time): 1.0.27 took the lane for running, and 1.0.28 takes the lock for left over and the lane for not running (2026-12-27).
 - `schtasks /Create /XML` accepts the task XML the installer generates, and the task can be queried, started and deleted.
 - `schtasks /End` and `/Delete` do not stop the node program the task started through `wscript`. That is why uninstall and a restart first write the pause marker and wait for the watchdog to exit by itself; they never rely on stopping the task.
 - A detached command-line program started with a hidden window still receives its prompt on standard input.
@@ -55,7 +55,7 @@ Throwaway profiles on a real PC: real OMP 19.8.14 and the real Windows process l
 
 ## Not checked
 
-- The two unreleased fixes on a real install: `pots lane list`, `pots lane state` and `pots lane restore` of a lane an OMP really left behind.
+- The 1.0.28 fixes on a real install: `pots lane list`, `pots lane state` and `pots lane restore` of a lane an OMP really left behind, two commands taking over one left-over lock, and a real OMP waiting for a second background job in one task.
 - This version with a real model or account.
 - An install, upgrade, rollback or uninstall of this version on a real PC, and the new words for a lane waiting on an unfinished step on a real lane (automated tests only).
 - Closing finished lanes with a real assistant app, and after a lane has worked for hours.

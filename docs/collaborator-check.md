@@ -18,7 +18,7 @@ Use the **v1.0.28 release** once it is published. Confirm its tag commit and the
 3. With the owner's approval, dispatch one harmless bounded task in that
    disposable project, such as reporting its working directory without changing
    files. Record the returned plan ID and receipt. Observe OMP's actual output;
-   `ended` means the agent ended, not that the requested task succeeded.
+   `completed` means the planned step ended, not that the requested task succeeded.
 4. Ask for that exact plan's receipt/status. Disconnect only the assistant and
    reconnect to the same named session. Verify preserved state and no second OMP
    process. The local queue may continue through a temporary assistant-connection

@@ -249,7 +249,7 @@ A check that does not work never stops the lane, and it never charges a lane to 
 | `<name>` | none (required) | The lane's name: starts with a lowercase letter, then lowercase letters, digits and hyphens, at most 32 characters. Must not be on your lane list or be a closed lane you can still restore. | `docs-fix` |
 | `--task <file>` | none (required) | The task, a plain text file of 1 byte to 64 KB. It is copied at the start, so changing the original later changes nothing. A task file inside a folder named `ROMS` is refused before it is opened. | `--task <task file>` |
 | `--folder <lanes folder>` | the `lanesFolder` setting | The folder for this project's lane folders. When the setting is empty, the folder you give is saved as the setting and the output says so. | `--folder <lanes folder>` |
-| `--source <folder>` | none (the lane's folder starts empty) | Copies that folder into the lane's folder first, without `.git`, links or junctions. At most 50,000 files or 20 GB. A folder named `ROMS` anywhere inside it stops the copy. | `--source <source folder>` |
+| `--source <folder>` | none (the lane's folder starts empty) | Copies that folder into the lane's folder first, without `.git`, links or junctions. At most 50,000 files and folders, or 20 GB. A folder named `ROMS` anywhere inside it stops the copy. | `--source <source folder>` |
 | `--writer <model>` | the `writer` setting, else OMP's `default` model | The writer model, as `omp models` lists it. | `--writer test/writer-b` |
 | `--advisor <model>` | the `advisor` setting, else OMP's `advisor` model | The advisor model. | `--advisor test/advisor-b` |
 | `--no-advisor` | off (the advisor is on) | Starts the lane with the advisor off. Cannot be used with `--advisor`. | `--no-advisor` |
@@ -400,7 +400,7 @@ If OMP did save a session but it was not used, the message starts with `The lane
 ### The folder <source> is too big to copy for a lane
 
 - **What you see:** `The folder <source folder> is too big to copy for a lane (more than 50,000 files or 20 GB). No lane was started. Left behind: the private staging folder <folder> (Pi on the Side made it for the copy; it is safe for you to look at and delete yourself). Pi on the Side did not remove it. To start again, use another lane name.`
-- **Why:** a lane's starting copy is limited to 50,000 files or 20 GB.
+- **Why:** a lane's starting copy is limited to 50,000 files and folders, or 20 GB.
 - **What to do:** copy a smaller folder, or start without `--source` and let the task say where the project is.
 
 ### This was run from inside an OMP lane

@@ -49,12 +49,13 @@ The parts of the line:
 | Part of the line | Meaning | Example |
 | --- | --- | --- |
 | `idle`, `busy`, `not running`, ... | The lane's state; `not running` when no OMP bridge runs the lane | `idle` |
-| `OMP is waiting on ...` | Only for an idle lane: OMP is waiting on a background command or helper that is still running, and since when | `OMP is waiting on a background command that is still running (started 8:04 pm)` |
+| `OMP is waiting on ...` | Only for an idle lane, or one whose turn has ended: OMP is waiting on a background command, helper or job that is still running, and since when | `OMP is waiting on a background command that is still running (started 8:04 pm)` |
 | `model ...` | The lane's own model, or `unknown` | `model unknown` |
 | `last plan ...` | Result of the last task, or `none` | `last plan completed` |
 | `restored at ...` | The lane was restored, whether or not a task was running (`, working again` is added when OMP itself says it is working) | `restored at 7:58 pm` |
 | `queued tasks were held ...` | Only after the bridge freed queued tasks by itself that an OMP turn it could not match had held, and when | `queued tasks were held after a turn the bridge could not match; it freed them itself at 7:09 am` |
 | `last event ...` | Time of the last change, or `none` | `last event none` |
+| `turn running ...` or `turn ended: ...` | Only for a busy lane: whether a turn is running or has ended, and what it waits on | `turn running, waiting on tool bash` |
 | `advisor ...` | The advisor, in the words below | `advisor test/advisor-a` |
 
 The advisor words, exactly:
@@ -72,7 +73,7 @@ The advisor words, exactly:
 | `(the list may be incomplete)` | A record of the advisor is longer than 16 MB and could not be read in full, or one record could not be read. More models may have answered than are named. With `advisor off was chosen`, the same words stand inside its brackets. |
 | `advisor "<name>"` | Only the advisor's display name is known, taken from its note, because no model could be read from the advisor's own records. |
 | `, waiting for its notes` | The lane finished less than 3 minutes ago and no note came after it yet. |
-| `, no note after the finish` | The lane finished more than 3 minutes ago and no note came. |
+| `, no note after the finish` | The lane finished more than 3 minutes ago and the advisor has written no note. |
 | `, 1 note(s) not answered yet` | The lane finished and the advisor added notes after it. ` - follow-ups used 1 of 2` is added once a follow-up was sent. |
 | `, all notes answered` | The lane finished and no note is waiting. |
 
