@@ -214,7 +214,7 @@ const OPERATIONS = {
       catch { plans.push({ id, state: 'unreadable', problem: 'This plan or its receipt file could not be read. The other plans are shown normally.', taskSuccess: 'unverified', automaticReplay: false }); }
     }
     return { supervisorLock: !await exists(lockFile) ? 'absent' : await isStaleLock(lockFile) ? 'left over' : 'present', plans,
-      note: 'A lock does not prove OMP is running; one said to be left over is held by no running bridge. Receipts are observations; taskSuccess is always unverified. A failed plan with resumed: true was running when its lane was restored: OMP went on with the same work, but the plan is not replayed. A failed plan with continued: true ended a turn in which OMP said it would go on by itself; the bridge could not match what followed, so it cannot confirm the result. Check the lane\'s files before running it again.' };
+      note: 'A lock does not prove OMP is running; one said to be left over is held by no running bridge. Receipts are observations; taskSuccess is always unverified. A failed plan with resumed: true was unfinished when its lane was restored: whether OMP went on with it is not confirmed, and the plan is not replayed. A submitted plan with reason delivery_unconfirmed may or may not have reached OMP, so check the lane before sending it again. A failed plan with continued: true ended a turn in which OMP said it would go on by itself; the bridge could not match what followed, so it cannot confirm the result. Check the lane\'s files before running it again.' };
   },
   async bridge_enqueue({ store }, { id, prompt }, now) {
     const value = single(id, store.config.sessionId, prompt, now() + QUEUE_LIMIT_MS);

@@ -797,7 +797,7 @@ export function createBridge(detect: () => Promise<string | null>, testHooks?: {
       try { return exactTarget() && ctx.isIdle() && !ctx.hasPendingMessages(); } catch { return false; }
     };
     const next = new Supervisor(new Store(settings), {
-      // Started by `pots lane restore`: a plan that was in flight is marked failed (never replayed) with a note that OMP went on with its work.
+      // Started by `pots lane restore`: an unfinished plan is marked failed (never replayed) and flagged `resumed`; whether OMP went on with it is not known.
       restored: process.env.OMP_BRIDGE_RESTORED === '1',
       isIdle: nativeIdle,
       // Same gate, sampled synchronously before the durable reservation.

@@ -379,7 +379,7 @@ test('pots lane state says when a lane was restored while a task was running: re
   const line = async () => (await w.run(['lane', 'state', 'alpha'])).out;
   await stamp(Date.now() - 300000);
   await runningLane(w, [turnEnd(Date.now() - 60000)]);
-  assert.match(await line(), new RegExp(`^alpha: idle; model unknown; last plan failed \\(OMP was restored while the task was running and went on with the same work; the plan itself is not replayed\\); restored at ${CLOCK}; last event \\S+$`));
+  assert.match(await line(), new RegExp(`^alpha: idle; model unknown; last plan failed \\(OMP was restored before the task finished; whether it went on with it is not confirmed, and the plan is not replayed, so check the lane before sending it again\\); restored at ${CLOCK}; last event \\S+$`));
   await runningLane(w, [turnEnd(Date.now() - 60000)], { event: 'busy', snapshot: { idle: false } });
   assert.match(await line(), new RegExp(`^alpha: busy; model unknown; last plan busy; restored at ${CLOCK}, working again; last event \\S+; turn running`));
   // "turn running" is also what a lane without proof reads (nothing in the snapshot says OMP works): then only "restored at" is said.

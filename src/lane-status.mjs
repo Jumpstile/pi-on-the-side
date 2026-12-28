@@ -351,9 +351,10 @@ export async function startLaneTask({ store, model, enqueue, env, tries = 6, ret
 }
 
 // Plain words for why a plan did not complete. Only the reasons a person meets after closing or restarting a lane are spelled out; any other reason is shown as its own words.
-const PLAN_REASONS = { supervisor_shutdown: 'the lane was closed before OMP reported the task finished', restart: 'OMP was closed or restarted while the task was running',
+const PLAN_REASONS = { supervisor_shutdown: 'the lane was closed before OMP reported the task finished', restart: 'OMP was closed or restarted before the task finished',
   end_not_matched_to_message: "OMP's end of turn could not be matched to the task" };
-const RESUMED_WORDS = 'OMP was restored while the task was running and went on with the same work; the plan itself is not replayed';
+// A restore marks every unfinished task, also one saved but never sent, so it cannot say OMP went on with it.
+const RESUMED_WORDS = 'OMP was restored before the task finished; whether it went on with it is not confirmed, and the plan is not replayed, so check the lane before sending it again';
 const CONTINUED_WORDS = "OMP said it would go on by itself after its turn, and the bridge could not match what followed, so it cannot confirm the result; check the lane's files before running it again";
 // A receipt for an end that could not be matched after OMP's last matched turn end said it would go on by itself (control.mjs sets `continued`).
 const continuedEnd = row => row?.reason === 'end_not_matched_to_message' && row.continued === true;

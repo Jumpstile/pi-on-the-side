@@ -222,7 +222,7 @@ test('a receipt an older version wrote as unknown is shown as failed with the ne
   assert.deepEqual([lane.lastPlanState, lane.needsAttention], ['failed', true]);
 });
 
-test('a plan that was running when its lane was restored shows resumed, with words that say OMP went on and the plan is not replayed; any other extra field is still refused', async t => {
+test('a plan that was unfinished when its lane was restored shows resumed, with words that do not claim OMP went on with it; any other extra field is still refused', async t => {
   const f = await fixture(t);
   await f.ready();
   const store = new Store(await readJson(path.join(f.state, 'config.json')), () => NOW);
@@ -234,7 +234,7 @@ test('a plan that was running when its lane was restored shows resumed, with wor
   const receipt = ok(await f.call('bridge_receipt', { id: PLAN }));
   assert.deepEqual([receipt.state, receipt.reason, receipt.resumed, receipt.automaticReplay], ['failed', 'restart', true, false]);
   assert.match(ok(await f.call('bridge_status')).note, /resumed: true.*not replayed/);
-  assert.match(ok(await f.call('bridge_lanes_status')).lanes[0].lastPlanReason, /restored.*went on with the same work.*not replayed/);
+  assert.match(ok(await f.call('bridge_lanes_status')).lanes[0].lastPlanReason, /restored before the task finished; whether it went on with it is not confirmed.*not replayed/);
   await fs.writeFile(file, receiptWith({}));
   assert.equal(ok(await f.call('bridge_receipt', { id: PLAN })).resumed, undefined, 'an ordinary restart carries no resumed note');
   assert.doesNotMatch(ok(await f.call('bridge_lanes_status')).lanes[0].lastPlanReason, /went on with the same work/);
@@ -933,7 +933,7 @@ test('bridge_lane_state answers for the named lanes only: state, model, last pla
   await laneRows(f, [{ event: 'plan_done', planId: PLAN, state: 'failed', reason: 'restart' }, { event: 'idle' }]);
   const { lanes } = ok(await f.call('bridge_lane_state', { lanes: ['default', 'nolane'] }));
   assert.deepEqual(lanes, [
-    { lane: 'default', state: 'not running', model: null, lastPlan: 'failed (OMP was closed or restarted while the task was running)', lastEvent: new Date(NOW - 999).toISOString() },
+    { lane: 'default', state: 'not running', model: null, lastPlan: 'failed (OMP was closed or restarted before the task finished)', lastEvent: new Date(NOW - 999).toISOString() },
     { lane: 'nolane', state: 'not on the lane list' }]);
   // No lock: every tool says the same. A lock left by a program that has ended is said to be left over, not held.
   assert.equal(ok(await f.call('bridge_lanes_status')).lanes[0].status, 'not_running');
