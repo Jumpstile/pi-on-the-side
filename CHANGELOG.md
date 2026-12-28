@@ -1,10 +1,12 @@
 # Changelog
 
-## Unreleased
+## 1.0.28
 
-- Fixed: a lane whose OMP is gone is no longer shown as running, and `pots lane restore` no longer refuses it as locked, just because Windows has since given its process number to another program. Pi on the Side now also checks when the program with that number started; when Windows cannot say, it treats the lane as running, as before. The same check covers Pi on the Side's other lock files, a lane's waiting question and the watcher's `GONE` line, and a lock that cannot be read for a moment is no longer treated as left over.
-- Fixed: `pots lane state` and your assistant's lane tools no longer call a lane idle when no OMP bridge runs it, for example after its window was closed or OMP crashed. They say it is not running, as `pots lane list` does, `pots lane state` says how to bring it back, and `bridge_status` calls its left-behind lock `left over`.
-- Fixed: two commands that found the same left-over lock at the same moment could both take it over, so two updates or setups could run at once, a second `pots lane restore` could remove the running lane's new lock, and a watcher line could be shown twice. Only one of them takes it over now.
+- Fixed: a task could be recorded as failed while OMP was still working on it, when OMP stopped to wait for a background job a second time in that task.
+- Fixed: a lane whose OMP was gone could still be shown as running, and `pots lane restore` refused it as locked, because Windows had since given OMP's process number to another program. Pi on the Side now also checks when that program started. When Windows cannot say, it treats the lane as running, as before. This also covers its other lock files, a lane's waiting question and the watcher's `GONE` line.
+- Fixed: `pots lane state` and your assistant's lane tools no longer call a lane idle after its window was closed or OMP crashed. They say it is not running, as `pots lane list` does, `pots lane state` says how to bring it back, and `bridge_status` calls its old lock `left over`.
+- Fixed: two commands that found the same left-over lock at the same moment could both take it over. Two updates or setups could then run at once, a second `pots lane restore` could remove the running lane's new lock, and the watcher could show a line twice. Only one of them takes it over now.
+- Fixed: a lock that Pi on the Side cannot read for a moment is no longer treated as left over.
 
 ## 1.0.27
 
