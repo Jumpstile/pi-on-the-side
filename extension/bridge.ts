@@ -1491,7 +1491,7 @@ export function createBridge(detect: () => Promise<string | null>, testHooks?: {
       if (token && elision && typeof nativeKey === 'string') compactionEndClaims.set(nativeKey, claim);
       // Callback-time classification, not Supervisor FIFO progress, authorizes
       // the next native preparation hook for this same submitted user.
-      if (token && willContinue === true) observeAdmission('phase_continuation', {token});
+      if (token && willContinue === true) observeAdmission('phase_continuation', {token, awaitsJob: 'awaitingAsyncWork' in event && event.awaitingAsyncWork === true});
       const successor = token && willContinue === true ? stagedStart : undefined;
       resetRunState();
       const lineage = token === undefined ? 'unavailable'

@@ -900,13 +900,15 @@ export function observeNativeAdmission(capture, phase, event, ownedPhaseToken) {
   try {
     guard(capture);
     if (phase === 'phase_continuation') {
-      // OMP resumes on a background job's result without a prompt, so the earlier paused END can still be unclaimed: the newer one takes its place.
-      if (!event.token || event.token.valid === false || capture.continuationToken?.valid === false) fail('native_continuation_conflict');
+      // A pause for a background job is resumed by the job's result, which sends no prompt, so it can still be unclaimed at the next pause:
+      // the newer one takes its place. Any other unclaimed pause is still a conflict.
+      const unclaimed = capture.continuationToken;
+      if (!event.token || event.token.valid === false || unclaimed && (!capture.awaitsJob || unclaimed.valid === false)) fail('native_continuation_conflict');
       validateNative(capture, true);
       if (capture.pendingPreparation) {
         if (capture.pendingPreparation !== event.token) fail('native_continuation_conflict');
         capture.pendingPreparation = undefined;
-      } else capture.continuationToken = event.token;
+      } else { capture.continuationToken = event.token; capture.awaitsJob = event.awaitsJob === true; }
     } else if (phase === 'input') {
       if (capture.promptCount !== 0 || capture.userStartCount !== 0 || capture.userEndCount !== 0 || capture.producedProof ||
           ++capture.inputCount !== 1 || event.source !== 'extension' || event.images?.length || textHash(event.text) !== capture.textHash) fail('native_event_order');
