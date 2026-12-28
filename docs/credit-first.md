@@ -30,7 +30,7 @@ It needs a normal PowerShell window where you can type. It asks one plain questi
 4. **The `api` profile.** Lanes that use the credit run in an OMP profile named `api` that has no saved login. A saved login in that profile could be used instead of your key, and then the credit would never be used. Your normal profile is not touched. Setup checks that `api` holds no login and tells you how to fix it if it does.
 5. **Turn it on?** The last question. The state is printed at the end.
 
-If any step fails, the message says what went wrong and what to do next, and credit-first is not turned on (if it was already on, it stays on, and the message says so).
+If any step fails, the message says what went wrong and what to do next, and credit-first is not turned on (if it was already on, it stays on).
 
 ## The Windows credential store
 

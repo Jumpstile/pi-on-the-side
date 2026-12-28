@@ -69,6 +69,8 @@ Running OMP sessions load `versions/<version>/extension/bridge.ts` and keep thos
 
 **Source checkout.** `update check` works here. `apply` and `rollback` refuse with `running from a source checkout; apply and rollback need the managed launcher (nothing changed)`: a checkout, dirty or not, is never written. Update it with git and review the diff as before.
 
+`update apply` and `update migrate` run no start check on the new version; `pots upgrade` and a managed start do.
+
 **`update install <new-folder>`** (advanced) creates a separate managed install in a folder that must not exist, outside the checkout and any state folder. It creates nothing unless the release downloads and verifies.
 
 Managed `start` checks for updates when you run it; there is no daemon, timer, service or scheduled task:
@@ -93,7 +95,7 @@ A confirmed `update apply`, `update rollback` or `update migrate`:
 
 Nothing here looks at open OMP sessions, locks held by a running bridge or queued plans. This does not make two OMP copies on one saved session safe; that rule belongs to `start`.
 
-A `pots install` or `pots upgrade` that fails after it started undoes what it added: new lane folders and list entries, new launchers, the version folder it staged, its Installed apps entry and its backup copies. A first install removes the folder it made. After a successful install, lane folders under `sessions\` that nothing names and that were never used, and version folders that were never switched to, are removed.
+A `pots install` that fails after it started undoes what it added: new lane folders and list entries, new launchers, the version folder it staged, its Installed apps entry and its backup copies. If `pots upgrade` has already switched the version and finishing setup fails, the new version stays active and it tells you to run `pots install`. A first install removes the folder it made. After a successful install, lane folders under `sessions\` that nothing names and that were never used, and version folders that were never switched to, are removed.
 
 A lane that is running keeps the program files it started with. A lane started with an earlier version keeps its code, including automatic recovery, until you close and restore it. For a lane started with 1.0.26 or later, its lane watcher takes up a newer installed version within about a minute; the OMP extension and the rest of the launcher change when the lane is next started.
 
@@ -138,7 +140,7 @@ Copies of what was replaced are kept in `<install folder>\backups\<timestamp>\`:
 
 Other rules:
 
-- Running the same version again changes no program file and makes no backup. Your other choices of that run (for example `--no-coordinator-wakeups`) are still applied.
+- Running the same version again changes no program file. A backup is made only when Setup has to rewrite one of its own files or assistant entries, for example after you change a choice. Your other choices of that run (for example `--no-coordinator-wakeups`) are still applied.
 - The same version number with different files is refused with a plain message (a copy that was never switched to is replaced instead); a rebuild always gets a new version number, so `pots upgrade` can move an earlier test build to it.
 - Running `pots install` again keeps your earlier choices (coordinator clients, wake-ups, the resume watchdog). To change the wake-up choice, add `--no-coordinator-wakeups` (off) or `--coordinator-wakeups` (on again); both together are refused.
 - Every connected assistant can send or cancel work. If a later run uses `--clients` to pick a different assistant, the install's credential path (which only lets an adapter connect sessions saved later) moves with the directing assistant. Setup changes the earlier registration only if it is exactly what Setup wrote; otherwise it is kept as it is and listed in the summary with the one setting to remove.
@@ -152,8 +154,8 @@ If you still use the Claude Desktop extension, turn it off once in Claude under 
 
 ### Older copies are left alone
 
-Setup installs a fixed set of program files and replaces them on each upgrade. After a run has installed the new version, passed its start check and connected the assistants to it, Setup only removes the copies of earlier runs from its own `backups` folder, and only those it can prove it wrote itself (checked byte for byte again right before each delete).
+Setup installs a fixed set of program files and replaces them on each upgrade. After a run has installed the new version, passed its start check and connected the assistants to it, Setup removes only what it can prove it wrote itself (the backup copies of earlier runs, and unused lane and version folders that an install which did not finish left behind) (checked byte for byte again right before each delete).
 
-- **Not touched:** older version folders stay (the previous version is the rollback target), and so do the `runtime\managed-<id>` folders and any older setup folder, runtime, launcher script, start-up entry or Installed apps entry from another layout. Setup never deletes anything it did not install. Remove such leftovers yourself; Setup lists a folder it found but did not make.
+- **Not touched:** older version folders stay (the previous version is the rollback target), and so do the `runtime\managed-<id>` folders and any older setup folder, runtime or launcher script from another layout. Two things are removed: an unchanged Startup file from an older wake-up setup (the scheduled task replaces it), and Pi on the Side's Installed apps entries whose install folder no longer exists. Setup never deletes anything it did not install. Remove such leftovers yourself; Setup lists a folder it found but did not make.
 - **Assistants:** a registration that points into an older setup folder is somebody else's to Setup: it is listed with the one step that fixes it, never replaced silently.
 - **Uninstall** removes the recorded install only and reports what it left.

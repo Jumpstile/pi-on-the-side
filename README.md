@@ -92,9 +92,9 @@ See [Start here](docs/release-quickstart.md), [Starting a lane](docs/lane-starte
 
 - **The first `pots install` connects every saved session it finds**, newest first, at most 64 at once. A later install or upgrade keeps your lane list as it is and adds no old or closed session. Sessions in temporary folders (Temp) or package caches (such as `npm-cache`) are not counted as projects. If more are saved than fit, `pots install --details` says how many were left out, and `pots status` says that 64 is the limit. Connecting one more session by name (for example `setup-auto --session`) when 64 are listed takes unused or finished lanes off the list by itself; see [when the lane list is full](docs/operations.md#when-the-lane-list-is-full).
 - **Later sessions connect themselves.** The assistant adapter looks for sessions started since the last install at most every 30 seconds and connects them, but only when it holds the controller credential and runs from the full install (the small Claude Desktop extension package has no installer code and never does this; a new lane is added there with `pots lane new`). An adapter without the install's credential never connects anything by itself, but it can still send work.
-- **Each project stays separate.** It has its own queue, plans, receipts and controller record under `sessions\<id>`, and its own launcher folder under `launchers\<name>` with `Start-OMP.ps1`. Changes you make to a `Start-OMP.ps1` are not kept: when its folder is complete, the next `pots install` puts Setup's version back, saves your copy in `backups` and names that folder in its result. That copy lasts only until the next successful install or upgrade, so save it somewhere else if you want to keep it. A lone edited script is never touched, and the install stops and names it.
+- **Each project stays separate.** It has its own queue, plans, receipts and controller record under `sessions\<id>`, and its own launcher folder under `launchers\<name>` with `Start-OMP.ps1`. Changes you make to a `Start-OMP.ps1` are not kept: when its folder is complete, the next `pots install` puts Setup's version back, saves your copy in `backups` and names that folder in its result. That copy lasts only until the next successful install or upgrade, so save it somewhere else if you want to keep it. A lone edited script is never touched: Setup skips that project and says why (`pots install --details`), and stops only when no project can be connected.
 - **One fixed program path:** `<install folder>\runtime\current\bridge.mjs` runs the current version, whatever it is. Scripts may call it forever.
-- **Nothing you own is replaced.** `pots install` never overwrites or deletes a file it did not make.
+- **Nothing you own is replaced.** In your assistant apps' settings files, `pots install` changes only its own entry; it never replaces or deletes any other file it did not make.
 
 ## Upgrading
 
@@ -114,13 +114,13 @@ The upgrade is never refused because OMP is open. A running session keeps the fi
 ### Requirements
 
 - Windows (the tested platform), Node.js 22+, no npm dependencies.
-- OMP must be reachable as a real `omp.exe` in an absolute `PATH` entry during setup (relative entries and `.cmd`/`.ps1` shims are ignored); a repeat `pots install` also accepts the OMP the install already uses, so an OMP the install already recorded works without PATH. Setup and Start check the executable's version response and required capabilities. If OMP is not on `PATH`, prepend its folder for the current PowerShell window only, for example `$env:Path = "C:\path\to\omp-folder;$env:Path"`; no persistent PATH change is needed.
+- OMP must be reachable as a real `omp.exe` in an absolute `PATH` entry during setup (relative entries and `.cmd`/`.ps1` shims are ignored); a repeat `pots install` also accepts the OMP the install already uses, so an OMP the install already recorded works without PATH. Setup and Start check the executable's version response; the bridge checks the required capabilities when it loads inside OMP. If OMP is not on `PATH`, prepend its folder for the current PowerShell window only, for example `$env:Path = "C:\path\to\omp-folder;$env:Path"`; no persistent PATH change is needed.
 - A saved OMP session file (`.jsonl`) whose project folder you control. Log in to your provider through OMP's normal workflow; the bridge reports provider login and quota as **not verified**.
 - For automatic wake-ups: Claude Code or Codex (the command-line program) on your `PATH`, and Windows Task Scheduler (part of Windows). Without them everything else works, and `pots doctor` says plainly that wake-ups cannot run.
 
 ### What `pots install` writes
 
-`node bin/bridge.mjs setup-auto` is what `pots install` runs (`pots install` uses the defaults): it copies an allowlisted runtime, keeps a private credential file (only needed to go back to 1.0.16), on a first install connects your saved sessions (later runs keep the lane list), connects the assistants and sets up the wake-up watchdog. It uses owner-only permissions, never starts OMP. Repeating it replaces no key, binding or receipt; unsafe or ambiguous existing state refuses reuse. Options for the command line: `--session <saved-file>` (connect only that one), `--root`, `--name` (with `--session`), `--session-dir`, `--clients claude|chatgpt|both` (default both), `--no-coordinator-wakeups` (off) or `--coordinator-wakeups` (on again; not both, and the off flag cannot be combined with the resume options), and the wake-up options in [coordinator resume](docs/coordinator-resume.md).
+`node bin/bridge.mjs setup-auto` is what `pots install` runs (`pots install` uses the defaults): it copies an allowlisted runtime, keeps a private credential file (its path lets one assistant's adapter connect sessions saved later, and going back to 1.0.16 needs it), on a first install connects your saved sessions (later runs keep the lane list), connects the assistants and sets up the wake-up watchdog. It uses owner-only permissions, never starts OMP. Repeating it replaces no key, binding or receipt; unsafe or ambiguous existing state refuses reuse. Options for the command line: `--session <saved-file>` (connect only that one), `--root`, `--name` (with `--session`), `--session-dir`, `--clients claude|chatgpt|both` (default both), `--no-coordinator-wakeups` (off) or `--coordinator-wakeups` (on again; not both, and the off flag cannot be combined with the resume options), and the wake-up options in [coordinator resume](docs/coordinator-resume.md).
 
 The install folder holds `runtime\current` (launcher and `current.json` pointer, with `versions\<version>` folders), `credentials\controller.json`, `connections` (the list of connected sessions), `sessions\<id>` (one project's private state), `launchers\<name>`, `node` (Pi on the Side's own copy of Node.js) and `backups`.
 
@@ -156,7 +156,7 @@ Every mutation and receipt read must name its project: `connection:"<name>"`. St
 
 ### Manual setup (optional)
 
-Use Node 22+ and a recognizable OMP executable. `setup` binds one saved session and project; `start` checks the required runtime capabilities and exact session identity before launching. Use a new private state folder outside the project and checkout.
+Use Node 22+ and a recognizable OMP executable. `setup` binds one saved session and project; `start` checks OMP's version response and the exact session identity before launching; the bridge checks the required capabilities when it loads. Use a new private state folder outside the project and checkout.
 
 ```powershell
 node bin/bridge.mjs setup "C:\Private Sessions\example.jsonl" "C:\Private Bridge\example-state"
@@ -209,7 +209,7 @@ What the lists show: `pots status` and `bridge_lanes_status` read only the plans
 
 ### Assistant adapter
 
-A local stdio MCP adapter with eleven tools (`bridge_status`, `bridge_lanes_status`, `bridge_lane_state`, `bridge_lane_watch_lines`, `bridge_coordinator_heartbeat`, `bridge_enqueue`, `bridge_receipt`, `bridge_cancel`, `bridge_command`, `bridge_ask_read` and `bridge_ask_answer`) is configured by Setup for Claude Code and the ChatGPT desktop app / Codex, and can be packaged privately for Claude Desktop. See [desktop adapter](docs/desktop.md). Remote Desktop Commander is an optional remote-assistant tool only; this local bridge does not need it.
+A local stdio MCP adapter with eleven tools (`bridge_status`, `bridge_lanes_status`, `bridge_lane_state`, `bridge_lane_watch_lines`, `bridge_coordinator_heartbeat`, `bridge_enqueue`, `bridge_receipt`, `bridge_cancel`, `bridge_command`, `bridge_ask_read` and `bridge_ask_answer`) is configured by Setup for Claude Code, Claude Desktop and the ChatGPT desktop app / Codex; it can also be packaged as an `.mcpb` file for Claude Desktop's Extensions screen. See [desktop adapter](docs/desktop.md). Remote Desktop Commander is an optional remote-assistant tool only; this local bridge does not need it.
 
 ### Updates and removal
 

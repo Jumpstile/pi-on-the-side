@@ -1,6 +1,6 @@
 # Pi on the Side! - Start here
 
-Pi on the Side! lets your AI assistant (Claude or ChatGPT) send work to your Oh My Pi (OMP) sessions on this PC. One install connects your saved OMP sessions, at most 64 (newest first). Sessions saved in temporary or package-cache folders, lanes you took off the list and sessions it cannot read are left out, and the result says so.
+Pi on the Side! lets your AI assistant (Claude or ChatGPT) send work to your Oh My Pi (OMP) sessions on this PC. One install connects your saved OMP sessions, at most 64 (newest first). Sessions saved in temporary or package-cache folders, lanes you took off the list and sessions it cannot read are left out. The result counts the temporary-folder ones and those over the limit of 64.
 
 **What it is for:** an AI assistant on your PC (Claude or ChatGPT, Claude Code or Codex) plans and checks. OMP does the coding. Pi on the Side carries the messages between them. Without it, you copy each task into an OMP window, watch the windows, and carry results back. With it, the assistant sends each task to the right project's OMP session, is told when it finishes, and reads the result. You approve every task, and you check the real result yourself. It does not write code, needs OMP and an assistant you already use, and works on Windows only. For the reasons to use it and a worked example, see the [README](../README.md#why-use-pi-on-the-side).
 
@@ -21,7 +21,7 @@ It downloads the newest release, checks its checksum, installs it and sets up ev
 After the install, `pots` is a real command, like `omp`:
 
 - `pots install` - install again or repair. Only the first install connects your saved OMP sessions; later runs keep your lane list as it is.
-- `pots upgrade` - get the newest version, then finish its setup for you (connections, the wake-up watchdog and, when wake-ups are on, the self-test). An open lane stays on the version it started with. If the new version cannot start, the upgrade keeps the old one. If finishing setup fails after the switch, the new version stays active and `pots upgrade` tells you to run `pots install` again.
+- `pots upgrade` - get the newest version, then finish its setup for you (connections, the wake-up watchdog and, when wake-ups are on, the self-test). An open lane keeps its OMP extension and launcher until it is next started; only its lane watcher moves to the new version. If the new version cannot start, the upgrade keeps the old one. If finishing setup fails after the switch, the new version stays active and `pots upgrade` tells you to run `pots install` again.
 - `pots doctor` - checks in plain words that an assistant is woken when a lane finishes, and times a test. It also says when OMP's advisor list stops your advisor choice from working (`pots doctor --fix-advisor` shows the fix). Anything that is not working is named, with the next step.
 - `pots status` - the version, where it is installed, how many sessions are connected, which assistants are set up and whether wake-ups work (`pots status --details` says more).
 - `pots lane new <name> --task <file>` - starts a new lane on a task, in its own folder, with your models and lane rules. See [Starting a lane](lane-starter.md).
@@ -34,7 +34,7 @@ After the install, `pots` is a real command, like `omp`:
 - `pots --version` - the version.
 - `pots uninstall` - removes Pi on the Side and the `pots` command. Your projects and OMP sessions are not touched.
 
-Type `pots` alone to see this list.
+Type `pots` alone to see every command, including `pots lane send`, `pots lane state`, `pots lane retry` and `pots lane command`.
 
 ## Use it
 
@@ -50,5 +50,5 @@ Type `pots` alone to see this list.
 ## Details
 
 - Windows has the tested path. The installer changes only files it made itself and, in your assistant apps' settings files, only its own entry.
-- The one program path never changes between versions: `<install folder>\runtime\current\bridge.mjs`. The `pots` command is a one-line `pots.cmd` in the WindowsApps folder that runs it.
+- The one program path never changes between versions: `<install folder>\runtime\current\bridge.mjs`. The `pots` command is a small `pots.cmd` in the WindowsApps folder that runs it.
 - More help: [troubleshooting](windows-setup.md#troubleshooting). To start a lane on a task: [Starting a lane](lane-starter.md).

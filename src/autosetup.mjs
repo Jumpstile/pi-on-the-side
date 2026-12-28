@@ -92,7 +92,10 @@ const WATCH_TEXT_V4 = WATCH_TEXT_V3.replace('RESULT, GONE, ERROR and EXPIRED lin
   .replace('If it returns IDLE, RESULT, GONE or EXPIRED lines', 'If it returns IDLE, STOPPED, QUESTION, NOTRESPONDING, RESULT, GONE or EXPIRED lines')
   .replace('An ERROR line means the watcher could not read its files:', 'STOPPED, QUESTION and NOTRESPONDING lines are lanes that need a person: tell the user, and do not retry, requeue or close the lane yourself. A RECOVER line means the watcher is about to recover the lane by itself; an OWNERNEEDED line means it gave up, so tell the user. An ADVISOR line is about advisor notes or a change of advisor model; ADVISOR act=limit means notes were left unanswered, so read them before you call the lane done. An ERROR line means the watcher could not read its files or an automatic recovery did not work:');
 // The earlier wordings pointed to a command "shown by Setup" that Setup's screen never showed.
-const WATCH_TEXT = WATCH_TEXT_V4.replace('the exact watch-lines command shown by Setup', 'run `pots watch-lines "<Assistant folder>"` (`pots install --details` lists that folder)');
+// The delay is also stated as it is: about 15 seconds holds for a finished turn, not for every line.
+const WATCH_TEXT = WATCH_TEXT_V4.replace('the exact watch-lines command shown by Setup', 'run `pots watch-lines "<Assistant folder>"` (`pots install --details` lists that folder)')
+  .replace('lines on this PC within about 15 seconds.', 'lines on this PC. With the default settings a finished turn is logged within about 15 seconds; a lane that stopped answering is logged only after 5 minutes or more.')
+  .replace('plus about 15 seconds, plus your own run time.', 'plus about 15 seconds for a finished turn, plus your own run time.');
 const WATCH_CLIENT_TEXT = {
   'claude-skill.md': '\nSchedule the shortest repeating reminder your Claude client allows, with this prompt: "Pi on the Side check: call bridge_lane_watch_lines. No lines: say nothing and stop. Lines: follow the coordinator protocol."',
   'chatgpt-custom-instructions.txt': '\nChatGPT reaches this PC only through its local desktop connection. A ChatGPT scheduled task that runs in the cloud cannot call bridge_lane_watch_lines or reach this PC; use this reminder only in a session that has the local connection open, or use the opt-in CLI resume described in the Pi on the Side docs.',
@@ -540,7 +543,7 @@ async function finish({ root, runtime, sessions, skipped, scratch, notBound, dro
       source: 'bridge lane events (OMP log fallback only if they stay silent)', runsWith: 'the Pi on the Side launcher (no extra process)',
       coordinatorTool: 'bridge_lane_watch_lines',
       coordinatorCommand: `& ${quote(deps.nodeExecutable)} ${quote(runtime.launcher)} watch-lines ${quote(connectionsFolder)}`,
-      note: 'Zero network, zero model calls. A PC process cannot wake your assistant: its own scheduled reminder must run the coordinator command or tool. Worst case: reminder interval + about 15 seconds.' },
+      note: 'Zero network, zero model calls. A PC process cannot wake your assistant: its own scheduled reminder must run the coordinator command or tool. Worst case for a finished turn with default settings: reminder interval + about 15 seconds, plus your assistant\'s own run time.' },
     ownerOnlyPermissions: 'current Windows user only; verified during setup', started: false,
     note: 'To let your assistant work in a project, open that project with its Pi on the Side launcher (listed under sessions). No global OMP settings changed; provider availability is not verified.' };
 }

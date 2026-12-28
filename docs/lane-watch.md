@@ -7,7 +7,7 @@ The lane watcher tells a coordinating assistant, within seconds and without spen
 - wrote its **RESULT** files (a result file plus its hashes file), or
 - is **GONE** because its OMP process ended.
 
-It writes one short line per change to a small log on the PC. It never uses the network and never calls a model.
+It writes one short line per change to a small log on the PC. Watching and logging never use the network and never call a model. The automatic recovery and advisor follow-ups described below do send messages to a lane, and the lane then calls its model.
 
 ## What it cannot do
 
@@ -20,15 +20,15 @@ A process on your PC cannot wake an assistant that lives in a chat. The watcher 
 
 The reminder interval is set by the client, not by Pi on the Side. Use the shortest repeating interval your Claude client or ChatGPT client lets you schedule. A one-minute floor is common, but the actual minimum of each client and plan was not verified for this release, so check yours. At a one-minute reminder the worst case is therefore a little over one minute and fifteen seconds; at a five-minute reminder it is a little over five minutes. No setting in Pi on the Side can make a chat reminder faster.
 
-No push path into an open Claude or ChatGPT chat is used by the watcher: this release found no documented webhook, hook or notification that a local program may use to speak into an open conversation, and none is invented here (not checked against the vendors' current documentation; there was no network access). The only existing push is the [CLI resume](coordinator-resume.md) (on by default when Claude Code or Codex is found, off with `--no-coordinator-wakeups`), which starts a new visible Claude Code or Codex session. It reacts to the bridge's own attention events (a finished plan, a failed or malformed plan, a lane that went away, a stopped lane: a task was running and no bridge is running it any more because OMP closed or crashed, or its bridge stopped, or any other lane that needs a person), **not** to the watcher's RESULT lines; see [Open questions](#open-questions).
+No push path into an open Claude or ChatGPT chat is used by the watcher: this release found no documented webhook, hook or notification that a local program may use to speak into an open conversation, and none is invented here (not checked against the vendors' current documentation; there was no network access). The only existing push is the [CLI resume](coordinator-resume.md) (on by default when Claude Code or Codex is found, off with `--no-coordinator-wakeups`), which starts Claude Code or Codex in the background, with no visible window (a new session unless it is set to continue an existing one). It reacts to the bridge's own attention events (a finished plan, a failed or malformed plan, a lane that went away, a stopped lane: a task was running and no bridge is running it any more because OMP closed or crashed, or its bridge stopped, or any other lane that needs a person), **not** to the watcher's RESULT lines; see [Open questions](#open-questions).
 
 ## How it runs (no extra process)
 
-The watcher runs **inside the launcher window** that Setup creates (`bridge start`, the generated `Start-OMP.ps1`). It is one low-priority timer in that same process:
+The watcher runs **inside the launcher window** that Setup creates (`bridge start`, the generated `Start-OMP.ps1`). It is one timer in that same process:
 
 - after an upgrade, a running lane takes up the newer watcher within about a minute; if the newer one cannot start (for example, the lane's watcher settings were since turned off or cannot be read), the lane keeps the watcher it has. Lanes started with an earlier version than 1.0.26 keep their old watcher and old automatic recovery until you close and restore them;
 - it starts when the lane starts, before OMP is launched;
-- it stops when OMP exits, then writes the `GONE` and `STOP` lines;
+- it stops when OMP exits for good, then writes the `GONE` and `STOP` lines (when automatic recovery or a late task reopens OMP, the same watcher goes on);
 - it adds no console window, no Startup entry, no scheduled task and no second process (the separate wake-up watchdog that reads these lanes has its own scheduled task; see [coordinator resume](coordinator-resume.md));
 - its timer is marked so that it can never keep a process alive on its own.
 
@@ -39,7 +39,7 @@ A lane that was started some other way (plain `omp`, another launcher) has no wa
 ## Where the news comes from
 
 1. **Primary: the bridge's lane events.** The bridge extension inside OMP already writes `control/lane-events.jsonl` on every idle/busy change; it samples OMP every 2 seconds, so an event is recorded up to 2 seconds after the real change (see [protocol](protocol.md)). The watcher reads that file. Only events written after the lane started count.
-2. **Fallback: the OMP log.** If the lane-event file stays silent for 30 seconds while OMP runs, the watcher reads the tail of OMP's own log for that process, or for the second OMP process it started (`omp.<date>.<pid>.log` in OMP's log folder) and looks for the `agent_end maintenance routing` row with route `entered`. The turn counts as ended at that row, and the lane as busy again when a later row is more than 15 seconds newer. This is a heuristic. It is used only until the primary source speaks, and every line says which source it used (`src=events` or `src=omplog`).
+2. **Fallback: the OMP log.** If the lane-event file stays silent for 30 seconds while OMP runs, the watcher reads the tail of OMP's own log for that process, or for the second OMP process it started (`omp.<date>.<pid>.log` in OMP's log folder) and looks for the `agent_end maintenance routing` row with route `entered`. The turn counts as ended at that row, and the lane as busy again when a later row is more than 15 seconds newer. This is a heuristic. It is used only until the primary source speaks, and every `IDLE`, `BUSY` and `STOPPED` line says which source it used (`src=events` or `src=omplog`).
 
 Result files and process exit do not depend on either source.
 
@@ -53,7 +53,7 @@ Per lane, in that lane's private `control` folder (the same folder as `lane-even
 | `lane-watch-state.json` | Latest state, replaced atomically |
 | `auto-close-state.json`, `auto-close-request.json`, `auto-closed.json` | Only with `pots lane auto-close` on: why a lane stays open, the request to close it, and the mark that it was closed |
 | `lane-watch-cursor.json` | The last log number already shown to the coordinator |
-| `lane-watch-recovery.json` | The newest automatic recovery (what was done, when, which try, whether the 3 tries are used up); removed when the lane starts again |
+| `lane-watch-recovery.json` | The newest automatic recovery (what was done, when, which try, whether the 3 tries are used up); removed when the lane starts again, or when a lane that needed the owner replies again |
 | `lane-limits.json` | The time and cost limits the lane was started with, used again by `pots lane restore` |
 | `lane-watch.json` | Your optional settings (Setup writes the defaults once and never overwrites your edits) |
 | `lane-advisor.json` | How many advisor follow-ups were sent for the current task; only for lanes started with `pots lane new` |
@@ -80,7 +80,7 @@ Per lane, in that lane's private `control` folder (the same folder as `lane-even
 | --- | --- | --- |
 | `START` | Watcher started (informational) | `pid` (the launcher), `poll`, `idle` (milliseconds) |
 | `IDLE` | Turn ended and the lane stayed quiet for the idle time; written once per idle period. A freshly started lane also reports `IDLE` once OMP is ready and waiting for input | `pid`, `since`, `src` |
-| `BUSY` | Busy again after an `IDLE` was reported | `pid`, `src` |
+| `BUSY` | Busy again after an `IDLE` or `STOPPED` was reported | `pid`, `src` |
 | `STOPPED` | Instead of `IDLE`: the lane is ready for a message, but the last model reply in its saved session ended in an error (a rate limit, or another provider error) and nothing came after it. It reads the saved session, so it is also said again after `pots lane restore`. The reader adds plain words after the line, for example `stopped by a rate limit; try again after 8:59 pm (the lane's local time)`, or `ready to retry: run pots lane retry <name>` once the wait is over | `pid`, `since`, `reason` (`rate_limited`, `model_error`), `retry` (when a rate limit allows another try), `src` |
 | `QUESTION` | The lane is busy because OMP's `ask` tool is waiting for a person's answer (the question was started and has no result). Said once per question. Answer or cancel it in the lane's own window: restoring the lane runs the same question again | `pid`, `since` (when it was asked) |
 | `NOTRESPONDING` | The saved session shows that the lane has stopped answering. A lane that can recover itself then does so, unless a tool call has not finished (`tools=open`) or a tool is still using CPU (`tools=busy`) (see [Recovery by itself](#recovery-by-itself)). With no `tools`, if it does not recover by itself, close that lane's window and run `pots lane restore <name>`. With `tools=open` the words say since when it has been waiting on the unfinished step: close the window only if that step should have ended, because closing stops it. With `tools=busy` they say a program was using CPU when it was flagged, so it may still be working; `pots lane list` and `pots lane state` say the same | `pid`, `since`, `tools` (`busy` while a tool is using CPU, `open` while a tool call has no result) |
@@ -146,7 +146,7 @@ The folder scanned is the lane's project folder (top level only), or the folders
 
 If you go back to an older version that does not know `workGraceMs`, remove that setting before starting the lane.
 
-Unknown keys or out-of-range values turn the watcher off for that start (OMP still starts). Changes apply the next time the lane starts.
+Unknown keys or out-of-range values turn the watcher off for that start (OMP still starts). Changes apply the next time the lane starts, or when a running lane takes up a newer version.
 
 ### Notice delay
 
@@ -194,7 +194,7 @@ ChatGPT reaches this PC only through the local desktop (STDIO) connection descri
 - **Prerequisites**: Node 22 or newer and OMP (any version, as for the rest of Pi on the Side), and starting lanes with the generated launcher.
 - **Older installs**: the runtime file list changed (see the [changelog](../CHANGELOG.md)), and an update run by an older version (v0.2.11 or earlier) cannot apply a bundle with a changed list by itself. Run `pots install` from the new release instead: it upgrades in place in one step and the install then contains the watcher. See [updates](update.md#upgrading-with-setup).
 - **Uninstall** removes the watcher with the rest of the install: the runtime copy and the `lane-watch*` data files of each lane are recognized as owned and removed like the lane events. If you choose to keep your settings, the newest `lane-watch.json` is first copied to the saved settings folder next to the install folder.
-- **Turn off** per lane: set `"enabled": false`. The launcher prints that the watcher is off.
+- **Turn off** per lane: set `"enabled": false`. The launcher prints that the watcher is off. That lane then also has no automatic recovery, no advisor follow-ups and no `ADVISOR` lines.
 
 ## Limits
 

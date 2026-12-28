@@ -947,6 +947,7 @@ test('the coordinator text of the earlier 0.2.23 build is upgraded in place to t
   const file = path.join(f.root, 'coordinator-instructions', 'claude-skill.md'), current = await fs.readFile(file, 'utf8');
   assert.match(current, /EXPIRED line means a queued task was not started/);
   const earlier = current.replace('run `pots watch-lines "<Assistant folder>"` (`pots install --details` lists that folder)', 'the exact watch-lines command shown by Setup')
+    .replace(/lines on this PC\. With the default settings .*? 5 minutes or more\./, 'lines on this PC within about 15 seconds.').replace('about 15 seconds for a finished turn,', 'about 15 seconds,')
     .replace('STOPPED, QUESTION, NOTRESPONDING, RECOVER, OWNERNEEDED, RESULT, GONE, ERROR, EXPIRED and ADVISOR lines', 'RESULT, GONE and ERROR lines')
     .replace('IDLE, STOPPED, QUESTION, NOTRESPONDING, RESULT, GONE or EXPIRED lines', 'IDLE, RESULT or GONE lines')
     .replace(/STOPPED, QUESTION and NOTRESPONDING lines are .*?did not work:/, 'An ERROR line means the watcher could not read its files:')
@@ -964,7 +965,8 @@ test('the coordinator text of the earlier builds is upgraded in place in both fi
   const previousBuild = text => text.replace(', and queue the next approved step', ", close that lane's OMP window, and queue the next approved step")
     .replace(/ Close a lane's OMP window only when .*? tell the user what it needs\./, '')
     .replace(/ A heartbeat needs no credential: .*? for lanes you are directing\./, ' Heartbeat writes require current controller authority for that lane; never claim authority over another lane.')
-    .replace('run `pots watch-lines "<Assistant folder>"` (`pots install --details` lists that folder)', 'the exact watch-lines command shown by Setup');
+    .replace('run `pots watch-lines "<Assistant folder>"` (`pots install --details` lists that folder)', 'the exact watch-lines command shown by Setup')
+    .replace(/lines on this PC\. With the default settings .*? 5 minutes or more\./, 'lines on this PC within about 15 seconds.').replace('about 15 seconds for a finished turn,', 'about 15 seconds,');
   const both = ['claude-skill.md', 'chatgpt-custom-instructions.txt'];
   for (const before of [sentence, ' A stopped lane (stopped is true) is continued with `pots lane restore <name>`; never queue a new step on it.', '']) {
     const f = await fixture(t); await f.run({ clients: 'both' });
