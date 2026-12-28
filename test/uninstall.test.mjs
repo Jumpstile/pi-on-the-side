@@ -1153,3 +1153,20 @@ test('a permanent removal also deletes the logs, queue and records of a lane tha
   assert.equal((await uninstall(f.root, { confirmOffline: true, settings: 'remove' }, f.deps)).status, 'uninstalled');
   assert.deepEqual(await fs.readdir(own), ['notes-of-mine.txt']);
 });
+
+test('a lane folder whose records cannot all be removed is named, the removal is not called complete, and a link in it is not followed', async t => {
+  const f = await fixture(t), own = path.join(f.base, 'my-lane-state'), elsewhere = path.join(f.base, 'elsewhere');
+  for (const dir of [path.join(own, 'control'), path.join(own, 'plans'), elsewhere]) await fs.mkdir(dir, { recursive: true });
+  await fs.writeFile(path.join(elsewhere, 'kept.json'), '{}');
+  await fs.symlink(elsewhere, path.join(own, 'receipts'), 'junction');
+  await fs.mkdir(path.join(f.root, 'connections'));
+  await fs.writeFile(path.join(f.root, 'connections', 'connections.json'), JSON.stringify({ version: 1, connections: [{ name: 'mine', root: own, binding: { sessionId } }] }));
+  await fs.writeFile(path.join(own, 'config.json'), JSON.stringify({ sessionId, root: own }));
+  await fs.writeFile(path.join(own, 'control', 'lane-events.jsonl'), '{}');
+  const result = await uninstall(f.root, { confirmOffline: true, settings: 'remove' }, f.deps), part = result.installations[0];
+  assert.deepEqual([result.status, part.status, part.reason], ['incomplete', 'incomplete', 'lane-data-left']);
+  assert.match(uiSentence(result, 'remove'), new RegExp(own.replaceAll('\\', '\\\\')));
+  assert.equal(await fs.readFile(path.join(elsewhere, 'kept.json'), 'utf8'), '{}');
+  await assert.rejects(fs.stat(path.join(own, 'control')), 'the rest of the lane records are removed');
+  await assert.rejects(fs.stat(f.root), 'the program itself is removed');
+});

@@ -628,19 +628,33 @@ async function outsideLanes(root,origin=root){
  }
  return [...found.values()];
 }
+// Returns the lane folders whose records could not all be removed (a file held or unreadable, or a folder that is a link), so the person is told.
+// A folder that is gone, or whose config.json names another session, holds nothing of this lane. The proof (config.json) stays while anything else does.
 async function removeLaneData(lanes){
- for(const {dir,id} of lanes)try{
-  await plain(dir,true);
-  const config=JSON.parse(await fs.readFile(path.join(dir,'config.json'),'utf8'));
-  if(config.sessionId!==id||!same(config.root,dir))continue;
-  for(const name of ['control','plans','receipts','']){
-   const folder=path.join(dir,name);
-   // A link or junction is never followed: what it points at is not this lane's.
-   try{await plain(folder,true);}catch{continue;}
-   for(const entry of await listed(folder)){const rel=`sessions/${id}/${name?name+'/':''}${entry.name}`;if(entry.isFile()&&(dataPattern.test(rel)||ownLock.test(rel)))await fs.rm(path.join(folder,entry.name),{force:true});}
-   await fs.rmdir(folder).catch(()=>{});
-  }
- }catch{/* a folder that is gone, a link or unreadable is left as it is */}
+ const left=[];
+ for(const {dir,id} of lanes){
+  let failed=false;
+  try{
+   if(await absent(dir))continue;
+   await plain(dir,true);
+   let config;
+   try{config=JSON.parse(await fs.readFile(path.join(dir,'config.json'),'utf8'));}
+   catch(e){if(e.code==='ENOENT'&&!(await listed(dir)).some(entry=>['control','plans','receipts'].includes(entry.name)))continue;throw e;}
+   if(config.sessionId!==id||!same(config.root,dir))continue;
+   for(const name of ['control','plans','receipts','']){
+    const folder=path.join(dir,name);
+    try{
+     if(await absent(folder))continue;
+     // A link or junction is never followed: what it points at is not this lane's.
+     await plain(folder,true);
+     for(const entry of await listed(folder)){const rel=`sessions/${id}/${name?name+'/':''}${entry.name}`;if(entry.isFile()&&(dataPattern.test(rel)||ownLock.test(rel))&&!(failed&&!name&&entry.name==='config.json'))await fs.rm(path.join(folder,entry.name),{force:true}).catch(()=>{failed=true;});}
+     await fs.rmdir(folder).catch(()=>{});
+    }catch{failed=true;}
+   }
+  }catch{failed=true;}
+  if(failed)left.push(dir);
+ }
+ return left;
 }
 // Where the handoff notes are: in the install folder (they follow the choice) and/or a file the person named elsewhere, which uninstall never touches.
 async function handoffOf(root,origin=root){
@@ -674,8 +688,10 @@ export function uninstallNotes(result,choice){
  // A recovery folder that could not be deleted: the program is removed, some of its files are not.
  const stuck=parts.filter(part=>part.reason==='purge-not-finished');
  // Entries are named only when one was really taken out of a settings file.
- const removed=[stuck.length?'the program (some of its files are still on disk, see below)':'the program with its logs, queue and receipts',...(parts.some(part=>part.entriesRemoved)?['its entries in your assistants\' settings']:[])],kept=[],todo=[];
+ const removed=[stuck.length?'the program (some of its files are still on disk, see below)':parts.some(part=>part.laneDataLeft)?'the program (some lane records are still on disk, see below)':'the program with its logs, queue and receipts',...(parts.some(part=>part.entriesRemoved)?['its entries in your assistants\' settings']:[])],kept=[],todo=[];
  for(const part of stuck)todo.push(`Delete the folder ${part.recovery} once your assistant apps and OMP are closed: some files in it could not be deleted.`);
+ const laneLeft=parts.flatMap(part=>part.laneDataLeft??[]);
+ if(laneLeft.length)todo.push(`Pi on the Side's records in these lane folders could not all be deleted, so delete what you do not need yourself: ${laneLeft.join(', ')} (a folder that is a link: delete the link, not what it points to).`);
  for(const {task} of parts){
   if(task?.state==='removed')removed.push(`the changed scheduled task ${task.name}`);
   if(task?.state==='kept')kept.push(`the scheduled task ${task.name}, which is not as Pi on the Side made it`);
@@ -943,13 +959,16 @@ try{await deps.permissions.verify(root);await deps.permissions.verifyTree(root);
  // The folders Setup made for an assistant go once they are empty, deepest first; a link put there since is left.
  if(!deps.recoveryOrigin)for(const dir of [...final.record.createdDirs??[]].sort((a,b)=>b.length-a.length))if(path.isAbsolute(dir)&&(await fs.lstat(dir).catch(()=>null))?.isDirectory())await fs.rmdir(dir).catch(()=>{});
  // Past this point nothing can be put back. The pause link goes with the folder it was in; a permanent purge deletes the recovery folder last, and says plainly if Windows will not.
- await removeLaneData(outside);
+ const laneDataLeft=await removeLaneData(outside);
  if(recovery)try{await dropLink(recovery);}catch{/* a link inside the recovery folder the person keeps is part of that folder */}
  const commandRemoved=removed.command===true; // only what this uninstall really deleted: a command the person had already deleted is not claimed
- const facts={preservedExternal,takenOver,task,commandRemoved,entriesRemoved:removed.entries===true,savedTo:saved?.folder,keptFolder,pasted,cloud,handoff,linkRemoved};
+ const facts={preservedExternal,takenOver,task,commandRemoved,entriesRemoved:removed.entries===true,savedTo:saved?.folder,keptFolder,pasted,cloud,handoff,linkRemoved,...(laneDataLeft.length?{laneDataLeft}:{})};
  if(recovery)deps.progress?.('Cleaning up the removed files...');
- try{if(options.purge&&recovery){await fs.rm(recovery,{recursive:true,force:false});await fs.rmdir(path.dirname(recovery));}else if(recovery)await removeNodeCopies(recovery);}catch{if(options.purge)return {status:'incomplete',root,reason:'purge-not-finished',leftovers:true,note:`Some files in ${recovery} could not be deleted because something is using them. Next: quit your assistant apps and OMP completely, then delete that folder yourself.`,recovery,...facts};/* a node copy kept in the recovery folder is harmless */}
- return {status:'uninstalled',root,activeFilesRemaining:0,registryPresent:false,recovery:options.purge?'none: permanent purge confirmed':recovery,...facts,scope:'Recorded installation only; modified external resume launchers are preserved. Unrecorded downloads, manual copies and host-installed adapters are not claimed removed.'};
+ try{if(options.purge&&recovery){await fs.rm(recovery,{recursive:true,force:false});await fs.rmdir(path.dirname(recovery));}else if(recovery)await removeNodeCopies(recovery,final.record.node);}catch{if(options.purge)return {status:'incomplete',root,reason:'purge-not-finished',leftovers:true,note:`Some files in ${recovery} could not be deleted because something is using them. Next: quit your assistant apps and OMP completely, then delete that folder yourself.`,recovery,...facts};/* a node copy kept in the recovery folder is harmless */}
+ const done={root,activeFilesRemaining:0,registryPresent:false,recovery:options.purge?'none: permanent purge confirmed':recovery,...facts,scope:'Recorded installation only; modified external resume launchers are preserved. Unrecorded downloads, manual copies and host-installed adapters are not claimed removed.'};
+ // The program is gone, but records of lanes that kept their state elsewhere are not: that is said, never reported as done.
+ if(laneDataLeft.length)return {status:'incomplete',reason:'lane-data-left',leftovers:true,note:`Pi on the Side was removed, but it could not delete all of its records in these lane folders: ${laneDataLeft.join(', ')}. Next: close OMP and your assistant apps, then look in ${laneDataLeft.length===1?'that folder':'those folders'} and delete what you no longer need (a folder that is a link: delete the link itself, not what it points to).`,...done};
+ return {status:'uninstalled',...done};
 }
 // Recovery folders are considered only for a confirmed permanent purge. Each
 // archive must retain the selected installation's marker, original root and
@@ -1001,7 +1020,7 @@ async function uninstallAll(root,options,deps,paused){
  // What is asked about is looked up while the install record is still there.
  const extras=options.settings?await leftovers(unique,deps):null,copies=options.settings&&!options.all?await deps.audit?.([root]).catch(()=>[])??[]:[];
  // A recovery folder that cannot be deleted leaves its program removed all the same, so the other installs and the person's answers still get their turn.
- const programGone=r=>['uninstalled','already-absent'].includes(r.status)||r.reason==='purge-not-finished';
+ const programGone=r=>['uninstalled','already-absent'].includes(r.status)||['purge-not-finished','lane-data-left'].includes(r.reason);
  let reason;
  const results=[];for(const item of targets){if(item.orphan&&!await absent(item.root)){results.push({status:'already-absent',root:item.root,cameBack:true});continue;}const r=await uninstallInstallation(item.root,options,item.deps);results.push(r);if(!programGone(r))break;if(item.container){try{await deps.permissions.verify(item.container);await fs.rmdir(item.container);}catch{reason='recovery-container-remains';break;}}}
  if(!reason&&results.length===targets.length)for(const p of empty){try{await deps.permissions.verify(p);await fs.rmdir(p);}catch{reason='recovery-container-remains';break;}}
@@ -1047,7 +1066,7 @@ async function uiConfirm(question){return psRun("$ErrorActionPreference='Stop';A
 const uiShow=text=>psRun("Add-Type -AssemblyName System.Windows.Forms;[void][Windows.Forms.MessageBox]::Show($env:PI_UNINSTALL_RESULT,'Pi on the Side uninstall')",{PI_UNINSTALL_RESULT:text},300000);
 // The window says it in sentences; the full record goes to the console only.
 export function uiSentence(result,choice){
- const parts=result.installations??[],failed=parts.filter(part=>!['uninstalled','ready','already-absent'].includes(part.status)),why=failed.find(part=>part.reason!=='purge-not-finished')??failed[0]??result;
+ const parts=result.installations??[],failed=parts.filter(part=>!['uninstalled','ready','already-absent'].includes(part.status)),why=failed.find(part=>!part.leftovers)??failed[0]??result;
  if(result.status==='uninstalled')return `Pi on the Side was removed.\n${uninstallNotes(result,choice)}`;
  const note=why.reason==='unverified-files'&&why.items.length>20?unknownNote(why.root,why.items,20):why.note;
  return (note??`Pi on the Side was not removed completely. Next: open PowerShell and run pots uninstall --details to see why.`)+(result.extras?`\n${uninstallNotes(result,choice)}`:'');

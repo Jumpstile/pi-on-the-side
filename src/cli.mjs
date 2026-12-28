@@ -336,9 +336,9 @@ async function removeAll(deps, flags = []) {
     return 0;
   }
   // An earlier install may already be gone (and the pots command with it) when a later one fails: say what was removed and where its files went.
-  const done = parts.filter(part => part.status === 'uninstalled' || part.reason === 'purge-not-finished'), shimGone = done.some(part => part.commandRemoved);
+  const done = parts.filter(part => part.status === 'uninstalled' || part.leftovers), shimGone = done.some(part => part.commandRemoved);
   // A left-over folder is the lesser news when another install could not be removed at all.
-  const failed = parts.filter(row => !['uninstalled', 'ready', 'already-absent'].includes(row.status)), why = failed.find(row => row.reason !== 'purge-not-finished') ?? failed[0] ?? result;
+  const failed = parts.filter(row => !['uninstalled', 'ready', 'already-absent'].includes(row.status)), why = failed.find(row => !row.leftovers) ?? failed[0] ?? result;
   const reason = why.reason ?? why.status, items = [...(why.items ?? []), ...(why.pids ?? []).map(pid => `process ${pid}`)];
   const lead = why.leftovers ? 'Pi on the Side was removed, except for one thing.' : done.length ? `Pi on the Side was only partly removed. Removed: ${done.map(part => part.root + (part.savedTo ? ` (its settings are saved in ${part.savedTo})` : '')).join('; ')}.${why.root ? ` Not removed: ${why.root}.` : ''}${shimGone ? ' The pots command went with the removed install.' : ''}` : 'Pi on the Side was not removed.';
   const next = [why.note ?? WHY[reason] ?? 'Close OMP and your assistants, then run pots uninstall again.', ...failed.filter(row => row !== why && row.note).map(row => row.note)].join(' ');

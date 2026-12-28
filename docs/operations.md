@@ -83,7 +83,7 @@ Uninstall asks a few more questions, only when there is something to ask about. 
 
 Changed files that were inside the install folder cannot stay there, so copies go into `Pi on the Side kept files` next to it (a number is added when the name is taken). When that question is not asked (nobody can be asked, or a flag answered the first question) and a file inside the install folder was changed, nothing is removed until you add `--keep-changed-files` or `--remove-changed-files`.
 
-The result lists what was removed, what was kept because you chose to, and what is left for you to do.
+The result lists what was removed, what was kept because you chose to, and what is left for you to do. Records of a lane that keeps its saved state outside the install folder are deleted too; if some cannot be (a file in use, or a folder that is a link), the program is still removed and the result names those folders.
 
 ### What stops an uninstall
 

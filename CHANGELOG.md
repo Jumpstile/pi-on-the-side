@@ -17,6 +17,7 @@
 - Fixed: after an upgrade, a running lane could be left without its watcher when the newer watcher could not start. It now keeps the one it has.
 - Fixed: install, repair and upgrade replaced the wake-up scheduled task even after you had changed it. A changed task is now left as it is, and you are told.
 - Fixed: removing saved settings could delete files outside the saved folder through a link, or files you had changed. Only the unchanged files Setup saved there are deleted now; the others are named.
+- Fixed: uninstall said it was complete when some records of a lane kept outside the install folder could not be deleted. It now names those folders.
 
 ## 1.0.27
 
