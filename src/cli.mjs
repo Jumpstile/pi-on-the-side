@@ -5,7 +5,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
-import { clearStarting, config, initialize, isStaleLock, markStarting, planStepText, readJson, removeStaleLock, startingPid, Store, plain, unlinkRetry, writeJson, QUEUE_LIMIT_MS } from './control.mjs';
+import { claimStarting, clearStarting, config, initialize, isStaleLock, markStarting, planStepText, readJson, removeStaleLock, startingPid, Store, plain, unlinkRetry, writeJson, QUEUE_LIMIT_MS } from './control.mjs';
 import { hasReplySince, hasSavedUserTurn, LANE_ERRORS, laneBriefs, laneSessionRunning, lanesStatus, NOT_RUNNING_NOTE, NOT_RUNNING_WARNING, planBusy, readDiagnostic, requireModelProven, startLaneTask, switchModel, unstartedPlans, UNSTARTED_TEXT } from './lane-status.mjs';
 import { ADVISOR_LOOK_MS, advisorNext, advisorStateFor, advisorStep, readAdvisorModel, readAdvisorState, readAdvisorView, readStarterRecord, writeAdvisorState } from './lane-advisor.mjs';
 import { followUpText, newLane, openLaneWindow, starterArgs, defaultRun } from './lane-new.mjs';
@@ -465,16 +465,23 @@ async function checkTarget(root, now) {
 // `restore` continues a stopped lane with OMP's --restore. It first proves nothing owns the session any more: OMP's own lease check, then a supervisor lock that is this lane's own and whose process is gone.
 async function freeForRestore(root, deps, readOnly = false) {
   const { settings, launch, lockFile } = await loadSetup(root, deps.now).catch(() => { throw new Error(LANE_NO_SESSION); });
-  // Another command is opening the lane now: its OMP may not hold the session yet, so a second one must not start.
-  if (![null, process.pid].includes(await startingPid(settings.root))) throw new Error(LANE_STARTING);
-  const state = await deps.lease(launch.executable, settings.sessionId).catch(() => { throw new Error(LANE_NOT_PROVEN); });
-  if (state.held.includes(settings.sessionId)) throw new Error(LANE_STILL_RUNNING);
-  if (state.unknown.includes(settings.sessionId)) throw new Error(LANE_NOT_PROVEN);
-  if (!await exists(lockFile)) return;
-  const own = await readJson(lockFile).then(lock => lock?.sessionId === settings.sessionId, () => false);
-  if (!own || !await isStaleLock(lockFile)) throw new Error(MESSAGES.locked);
-  if (readOnly) return;
-  if (!await removeStaleLock(lockFile)) throw new Error(MESSAGES.locked);
+  // Another command is opening the lane now: its OMP may not hold the session yet, so a second one must not start. A restore takes the
+  // note before OMP is asked, so of two at the same moment only one goes on; a refused one gives back a note it took itself.
+  const noted = await startingPid(settings.root);
+  if (![null, process.pid].includes(noted) || (!readOnly && !await claimStarting(settings.root))) throw new Error(LANE_STARTING);
+  try {
+    const state = await deps.lease(launch.executable, settings.sessionId).catch(() => { throw new Error(LANE_NOT_PROVEN); });
+    if (state.held.includes(settings.sessionId)) throw new Error(LANE_STILL_RUNNING);
+    if (state.unknown.includes(settings.sessionId)) throw new Error(LANE_NOT_PROVEN);
+    if (!await exists(lockFile)) return;
+    const own = await readJson(lockFile).then(lock => lock?.sessionId === settings.sessionId, () => false);
+    if (!own || !await isStaleLock(lockFile)) throw new Error(MESSAGES.locked);
+    if (readOnly) return;
+    if (!await removeStaleLock(lockFile)) throw new Error(MESSAGES.locked);
+  } catch (error) {
+    if (!readOnly && noted === null) await clearStarting(settings.root).catch(() => {});
+    throw error;
+  }
 }
 
 // Before Pi on the Side starts a lane it looks for a newer Node of the same major version (at most once an hour; offline is skipped silently).
@@ -491,8 +498,8 @@ async function refreshNode(deps) {
 async function start(target, confirm, deps, { restore = false, limits: given = [], relist, noUpdate = false, laneName } = {}) {
   const root = path.resolve(target);
   if (confirm) await refreshNode(deps);
-  // The lane is noted as being opened before it goes back on the list, so nothing takes it for stopped meanwhile.
-  if (restore) { await freeForRestore(root, deps); await markStarting(root); await relist?.(); }
+  // The restore has noted the lane as being opened before it goes back on the list, so nothing takes it for stopped meanwhile.
+  if (restore) { await freeForRestore(root, deps); await relist?.(); }
   const current = await checkTarget(root, deps.now);
   const { settings, launch } = current;
   // A restore without limits of its own keeps the ones the lane was started with.
@@ -719,7 +726,7 @@ async function start(target, confirm, deps, { restore = false, limits: given = [
     return true;
   };
   // While OMP is being opened again the lane shows starting, so nothing restores it a second time. Another command's note is left alone.
-  const noteOpening = async () => { if (await startingPid(settings.root) === null) await markStarting(settings.root).catch(() => {}); };
+  const noteOpening = () => claimStarting(settings.root).catch(() => {});
   try {
     for (;;) {
       code = await deps.launch({ executable: launch.executable, args: attempt || again ? argsFor(true) : args, cwd: settings.cwd,

@@ -1313,6 +1313,14 @@ export async function isStaleLock(file, { now = Date.now, alive = pidAlive, upti
 export const STARTING_MS = 5 * 60 * 1000;
 const startingFile = root => path.join(root, 'control', 'starting.json');
 export const markStarting = root => writeJson(startingFile(root), { version: 1, pid: process.pid, up: os.uptime() });
+// The same note taken for one process only, before anything slow: false while another one is opening the lane.
+export async function claimStarting(root) {
+  try { await (await acquireLock(startingFile(root), { heldMs: STARTING_MS })).close(); return true; }
+  catch (error) {
+    if (error.code !== 'EEXIST') throw error;
+    return await startingPid(root) === process.pid;
+  }
+}
 // The process that is opening the lane, or null when nothing is.
 export async function startingPid(root) {
   const file = startingFile(root), note = await readJson(file).catch(() => null);

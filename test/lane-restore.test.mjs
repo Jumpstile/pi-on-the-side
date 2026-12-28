@@ -89,6 +89,32 @@ test('a lane\'s OMP never receives the controller credential path, however it wa
   assert.deepEqual(withoutControllerSecret({ Omp_Bridge_Controller: secret, omp_bridge_controller: secret, PATH: 'p', OMP_BRIDGE_CONFIG: 'c' }), { PATH: 'p', OMP_BRIDGE_CONFIG: 'c' });
 });
 
+// A second `pots lane restore` in a process of its own, as a second window is. It reports what it did.
+function otherRestore(w) {
+  const script = `import { main } from ${JSON.stringify(new URL('../src/cli.mjs', import.meta.url).href)};
+    const err = []; let launched = 0;
+    const code = await main(['lane', 'restore', 'alpha'], { stdout: () => {}, stderr: text => err.push(text), locate: async () => process.execPath, detect: async () => 'omp/18.8.6',
+      managed: ${JSON.stringify(path.join(w.root, 'runtime', 'current'))}, watch: async () => ({ status: 'off', setChildPid() {}, stop: async () => {} }),
+      launch: async () => { launched++; return 0; }, interactive: () => true, lease: async () => ({ held: [], unknown: [] }) });
+    process.stdout.write(JSON.stringify({ code, launched, err: err.join('\\n') }));`;
+  const child = spawn(process.execPath, ['--input-type=module', '-e', script]);
+  return new Promise((resolve, reject) => {
+    let out = '', err = '';
+    child.stdout.on('data', data => { out += data; }); child.stderr.on('data', data => { err += data; });
+    child.on('close', () => { try { resolve(JSON.parse(out)); } catch { reject(new Error(err || out)); } });
+  });
+}
+
+test('two restores of one lane at the same moment start OMP only once', async t => {
+  const w = await world(t);
+  let second;
+  // The second one begins while the first is still asking OMP whether the session is free.
+  const first = await w.run(['lane', 'restore', 'alpha'], { lease: async () => { second ??= await otherRestore(w); return { held: [], unknown: [] }; } });
+  assert.equal(first.code, 0, first.err); assert.equal(first.calls.length, 1);
+  assert.deepEqual([second.code, second.launched], [1, 0], second.err);
+  assert.match(second.err, /being opened right now/);
+});
+
 test('pots lane restore continues a stopped lane with --restore, the same extension and the limits, and removes only its own dead lock', async t => {
   const w = await world(t);
   await writeLock(w, deadPid());
