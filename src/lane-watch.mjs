@@ -515,6 +515,12 @@ export function createLaneWatch({ root, sessionId, sessionFile, settings, now = 
       await inflight.catch(() => {});
       try { await flush(); } catch { /* the next watcher goes on from what is on disk */ }
     },
+    // The newer watcher did not start: this one takes the lane back, numbering after whatever is in the log by now.
+    async resume() {
+      if (!stopped || !started) return;
+      seq = lastSeq = (await readLog(directory).catch(() => ({ maxSeq: seq }))).maxSeq;
+      stopped = false; loop();
+    },
     // Called when OMP has exited (or never started): reports the result files that
     // landed just before exit, then GONE and STOP, and releases the timer.
     async stop({ exitCode } = {}) {
@@ -534,7 +540,8 @@ export async function startLaneWatch(options) {
   try { settings = await readWatchSettings(options.root); } catch { return { ...idle, status: 'invalid' }; }
   if (!settings.enabled) return { ...idle, status: 'disabled' };
   const watch = createLaneWatch({ ...options, settings: { ...settings, resultFolders: settings.resultFolders.length ? settings.resultFolders : [options.cwd] } });
-  try { await watch.start(); } catch { await watch.stop().catch(() => {}); return { ...idle, status: 'failed' }; }
+  // A watcher that could not start says nothing about the lane: no GONE or STOP line.
+  try { await watch.start(); } catch { await watch.handover().catch(() => {}); return { ...idle, status: 'failed' }; }
   return watch;
 }
 
@@ -550,10 +557,10 @@ export function followUpgrades(watch, { managed, version, options, every = 60000
     if (stopped || typeof current !== 'string' || current.localeCompare(running, 'en', { numeric: true }) <= 0) return;
     const next = await load(current), previous = inner;
     await previous.handover();
-    let started = await next.startLaneWatch(options);
-    // A new watcher that cannot start leaves the lane watched by the code it had.
-    if (started.status !== 'running') started = await startLaneWatch(options); else running = current;
-    inner = started;
+    const started = await next.startLaneWatch(options).catch(() => null);
+    // A new watcher that cannot start (settings off or unreadable, say) leaves the lane watched by the one it has; the next check tries again.
+    if (started?.status !== 'running') { await previous.resume?.(); return; }
+    inner = started; running = current;
     if (childPid !== undefined) inner.setChildPid(childPid);
   };
   const loop = () => { if (!stopped) { timer = setTimeout(() => { busy = check().catch(() => {}).then(loop); }, every); timer.unref?.(); } };

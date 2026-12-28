@@ -911,3 +911,20 @@ test('a running lane takes up the watcher of a newer installed version without s
   await followed.stop({ exitCode: 0 });
   assert.deepEqual(calls, ['old pid 41', 'old handover', 'start 1.1.0', 'new pid 41', 'new stop']);
 });
+
+test('after an upgrade, a lane whose newer watcher cannot start goes on being watched by the one it has', async t => {
+  const f = await lane(t);
+  await fs.writeFile(path.join(f.base, 'current.json'), JSON.stringify({ version: 1, current: '1.1.0', previous: '1.0.0' }));
+  let due; const setTimer = run => { due = run; return { unref() {} }; }, clearTimer = () => { due = undefined; };
+  const watch = f.make({ setTimer, clearTimer }); await watch.start();
+  const followed = followUpgrades(watch, { managed: f.base, version: '1.0.0', options: { root: f.root, sessionId, cwd: f.cwd }, every: 3600000, load: async () => ({ startLaneWatch }) });
+  // The owner turned the watcher off since this lane started: the newer one does not start.
+  await fs.writeFile(path.join(f.root, 'control', WATCH_FILES.settings), '{"version":1,"enabled":false}\n');
+  await followed.check();
+  assert.ok(due, 'the watcher this lane has goes on');
+  await f.emit('idle'); f.clock.t += 9000;
+  const run = due; due = undefined; run();
+  while (!due) await new Promise(resolve => setTimeout(resolve, 10));
+  assert.ok(kinds(await f.log()).includes('IDLE'), (await f.log()).join('\n'));
+  await followed.stop({ exitCode: 0 });
+});

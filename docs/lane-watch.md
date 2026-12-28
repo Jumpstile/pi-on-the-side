@@ -26,7 +26,7 @@ No push path into an open Claude or ChatGPT chat is used by the watcher: this re
 
 The watcher runs **inside the launcher window** that Setup creates (`bridge start`, the generated `Start-OMP.ps1`). It is one low-priority timer in that same process:
 
-- after an upgrade, a running lane takes up the newer watcher within about a minute; lanes started with an earlier version than 1.0.26 keep their old watcher and old automatic recovery until you close and restore them;
+- after an upgrade, a running lane takes up the newer watcher within about a minute; if the newer one cannot start (for example, the lane's watcher settings were since turned off or cannot be read), the lane keeps the watcher it has. Lanes started with an earlier version than 1.0.26 keep their old watcher and old automatic recovery until you close and restore them;
 - it starts when the lane starts, before OMP is launched;
 - it stops when OMP exits, then writes the `GONE` and `STOP` lines;
 - it adds no console window, no Startup entry, no scheduled task and no second process (the separate wake-up watchdog that reads these lanes has its own scheduled task; see [coordinator resume](coordinator-resume.md));

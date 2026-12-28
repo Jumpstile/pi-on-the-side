@@ -14,6 +14,7 @@
 - Fixed: after a restore, Pi on the Side said OMP went on with the unfinished task, although it may never have received it. It now says this is not confirmed.
 - Fixed: your assistant was told that a lane used its answer to a question when you had already answered or cancelled it at the lane's window.
 - Fixed: the instructions for your assistant told it to close the window of every lane that needed attention, also one that was asking you a question or still working. It now closes only a finished one. They also no longer ask for a permission that Pi on the Side does not use, and name the command that shows new lane lines.
+- Fixed: after an upgrade, a running lane could be left without its watcher when the newer watcher could not start. It now keeps the one it has.
 
 ## 1.0.27
 
