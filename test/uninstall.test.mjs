@@ -1135,12 +1135,18 @@ test('deleting saved settings never goes through a link and keeps a changed file
   await fs.mkdir(folder); await fs.mkdir(live); await fs.writeFile(path.join(live, 'handoff.md'), 'my live notes');
   await fs.symlink(live, path.join(folder, 'coordinator-resume'), 'junction');
   await fs.writeFile(path.join(folder, 'lane-watch.json'), 'edited since it was saved');
-  await fs.writeFile(path.join(folder, 'saved-settings.json'), JSON.stringify({ version: 1, type: 'pi-on-the-side-saved-settings', root: f.root,
-    files: ['coordinator-resume/handoff.md', 'lane-watch.json'], hashes: { 'lane-watch.json': hash(Buffer.from('as saved')) } }));
+  await fs.mkdir(path.join(folder, 'lane-starter')); await fs.writeFile(path.join(folder, 'lane-starter', 'rules.md'), 'as saved');
+  // No content recorded (saved by an older version): nothing shows it is still the saved copy, so it stays too.
+  await fs.writeFile(path.join(folder, 'lane-auto-close.json'), 'from an older version');
+  await fs.writeFile(path.join(folder, 'saved-settings.json'), JSON.stringify({ version: 1, type: 'pi-on-the-side-saved-settings', root: f.root, savedAt: Date.now(),
+    files: ['coordinator-resume/handoff.md', 'lane-watch.json', 'lane-auto-close.json', 'lane-starter/rules.md'],
+    hashes: { 'lane-watch.json': hash(Buffer.from('as saved')), 'lane-starter/rules.md': hash(Buffer.from('as saved')) } }));
   const result = await uninstall(f.root, { confirmOffline: true, settings: 'remove' }, f.deps);
   assert.equal(await fs.readFile(path.join(live, 'handoff.md'), 'utf8'), 'my live notes', 'nothing is deleted through the link');
   assert.equal(await fs.readFile(path.join(folder, 'lane-watch.json'), 'utf8'), 'edited since it was saved');
-  assert.match(uiSentence(result, 'remove'), /lane-watch\.json/);
+  assert.equal(await fs.readFile(path.join(folder, 'lane-auto-close.json'), 'utf8'), 'from an older version');
+  await assert.rejects(fs.stat(path.join(folder, 'lane-starter', 'rules.md')), 'an unchanged recorded copy goes');
+  assert.match(uiSentence(result, 'remove'), /lane-watch\.json[^]*lane-auto-close\.json|lane-auto-close\.json[^]*lane-watch\.json/);
 });
 
 test('a permanent removal also deletes the logs, queue and records of a lane that keeps its own folder, and nothing else in it', async t => {

@@ -590,13 +590,13 @@ export async function savedSettings(parent){
 }
 // Whether a saved folder was saved for one of these install folders. One saved for another folder belongs to that install and is left alone.
 const savedFor=roots=>saved=>typeof saved.root==='string'&&roots.some(root=>same(saved.root,root));
-// Deletes only the files the list names, each only as the plain file Setup saved there: nothing is deleted through a link, and a file that
-// differs from the saved copy (where the list records its content) stays. Whatever stays is named in `kept` and the list stays with it.
-// A folder that holds anything else stays too, and this throws.
+// Deletes only the files the list names, each only as the plain file Setup saved there: nothing is deleted through a link, and a file whose
+// content is not the recorded one stays, as does one with none recorded (saved by 1.0.27 or earlier). Whatever stays is named in `kept` and
+// the list stays with it. A folder that holds anything else stays too, and this throws.
 export async function removeSaved(saved){
  const kept=[];
  for(const name of saved.files){const file=path.join(saved.folder,name);
-  try{if(await absent(file))continue;await plain(file);if(saved.hashes?.[name]&&hash(await fs.readFile(file))!==saved.hashes[name])throw Error('changed');await fs.unlink(file);}
+  try{if(await absent(file))continue;await plain(file);if(hash(await fs.readFile(file))!==saved.hashes?.[name])throw Error('changed');await fs.unlink(file);}
   catch{kept.push(file);}}
  if(kept.length)throw Object.assign(Error('uninstall refused: unverified install file'),{kept});
  await fs.rm(path.join(saved.folder,SAVED_MANIFEST),{force:true});
@@ -716,7 +716,7 @@ export function uninstallNotes(result,choice){
  if(saved.length)kept.push(`your settings${notes}, saved in ${saved.join(', ')} (pots install will ask whether to use them)`);
  if(copied.length){if(extras.asked||extras.edited)kept.push(`copies of the files you changed, in ${copied.join(', ')}`);else todo.push(`Copies of files you changed are in ${copied.join(', ')}. Delete them if you do not want them.`);}
  if(result.left?.length)todo.push(`These could not be deleted, so delete them yourself: ${result.left.join(', ')}.`);
- if(result.unverified?.length)todo.push(`These saved settings files were left, because they are not the copies Pi on the Side saved (changed since, or reached through a link): ${result.unverified.join(', ')}. Delete them yourself if you do not need them; where a folder is a link, delete the link itself, not what it points to.`);
+ if(result.unverified?.length)todo.push(`These saved settings files were left, because Pi on the Side cannot tell that they are still what it saved (changed since, reached through a link, or saved by an older version, which did not record their content): ${result.unverified.join(', ')}. Delete them yourself if you do not need them; where a folder is a link, delete the link itself, not what it points to.`);
  if(result.otherSaved?.length)todo.push(`Settings saved for another install folder are still in ${result.otherSaved.join(', ')}. Delete them if you do not need them.`);
  if(changed.length){if(extras.asked)kept.push(`files you changed: ${changed.join(', ')}`);else todo.push(`These files were kept because they were changed after Setup wrote them. Delete them if you do not want them: ${changed.join(', ')}.`);}
  const older=[...extras.empty??[],...extras.folders??[],...extras.outsideCopies??[],...extras.profile??[]];

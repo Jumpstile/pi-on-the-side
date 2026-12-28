@@ -1016,7 +1016,7 @@ async function installOnce(options, deps) {
       // Removed only now that the install worked and everything in it was put to use.
       let notOurs = [];
       const gone = !savedLeft && await removeSaved(saved).then(() => true, error => { notOurs = error.kept ?? []; return false; });
-      result.savedNote = gone ? 'Your saved settings were used, and their folder was removed.' : `Your saved settings were used where they could be, and the folder ${saved.folder} was kept so you can check it.${notOurs.length ? ` These files there are not the copies Pi on the Side saved (changed, or reached through a link), so they were not deleted: ${notOurs.join(', ')}.` : ''}`;
+      result.savedNote = gone ? 'Your saved settings were used, and their folder was removed.' : `Your saved settings were used where they could be, and the folder ${saved.folder} was kept so you can check it.${notOurs.length ? ` These files there were not deleted, because Pi on the Side cannot tell that they are still what it saved (changed, reached through a link, or saved by an older version, which did not record their content): ${notOurs.join(', ')}.` : ''}`;
       result.summary.push(result.savedNote);
     }
     return result;

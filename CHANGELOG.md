@@ -16,7 +16,7 @@
 - Fixed: the instructions for your assistant told it to close the window of every lane that needed attention, also one that was asking you a question or still working. It now closes only a finished one. They also no longer ask for a permission that Pi on the Side does not use, and name the command that shows new lane lines.
 - Fixed: after an upgrade, a running lane could be left without its watcher when the newer watcher could not start. It now keeps the one it has.
 - Fixed: install, repair and upgrade replaced the wake-up scheduled task even after you had changed it. A changed task is now left as it is, and you are told.
-- Fixed: removing saved settings could delete files outside the saved folder through a link, or files you had changed. Only the unchanged files Setup saved there are deleted now; the others are named.
+- Fixed: removing saved settings could delete files outside the saved folder through a link, or files you had changed. Only the unchanged files Setup saved there are deleted now; the others are named, including files saved by an older version, which did not record what they held.
 - Fixed: uninstall said it was complete when some records of a lane kept outside the install folder could not be deleted. It now names those folders.
 - Fixed: uninstall, and a failed install, could delete a copy of Node in the install folder that Pi on the Side had not put there or that had been changed. Only its own, unchanged downloads are removed now.
 - Fixed: credit-first said your API credit was available when Anthropic had only accepted the key. It now says so and warns that the key can incur charges, and the short call that creates a new lane's session uses your normal login.
