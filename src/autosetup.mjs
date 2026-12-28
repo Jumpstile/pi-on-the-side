@@ -64,13 +64,20 @@ const WAKEUP_TEXT_BEFORE_STOP = LEGACY_COORDINATOR_WAKEUP_TEXT
   .replace('On every scheduled wake-up, call bridge_lanes_status.', 'On every scheduled wake-up, refresh bridge_coordinator_heartbeat for each relevant lane, then call bridge_lanes_status.')
   + '\nKeep each relevant lane heartbeat refreshed at least every 120 seconds during long coordinator processing. Heartbeat writes require current controller authority for that lane; never claim authority over another lane.';
 const STOPPED_SENTENCE_V1 = ' A stopped lane (stopped is true) is continued with `pots lane restore <name>`; never queue a new step on it.';
-const COORDINATOR_WAKEUP_TEXT = WAKEUP_TEXT_BEFORE_STOP.replace('reviewing the result.', 'reviewing the result. A stopped lane (stopped is true) is continued with `pots lane restore <name>`, or with `/bridge status` then `/bridge enable` in its window if that window is still open; never queue a new step on it and never close its window.');
+// The text of the builds that told the assistant to close every lane needing attention and to hold controller authority for a heartbeat:
+// kept only to recognise (and upgrade) files those builds wrote.
+const WAKEUP_TEXT_CLOSE_ALL = WAKEUP_TEXT_BEFORE_STOP.replace('reviewing the result.', 'reviewing the result. A stopped lane (stopped is true) is continued with `pots lane restore <name>`, or with `/bridge status` then `/bridge enable` in its window if that window is still open; never queue a new step on it and never close its window.');
+const COORDINATOR_WAKEUP_TEXT = WAKEUP_TEXT_CLOSE_ALL
+  .replace(" close that lane's OMP window, and queue", ' and queue')
+  .replace('only after reviewing the result.', "only after reviewing the result. Close a lane's OMP window only when it is finished and you have no next step for it: status idle, lastPlanState completed, queuedCount 0, no notice and not stopped. Any other lane (asking a question, on an unfinished step, not responding, or unreadable) keeps its window: tell the user what it needs.")
+  .replace(' Heartbeat writes require current controller authority for that lane; never claim authority over another lane.', " A heartbeat needs no credential: name the lane's connection when you use the connection list, and send it only for lanes you are directing.");
 // The text of the build before a stopped lane's window was protected: kept only to recognise (and upgrade) files that build wrote.
 const WAKEUP_TEXT_STOP_V1 = WAKEUP_TEXT_BEFORE_STOP.replace('reviewing the result.', 'reviewing the result.' + STOPPED_SENTENCE_V1);
 const LEGACY_COORDINATOR_WAKEUP_DISABLED_TEXT = `Coordinator wake-ups are disabled in Setup.
 Do not schedule or re-arm visible reminders. Call bridge_lanes_status only when the user asks to inspect progress or before taking an explicitly approved next action. Pi on the Side cannot push a message into this chat.`;
-const COORDINATOR_WAKEUP_DISABLED_TEXT = LEGACY_COORDINATOR_WAKEUP_DISABLED_TEXT
+const DISABLED_TEXT_WITH_AUTHORITY = LEGACY_COORDINATOR_WAKEUP_DISABLED_TEXT
   + '\nBefore explicitly approved bridge work, refresh bridge_coordinator_heartbeat for each relevant lane using current controller authority (include its connection name in registry mode), then call bridge_lanes_status. Refresh each relevant heartbeat every cycle and at least every 120 seconds during long coordinator processing. This does not enable reminders or grant new authority.';
+const COORDINATOR_WAKEUP_DISABLED_TEXT = DISABLED_TEXT_WITH_AUTHORITY.replace('using current controller authority (include its connection name in registry mode)', '(it needs no credential; include its connection name in registry mode)');
 // Zero-token lane watcher guidance (added after the first wake-up text shipped; older generated
 // files without it are recognised and upgraded in place, never treated as user edits).
 const WATCH_TEXT_V1 = '\nLane watcher (zero tokens): every OMP lane started with the Pi on the Side launcher logs IDLE, BUSY, RESULT and GONE lines on this PC within about 15 seconds. Make each scheduled reminder do ONLY this: call bridge_lane_watch_lines, or, if you can run local commands, the exact watch-lines command shown by Setup. If it returns no lines, reply with nothing and stop. If it returns IDLE, RESULT or GONE lines, call bridge_lanes_status and continue the wake-up protocol above. BUSY lines are informational. A process on the PC cannot wake you: this check runs only when your own scheduler runs the reminder, so the real worst-case delay is the reminder interval plus about 15 seconds, plus your own run time.';
@@ -80,10 +87,12 @@ const WATCH_TEXT_V2 = WATCH_TEXT_V1.replace('IDLE, BUSY, RESULT and GONE lines',
 // The third wording also names the EXPIRED line (a queued task whose time ran out): the person has to be told.
 const WATCH_TEXT_V3 = WATCH_TEXT_V2.replace('RESULT, GONE and ERROR lines', 'RESULT, GONE, ERROR and EXPIRED lines').replace('If it returns IDLE, RESULT or GONE lines', 'If it returns IDLE, RESULT, GONE or EXPIRED lines')
   .replace('BUSY lines are informational.', 'BUSY lines are informational. An EXPIRED line means a queued task was not started because its time ran out: tell the user and say it has to be queued again.');
-// The newest wording names every kind of line watch-lines returns.
-const WATCH_TEXT = WATCH_TEXT_V3.replace('RESULT, GONE, ERROR and EXPIRED lines', 'STOPPED, QUESTION, NOTRESPONDING, RECOVER, OWNERNEEDED, RESULT, GONE, ERROR, EXPIRED and ADVISOR lines')
+// The fourth wording names every kind of line watch-lines returns.
+const WATCH_TEXT_V4 = WATCH_TEXT_V3.replace('RESULT, GONE, ERROR and EXPIRED lines', 'STOPPED, QUESTION, NOTRESPONDING, RECOVER, OWNERNEEDED, RESULT, GONE, ERROR, EXPIRED and ADVISOR lines')
   .replace('If it returns IDLE, RESULT, GONE or EXPIRED lines', 'If it returns IDLE, STOPPED, QUESTION, NOTRESPONDING, RESULT, GONE or EXPIRED lines')
   .replace('An ERROR line means the watcher could not read its files:', 'STOPPED, QUESTION and NOTRESPONDING lines are lanes that need a person: tell the user, and do not retry, requeue or close the lane yourself. A RECOVER line means the watcher is about to recover the lane by itself; an OWNERNEEDED line means it gave up, so tell the user. An ADVISOR line is about advisor notes or a change of advisor model; ADVISOR act=limit means notes were left unanswered, so read them before you call the lane done. An ERROR line means the watcher could not read its files or an automatic recovery did not work:');
+// The earlier wordings pointed to a command "shown by Setup" that Setup's screen never showed.
+const WATCH_TEXT = WATCH_TEXT_V4.replace('the exact watch-lines command shown by Setup', 'run `pots watch-lines "<Assistant folder>"` (`pots install --details` lists that folder)');
 const WATCH_CLIENT_TEXT = {
   'claude-skill.md': '\nSchedule the shortest repeating reminder your Claude client allows, with this prompt: "Pi on the Side check: call bridge_lane_watch_lines. No lines: say nothing and stop. Lines: follow the coordinator protocol."',
   'chatgpt-custom-instructions.txt': '\nChatGPT reaches this PC only through its local desktop connection. A ChatGPT scheduled task that runs in the cloud cannot call bridge_lane_watch_lines or reach this PC; use this reminder only in a session that has the local connection open, or use the opt-in CLI resume described in the Pi on the Side docs.',
@@ -93,23 +102,20 @@ async function installCoordinatorInstructions(root, clients, wakeupsEnabled, per
   const directory = path.join(root, 'coordinator-instructions');
   if (!await exists(directory)) { await fs.mkdir(directory); await permissions.protect(directory, true); }
   else { await plain(directory, true); await permissions.verify(directory, false); }
-  // `stage`: 0 = current text, 1 = the text before a stopped lane's window was protected, 2 = the text before any stopped-lane sentence.
+  // `stage`: 0 = current text, 1 = the text that closed every lane needing attention, 2 = the text before a stopped lane's window was protected,
+  // 3 = the text before any stopped-lane sentence.
+  const titled = (name, text) => (name === 'claude-skill.md' ? '# Pi on the Side coordinator\n\n' : '') + text + '\n';
   const contentFor = (name, enabled, prior = false, watch = WATCH_TEXT, oldInterval = false, stage = 0) => {
     const rule = enabled && !prior ? '\nSchedule exactly one next wake-up; before scheduling, list and delete other pending ones. If this invocation has a watchdog-bound cycleId, retain that original ID and authority path in every reminder. Before reading the handoff, doing work or scheduling, compare it with the current version-2 state.json cycleId; never adopt a newer ID. A stale, missing, malformed or unreadable authority exits with exactly one line: POTS resume superseded or unavailable. Do no work or rearming in that case. If reminder listing/cancellation is unavailable, report the limitation rather than claiming the queue is clear.' : '';
-    const base = [COORDINATOR_WAKEUP_TEXT, WAKEUP_TEXT_STOP_V1, WAKEUP_TEXT_BEFORE_STOP][stage];
+    const base = [COORDINATOR_WAKEUP_TEXT, WAKEUP_TEXT_CLOSE_ALL, WAKEUP_TEXT_STOP_V1, WAKEUP_TEXT_BEFORE_STOP][stage];
     const wakeText = oldInterval ? base.replace(NEW_INTERVAL, OLD_INTERVAL) : base;
-    const text = (enabled ? wakeText + (watch ? watch + WATCH_CLIENT_TEXT[name] : '') : COORDINATOR_WAKEUP_DISABLED_TEXT) + rule + '\n';
-    return name === 'claude-skill.md' ? '# Pi on the Side coordinator\n\n' + text : text;
-  };
-  const legacyFor = (name, enabled) => {
-    const text = (enabled ? LEGACY_COORDINATOR_WAKEUP_TEXT : LEGACY_COORDINATOR_WAKEUP_DISABLED_TEXT) + '\n';
-    return name === 'claude-skill.md' ? '# Pi on the Side coordinator\n\n' + text : text;
+    return titled(name, (enabled ? wakeText + (watch ? watch + WATCH_CLIENT_TEXT[name] : '') : COORDINATOR_WAKEUP_DISABLED_TEXT) + rule);
   };
   // Every text an earlier Setup wrote is one combination of: wake-ups on or off, the wake-up rule line, the lane-watcher text, the stopped-lane sentence and
   // the old interval wording (or the very first wording). Only a file that is exactly one of them is Setup's own and may be replaced
   // or removed. Any other file (the owner's, or one this does not know) is kept as it is and never blocks the upgrade.
-  const everWritten = name => new Set([legacyFor(name, true), legacyFor(name, false), contentFor(name, false),
-    ...[true, false].flatMap(prior => [WATCH_TEXT, WATCH_TEXT_V3, WATCH_TEXT_V2, WATCH_TEXT_V1, ''].flatMap(watch => [true, false].flatMap(oldInterval => [0, 1, 2].map(stage => contentFor(name, true, prior, watch, oldInterval, stage)))))]);
+  const everWritten = name => new Set([...[LEGACY_COORDINATOR_WAKEUP_TEXT, LEGACY_COORDINATOR_WAKEUP_DISABLED_TEXT, DISABLED_TEXT_WITH_AUTHORITY].map(text => titled(name, text)), contentFor(name, false),
+    ...[true, false].flatMap(prior => [WATCH_TEXT, WATCH_TEXT_V4, WATCH_TEXT_V3, WATCH_TEXT_V2, WATCH_TEXT_V1, ''].flatMap(watch => [true, false].flatMap(oldInterval => [0, 1, 2, 3].map(stage => contentFor(name, true, prior, watch, oldInterval, stage)))))]);
   const files = [];
   if (clients === 'claude' || clients === 'both') files.push('claude-skill.md');
   if (clients === 'chatgpt' || clients === 'both') files.push('chatgpt-custom-instructions.txt');

@@ -930,7 +930,8 @@ test('the coordinator text of the earlier 0.2.23 build is upgraded in place to t
   const f = await fixture(t); await f.run({});
   const file = path.join(f.root, 'coordinator-instructions', 'claude-skill.md'), current = await fs.readFile(file, 'utf8');
   assert.match(current, /EXPIRED line means a queued task was not started/);
-  const earlier = current.replace('STOPPED, QUESTION, NOTRESPONDING, RECOVER, OWNERNEEDED, RESULT, GONE, ERROR, EXPIRED and ADVISOR lines', 'RESULT, GONE and ERROR lines')
+  const earlier = current.replace('run `pots watch-lines "<Assistant folder>"` (`pots install --details` lists that folder)', 'the exact watch-lines command shown by Setup')
+    .replace('STOPPED, QUESTION, NOTRESPONDING, RECOVER, OWNERNEEDED, RESULT, GONE, ERROR, EXPIRED and ADVISOR lines', 'RESULT, GONE and ERROR lines')
     .replace('IDLE, STOPPED, QUESTION, NOTRESPONDING, RESULT, GONE or EXPIRED lines', 'IDLE, RESULT or GONE lines')
     .replace(/STOPPED, QUESTION and NOTRESPONDING lines are .*?did not work:/, 'An ERROR line means the watcher could not read its files:')
     .replace(' An EXPIRED line means a queued task was not started because its time ran out: tell the user and say it has to be queued again.', '');
@@ -941,20 +942,34 @@ test('the coordinator text of the earlier 0.2.23 build is upgraded in place to t
   assert.ok(!again.summary.some(line => /Setup did not touch/.test(line)), 'it was not treated as the person\'s own edit');
 });
 
-test('the coordinator text of the earlier builds is upgraded in place in both files, not kept as an edited file, and never tells the assistant to close a stopped lane\'s window', async t => {
+test('the coordinator text of the earlier builds is upgraded in place in both files, not kept as an edited file, and closes only a finished lane\'s window', async t => {
   const sentence = ' A stopped lane (stopped is true) is continued with `pots lane restore <name>`, or with `/bridge status` then `/bridge enable` in its window if that window is still open; never queue a new step on it and never close its window.';
-  const earlier = [' A stopped lane (stopped is true) is continued with `pots lane restore <name>`; never queue a new step on it.', ''];
-  for (const before of earlier) {
+  // The texts earlier builds wrote: close every lane needing attention, hold controller authority for a heartbeat, a watch command "shown by Setup".
+  const previousBuild = text => text.replace(', and queue the next approved step', ", close that lane's OMP window, and queue the next approved step")
+    .replace(/ Close a lane's OMP window only when .*? tell the user what it needs\./, '')
+    .replace(/ A heartbeat needs no credential: .*? for lanes you are directing\./, ' Heartbeat writes require current controller authority for that lane; never claim authority over another lane.')
+    .replace('run `pots watch-lines "<Assistant folder>"` (`pots install --details` lists that folder)', 'the exact watch-lines command shown by Setup');
+  const both = ['claude-skill.md', 'chatgpt-custom-instructions.txt'];
+  for (const before of [sentence, ' A stopped lane (stopped is true) is continued with `pots lane restore <name>`; never queue a new step on it.', '']) {
     const f = await fixture(t); await f.run({ clients: 'both' });
-    for (const name of ['claude-skill.md', 'chatgpt-custom-instructions.txt']) {
-      const file = path.join(f.root, 'coordinator-instructions', name), current = await fs.readFile(file, 'utf8');
-      assert.ok(current.includes(sentence), name + ' names the stopped-lane rule');
-      await fs.writeFile(file, current.replace(sentence, before));
+    const read = name => fs.readFile(path.join(f.root, 'coordinator-instructions', name), 'utf8'), current = {};
+    for (const name of both) {
+      current[name] = await read(name);
+      assert.ok(current[name].includes(sentence), name + ' names the stopped-lane rule');
+      assert.doesNotMatch(current[name], /close that lane's OMP window, and queue|controller authority|shown by Setup/, name);
+      assert.match(current[name], /Close a lane's OMP window only when it is finished/, name);
+      await fs.writeFile(path.join(f.root, 'coordinator-instructions', name), previousBuild(current[name]).replace(sentence, before));
     }
     const again = await f.run({ clients: 'both' });
-    for (const name of ['claude-skill.md', 'chatgpt-custom-instructions.txt']) assert.ok((await fs.readFile(path.join(f.root, 'coordinator-instructions', name), 'utf8')).includes(sentence), name + ' was upgraded');
+    for (const name of both) assert.equal(await read(name), current[name], name + ' was upgraded');
     assert.ok(!again.summary.some(line => /Setup did not touch/.test(line)), 'it was not treated as the person\'s own edit');
   }
+  const off = await fixture(t); await off.run({ clients: 'claude', coordinatorWakeups: false });
+  const file = path.join(off.root, 'coordinator-instructions', 'claude-skill.md'), current = await fs.readFile(file, 'utf8');
+  assert.doesNotMatch(current, /controller authority/);
+  await fs.writeFile(file, current.replace('(it needs no credential; include its connection name in registry mode)', 'using current controller authority (include its connection name in registry mode)'));
+  await off.run({ clients: 'claude', coordinatorWakeups: false });
+  assert.equal(await fs.readFile(file, 'utf8'), current);
 });
 
 test('an install that already exists says only what is true when it is repeated with a different choice', async t => {
