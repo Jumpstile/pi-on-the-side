@@ -27,7 +27,7 @@ Use `node bin/bridge.mjs status "<state-folder>"`. No receipt means queued, not 
 | queue doesn't advance | Check OMP is running, idle and has no pending messages; inspect failed or malformed receipts (queued plans wait about 5 seconds behind them), expiry and cancellation |
 | file/path rejected | Replace symlink/junction/shared roots with a new plain private local directory; never weaken checks |
 | `EPERM` when `npm test` spawns | On the tested Node 26 runtime try `node --test --test-isolation=none`; Node 22.23.3 lacks that option. CLI/probe tests still require an authorized child-process-capable environment |
-| queue capacity reached | The project holds 128 unfinished tasks. Finished tasks free room by themselves (the oldest finished task's plan is retired; its receipt stays). A task whose time ran out before it started counts as finished here; it is recorded as expired first. Wait for queued tasks to finish, or cancel some with `pots cancel` (OMP must be running to close them), then queue again. Never reuse old IDs |
+| queue capacity reached | The project holds 128 unfinished tasks. Finished tasks free room by themselves (the oldest finished task's plan is retired; its receipt stays). A task that was cancelled, or whose time ran out, before it started counts as finished here; it is recorded as cancelled or expired first. Wait for queued tasks to finish, or cancel some with `pots cancel`, then queue again. Never reuse old IDs |
 | provider unavailable or quota exhausted | Use OMP's supported provider workflow. This bridge cannot restore unavailable model service or bypass quotas |
 | persistence failure | Stop, inspect private state/storage. Do not delete the receipt/lock or resend to manufacture success |
 

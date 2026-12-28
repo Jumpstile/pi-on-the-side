@@ -24,6 +24,14 @@ test('a queue full of tasks that ran out of time before they started still takes
   assert.equal(gone.length, 1); assert.ok(kept.includes(next.id));
   assert.equal((await later.receipt(gone[0])).reason, 'expired_before_submission');
 });
+test('a queue full of cancelled tasks that never started still takes a new one, also while the lane is not running', async t => {
+  const s = await setup(t), old = [];
+  for (let i = 0; i < 128; i++) { const p = value(); await s.store.enqueue(p); await s.store.abort(p.id); old.push(p.id); }
+  const next = value(); await s.store.enqueue(next);
+  const kept = await s.store.ids(), gone = old.filter(id => !kept.includes(id));
+  assert.equal(gone.length, 1); assert.ok(kept.includes(next.id));
+  assert.equal((await s.store.receipt(gone[0])).reason, 'cancelled_before_submission');
+});
 async function setup(t, overrides = {}) {
   const base = await fs.mkdtemp(path.join(os.tmpdir(), 'omp-bridge-test-'));
   // node:test runs t.after hooks FIFO; keep one LIFO stack so every supervisor
