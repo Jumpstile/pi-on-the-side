@@ -1,7 +1,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { isModelSelector, isStaleLock, LaneEvents, ownerRunning, plain, readJson, UUID } from './control.mjs';
+import { isModelSelector, isStaleLock, LaneEvents, ownerRunning, plain, readJson, startingPid, UUID } from './control.mjs';
 import { COMMANDS, isFinishedView, say } from './commands.mjs';
 import { withWriter } from './controller.mjs';
 import { exists } from './setup.mjs';
@@ -390,11 +390,13 @@ async function laneSummary({ store, lockFile, launch }, connection) {
   const lock = await laneSessionLock(store), alive = lock !== null;
   // Whether a bridge runs this lane now, by the rule `pots lane list` uses: its lock is there and not left over (also when it cannot be read).
   const laneUp = alive || await exists(lockFile) && !await isStaleLock(lockFile);
+  // A lane a command is opening now is neither running nor stopped: nothing is to be restored or recovered.
+  const starting = !laneUp && await startingPid(store.config.root) !== null;
   // The OMP that wrote a row is gone when no program has its process number, or another program has it now.
   const pidGone = async row => row.pid !== lock?.pid && !await ownerRunning(row.pid, row.time, { now: store.now });
-  const goneUnexpectedly = lastState?.event === 'busy' && (!laneUp || await pidGone(lastState) ||
+  const goneUnexpectedly = !starting && lastState?.event === 'busy' && (!laneUp || await pidGone(lastState) ||
     (diagnosticRow?.supervisorClosed === true && diagnosticRow.observedAt >= lastState.time));
-  const status = goneUnexpectedly ? 'gone' : lastState?.event === 'busy' ? 'busy' : 'idle';
+  const status = goneUnexpectedly ? 'gone' : lastState?.event === 'busy' && !starting ? 'busy' : 'idle';
   // A plan that was running when its bridge stopped (OMP restarted, crashed or was closed, or only the bridge was switched off) and never finished: no bridge runs the lane, or the OMP process that wrote the last state is gone.
   const running = receipts.find(row => ['reserved','submitting','submitted','waiting'].includes(row.state));
   const eventReceipt = lastEvent?.planId && receipts.find(row => row.id === lastEvent.planId);
@@ -406,7 +408,7 @@ async function laneSummary({ store, lockFile, launch }, connection) {
   const reasonSource = eventReceipt || (lastEvent?.state ? lastEvent : lastEvent?.event === 'busy' ? null : lastReceipt);
   const lastPlanContinued = lastPlanState === 'failed' && continuedEnd(reasonSource);
   const lastPlanReason = ['failed','malformed','aborted','expired'].includes(lastPlanState) ? planReasonWords(reasonSource?.reason, reasonSource?.resumed === true, lastPlanContinued) : null;
-  const stopped = Boolean(running) && lastPlanState !== 'completed' && (!laneUp || (lastState !== undefined && await pidGone(lastState)));
+  const stopped = !starting && Boolean(running) && lastPlanState !== 'completed' && (!laneUp || (lastState !== undefined && await pidGone(lastState)));
   const finishedIdle = status === 'idle' && ['completed','failed','aborted','expired','malformed'].includes(lastPlanState);
   // `actual` is OMP's own live report written by the adapter each sample; the last
   // switch row supplies what was requested and whether OMP proved it.
@@ -456,8 +458,8 @@ async function laneSummary({ store, lockFile, launch }, connection) {
   const eventId = needsAttention && UUID.test(store.config.sessionId) && facts.length
     ? crypto.createHash('sha256').update(JSON.stringify([1, store.config.sessionId, facts])).digest('hex') : null;
   // An idle lane with no bridge running it is said to be not running. The facts above keep `status`: a result of a lane that was closed afterwards is still news.
-  return { connection, lane: store.config.sessionId, status: status === 'idle' && !laneUp ? 'not_running' : status, lastEventTime: lastEvent?.time ?? null,
-    lastPlanId, lastPlanState, ...(lastPlanContinued ? { lastPlanContinued } : {}), ...(lastPlanReason ? { lastPlanReason } : {}), queuedCount, ...(queuedCount > 0 && !alive ? { queuedNote: NOT_RUNNING_NOTE } : {}),
+  return { connection, lane: store.config.sessionId, status: starting ? 'starting' : status === 'idle' && !laneUp ? 'not_running' : status, lastEventTime: lastEvent?.time ?? null,
+    lastPlanId, lastPlanState, ...(lastPlanContinued ? { lastPlanContinued } : {}), ...(lastPlanReason ? { lastPlanReason } : {}), queuedCount, ...(queuedCount > 0 && !alive && !starting ? { queuedNote: NOT_RUNNING_NOTE } : {}),
     needsAttention, eventId, model, ...(commands ? { commands } : {}), ...(notice ? { notice } : {}), ...(recovery ? { recovery } : {}), ...(restoredAt ? { restoredAt } : {}), ...(releasedAt ? { releasedAt } : {}), ...(stopped ? { stopped: true, next: connection === 'default' ? 'Stopped: a task was running and no bridge is running it any more. Next: this lane is not a named connection, so run pots install, then pots status to see its name.' : `Stopped: a task was running and no bridge is running it any more. Next: run pots lane restore ${connection} to continue it.` } : {}), ...(unreadable.length ? { unreadable } : {}) };
 }
 // The one event id of a lane whose files cannot be read. The watchdog forgets it once the lane reads normally, so a later failure wakes the coordinator again.
@@ -478,7 +480,7 @@ export async function lanesStatus(connections, { internal = false } = {}) {
     try { summary = await laneSummary(row.loaded, row.name); } catch { summary = unreadableLane(row.loaded, row.name); }
     const { lane, ...visible } = summary; lanes.push(internal ? { lane, ...visible } : visible);
   }
-  const anyRunning = lanes.some(row => row.status === 'busy');
+  const anyRunning = lanes.some(row => row.status === 'busy' || row.status === 'starting');
   return { lanes, anyRunning, nextWakeUpSeconds: anyRunning ? 120 : null,
     note: 'Read-only state summary. Every finished plan has a definite state (completed, failed, malformed, aborted or expired) with a plain reason; none is ever replayed, and a plan that did not complete holds queued plans for only a few seconds. Schedule any wake-up at the shortest interval your client allows; nextWakeUpSeconds is only a ceiling.' };
 }
@@ -565,7 +567,8 @@ export async function laneBriefs(connections, names, closed = []) {
     if (!row) return { lane: name, state: closed.some(item => item.name === name) ? `closed because it had finished; bring it back with pots lane restore ${name}` : 'not on the lane list' };
     const advisor = await advisorBrief({ root: roots.get(name), sessionFile: sessions.get(name) }).catch(() => undefined);
     const state = row.status === 'unknown' ? 'unreadable' : row.stopped ? 'stopped: a task was running and no bridge is running it' : row.status === 'gone' ? 'lost: OMP ended while working'
-      : row.status === 'not_running' ? `not running${name === 'default' ? '' : ` (to bring it back: pots lane restore ${name})`}` : row.notice?.text ?? row.status;
+      : row.status === 'starting' ? 'starting: OMP is being opened; check again in a minute'
+        : row.status === 'not_running' ? `not running${name === 'default' ? '' : ` (to bring it back: pots lane restore ${name})`}` : row.notice?.text ?? row.status;
     const now = Date.now(), store = stores.get(name), sessionFile = sessions.get(name);
     const lock = row.status === 'idle' || row.status === 'busy' ? await laneSessionLock(store).catch(() => null) : null; // the OMP running now
     const turn = row.status === 'busy' && !row.stopped && row.notice?.kind !== 'unconfirmed' ? await turnWords(store, sessionFile, now, lock?.pid).catch(() => undefined) : undefined;

@@ -10,6 +10,7 @@
 - Fixed: a task could be recorded as failed although OMP had taken it, when OMP was slow or raised an error while taking it. It now shows as not confirmed, is never sent again, and ends when OMP's own run for it ends, you cancel it or its time runs out.
 - Fixed: a task could stay running past its time limit when OMP never saved its end, so the next waiting task never started. It now ends as expired on time.
 - Fixed: a task cancelled before it started could keep showing as waiting, and keep its place in the queue, while the lane held tasks back.
+- Fixed: a lane that was still being opened could be shown as not running, offered for restore or taken off the list. It now shows as starting.
 
 ## 1.0.27
 

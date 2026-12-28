@@ -5,7 +5,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
-import { config, initialize, isStaleLock, planStepText, readJson, removeStaleLock, Store, plain, unlinkRetry, writeJson, QUEUE_LIMIT_MS } from './control.mjs';
+import { clearStarting, config, initialize, isStaleLock, markStarting, planStepText, readJson, removeStaleLock, startingPid, Store, plain, unlinkRetry, writeJson, QUEUE_LIMIT_MS } from './control.mjs';
 import { hasReplySince, hasSavedUserTurn, LANE_ERRORS, laneBriefs, laneSessionRunning, lanesStatus, NOT_RUNNING_NOTE, NOT_RUNNING_WARNING, planBusy, readDiagnostic, requireModelProven, startLaneTask, switchModel, unstartedPlans, UNSTARTED_TEXT } from './lane-status.mjs';
 import { ADVISOR_LOOK_MS, advisorNext, advisorStateFor, advisorStep, readAdvisorModel, readAdvisorState, readAdvisorView, readStarterRecord, writeAdvisorState } from './lane-advisor.mjs';
 import { followUpText, newLane, openLaneWindow, starterArgs, defaultRun } from './lane-new.mjs';
@@ -114,7 +114,9 @@ const LANE_STILL_RUNNING = 'This lane is still running in an OMP window, so noth
 const LANE_NOT_PROVEN = 'OMP could not say whether this lane is still running, or this OMP is too old to continue a stopped lane, so nothing was started. Next: update OMP, or start a new lane for the project.';
 const LANE_NO_SESSION = 'This lane\'s saved OMP session could not be found or read, so it cannot be continued. Next: start a new lane for the project.';
 const BAD_LIMITS = 'The limits were not understood, so nothing was started. Use --warn-cost <dollars>, --max-cost <dollars> and --max-time <time such as 30m or 2h>, each at most once.';
-const PLAIN = new Set([NOT_INSTALLED, BOTH_WAKEUP_FLAGS, OFF_WITH_RESUME, NO_SUCH_TASK, LANE_STILL_RUNNING, LANE_NOT_PROVEN, LANE_NO_SESSION, BAD_LIMITS, COMMAND_IN_TASK, ...Object.values(QUEUE_REFUSED)]);
+const LANE_STARTING = 'This lane is being opened right now, so nothing was changed. Next: wait a minute, then run pots lane list to see it.';
+const STARTING_NOTE = 'This lane is being opened now; the task is saved and the lane picks it up once OMP is ready.';
+const PLAIN = new Set([NOT_INSTALLED, BOTH_WAKEUP_FLAGS, OFF_WITH_RESUME, NO_SUCH_TASK, LANE_STILL_RUNNING, LANE_NOT_PROVEN, LANE_NO_SESSION, LANE_STARTING, BAD_LIMITS, COMMAND_IN_TASK, ...Object.values(QUEUE_REFUSED)]);
 // Optional limits go to OMP as they are; none is set unless the person asks.
 const LIMIT_FLAGS = { '--warn-cost': /^\d+(\.\d+)?$/, '--max-cost': /^\d+(\.\d+)?$/, '--max-time': /^\d+[smh]?$/ };
 function laneLimits(flags) {
@@ -463,6 +465,8 @@ async function checkTarget(root, now) {
 // `restore` continues a stopped lane with OMP's --restore. It first proves nothing owns the session any more: OMP's own lease check, then a supervisor lock that is this lane's own and whose process is gone.
 async function freeForRestore(root, deps, readOnly = false) {
   const { settings, launch, lockFile } = await loadSetup(root, deps.now).catch(() => { throw new Error(LANE_NO_SESSION); });
+  // Another command is opening the lane now: its OMP may not hold the session yet, so a second one must not start.
+  if (![null, process.pid].includes(await startingPid(settings.root))) throw new Error(LANE_STARTING);
   const state = await deps.lease(launch.executable, settings.sessionId).catch(() => { throw new Error(LANE_NOT_PROVEN); });
   if (state.held.includes(settings.sessionId)) throw new Error(LANE_STILL_RUNNING);
   if (state.unknown.includes(settings.sessionId)) throw new Error(LANE_NOT_PROVEN);
@@ -487,7 +491,8 @@ async function refreshNode(deps) {
 async function start(target, confirm, deps, { restore = false, limits: given = [], relist, noUpdate = false, laneName } = {}) {
   const root = path.resolve(target);
   if (confirm) await refreshNode(deps);
-  if (restore) { await freeForRestore(root, deps); await relist?.(); }
+  // The lane is noted as being opened before it goes back on the list, so nothing takes it for stopped meanwhile.
+  if (restore) { await freeForRestore(root, deps); await markStarting(root); await relist?.(); }
   const current = await checkTarget(root, deps.now);
   const { settings, launch } = current;
   // A restore without limits of its own keeps the ones the lane was started with.
@@ -542,6 +547,7 @@ async function start(target, confirm, deps, { restore = false, limits: given = [
       ], update }, null, 2));
     return 0;
   }
+  await markStarting(settings.root).catch(() => {});
   if (update) deps.stderr(`Update ${update.status}${update.reason ? ` (${update.reason})` : ''}: ${update.note}`);
   if (extra.files.length) deps.stderr(`Extra OMP extensions added to this lane: ${extra.files.join(', ')}.`);
   for (const note of extra.notes) deps.stderr(note);
@@ -713,6 +719,7 @@ async function start(target, confirm, deps, { restore = false, limits: given = [
   };
   try {
     for (;;) {
+      if (attempt || again) await markStarting(settings.root).catch(() => {});
       code = await deps.launch({ executable: launch.executable, args: attempt || again ? argsFor(true) : args, cwd: settings.cwd,
         env: { ...withoutControllerSecret(planLogin ? planEnv(process.env) : process.env), ...environment, ...(attempt || again ? { OMP_BRIDGE_RESTORED: '1' } : {}) }, onSpawn: (pid, stop) => {
           watch.setChildPid(pid, Boolean(attempt || again)); stopChild = stop; currentPid = Number.isSafeInteger(pid) ? pid : undefined; childSince = deps.now();
@@ -722,6 +729,7 @@ async function start(target, confirm, deps, { restore = false, limits: given = [
           }
         } });
       stopChild = null; currentPid = undefined;
+      await clearStarting(settings.root).catch(() => {}); // that OMP has ended, so this command is no longer opening the lane
       if (attempt) { attempt.active = false; await followUp; attempt.resolve({ ok: false, step: 'exited' }); }
       // Only the child the watcher asked to close is put back.
       attempt = pendingRestart;
@@ -753,6 +761,7 @@ async function start(target, confirm, deps, { restore = false, limits: given = [
     if (closeTimer) clearInterval(closeTimer);
     await followUp;
     attempt?.resolve({ ok: false, step: 'restore' }); pendingRestart?.resolve({ ok: false, step: 'restore' });
+    await clearStarting(settings.root).catch(() => {});
     await watch.stop({ exitCode: code }).catch(() => {});
   }
 }
@@ -786,6 +795,13 @@ async function toldClosed(store, deps, name) {
   if (!await closeMarked(store.config.root)) return false;
   deps.stderr(`${name ? `Lane ${name}` : 'This lane'} was closed because it had finished. The task is saved and waits up to 24 hours. Next: run pots lane list. If ${name ?? 'the lane'} is not running there, run pots lane restore ${name ?? '<lane-name>'} and it starts the task.`);
   return true;
+}
+
+// After a task was queued for a lane no bridge runs yet: one being opened takes it by itself; any other waits for a restore (exit 3).
+async function notRunning(store, deps) {
+  if (await startingPid(store.config.root) !== null) { deps.stderr(STARTING_NOTE); return 0; }
+  deps.stderr(NOT_RUNNING_WARNING);
+  return 3;
 }
 
 // A lane on the list, loaded, by its name; undefined when there is no lane of that name or it cannot be read.
@@ -868,7 +884,7 @@ async function dispatch(argv, deps) {
     await requireModelProven(store);
     deps.stdout(`Queued task ${await queuePrompt(store, argv[3], deps)} for lane ${name}.`);
     if (await toldClosed(store, deps, name)) return 3;
-    if (!await laneSessionRunning(store)) { deps.stderr(NOT_RUNNING_WARNING); return 3; }
+    if (!await laneSessionRunning(store)) return notRunning(store, deps);
     if ((await lanesStatus([loaded])).lanes[0]?.status === 'busy') deps.stdout(`Lane ${name} is busy now, so this task waits until its current work ends. Next: run pots lane state ${name} to see what it is doing.`);
     return 0;
   }
@@ -877,7 +893,11 @@ async function dispatch(argv, deps) {
     requireNode();
     const name = argv[2], loaded = await findLane(name, deps);
     if (!loaded) { deps.stderr(`There is no lane called ${name.slice(0, 40)} that can be read. Next: run pots lane list to see the lane names.`); return 1; }
-    if (!await laneSessionRunning(loaded.loaded.store)) { deps.stderr(`Lane ${name} is not running, so nothing was sent. Next: run pots lane restore ${name}, then run this again if it says ready to retry.`); return 1; }
+    if (!await laneSessionRunning(loaded.loaded.store)) {
+      deps.stderr(await startingPid(loaded.loaded.store.config.root) !== null ? `Lane ${name} is being opened now, so nothing was sent. Next: wait a minute, then run this again.`
+        : `Lane ${name} is not running, so nothing was sent. Next: run pots lane restore ${name}, then run this again if it says ready to retry.`);
+      return 1;
+    }
     const notice = (await lanesStatus([loaded])).lanes[0].notice;
     if (notice?.kind !== 'stopped' || !notice.ready) {
       deps.stderr(notice ? `Lane ${name}: ${notice.text}. Nothing was sent.` : `Lane ${name} did not stop because of an error, so nothing was sent. Next: run pots lane list to see what it is doing.`);
@@ -1104,7 +1124,7 @@ async function dispatch(argv, deps) {
         await requireModelProven(store); deps.stdout(await enqueue());
         if (await toldClosed(store, deps)) return 3;
         // Queued, but no running session will take it: say so, with a different exit code (3) from a plain success.
-        if (!await laneSessionRunning(store)) { deps.stderr(NOT_RUNNING_WARNING); return 3; }
+        if (!await laneSessionRunning(store)) return notRunning(store, deps);
         return 0;
       }
       // With a model the task is queued only after OMP has proven the switch (retried up to modelTries times);
@@ -1124,7 +1144,7 @@ async function dispatch(argv, deps) {
       arity(0);
       const store = await storeFor(target, deps.now);
       const rows = [];
-      const up = await laneSessionRunning(store);
+      const up = await laneSessionRunning(store) || await startingPid(store.config.root) !== null;
       for (const id of await store.ids()) {
         const receipt = await store.receipt(id);
         if (receipt) { rows.push(receipt); continue; }
@@ -1161,7 +1181,7 @@ async function dispatch(argv, deps) {
       const input = await readJson(path.resolve(rest[0]));
       deps.stdout(await write(store, deps, () => store.enqueue(input)));
       if (await toldClosed(store, deps)) return 3;
-      if (!await laneSessionRunning(store)) { deps.stderr(NOT_RUNNING_WARNING); return 3; }
+      if (!await laneSessionRunning(store)) return notRunning(store, deps);
       return 0;
     }
     case 'launch-plan': {

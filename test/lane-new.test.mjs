@@ -597,6 +597,19 @@ test('a start from a PowerShell 7 parent reads the key only with the Windows fol
   assert.match(script, /Retrieve\('OMP-Anthropic-API','api'\)[\s\S]*ANTHROPIC_API_KEY = \$k; \$env:OMP_PROFILE = 'api'/);
 });
 
+test('a lane still being opened shows as starting and cannot be taken off the list', async t => {
+  const w = await world(t); let during;
+  const made = await w.run(['docs-fix', '--task', w.task, '--folder', w.lanes], { laneOpen: async () => {
+    const run = async args => { const text = [], code = await main(args, { ...w.deps, managed: w.managed, stdout: line => text.push(line), stderr: line => text.push(line) }); return { code, text: text.join('\n') }; };
+    during = { list: await run(['lane', 'list']), close: await run(['lane', 'close', 'docs-fix']) };
+    return true;
+  } });
+  assert.equal(made.code, 0, made.err);
+  assert.match(during.list.text, /\n  docs-fix: starting; check again in a minute/);
+  assert.notEqual(during.close.code, 0);
+  assert.match(during.close.text, /Lane docs-fix is starting, so it was not closed/);
+});
+
 test('a caller whose shell uses another OMP profile still has its new session found: the folder comes from omp config path', async t => {
   const w = await creditWorld(t, false), other = path.join(w.base, 'profile-agent');
   await fs.mkdir(path.join(other, 'sessions'), { recursive: true }); w.agentFolder = other;

@@ -5,7 +5,7 @@ import path from 'node:path';
 import os from 'node:os';
 import crypto from 'node:crypto';
 import { execFile } from 'node:child_process';
-import { acquireLock, plain, readJson, same, unlinkRetry, writeJson, Store } from './control.mjs';
+import { acquireLock, clearStarting, markStarting, plain, readJson, same, unlinkRetry, writeJson, Store } from './control.mjs';
 import { sessionIdentity } from './transcript.mjs';
 import { CHECKOUT, diagnostic, discardUnstarted, exists, loadSetup, nodeSupported, requireHost, restoreConfig, setup, MESSAGES, MARKER, isManagedRoot, defaultRootBase, defaultRootStates } from './setup.mjs';
 import { createCredential, acquireController, CONTROLLER_ERRORS, CREDENTIAL_UNREADABLE } from './controller.mjs';
@@ -605,7 +605,7 @@ async function pruneUnusedStates(root) {
 // Used by Setup for every saved session it finds and by the assistant adapter for a session saved later. An existing
 // session keeps the choices it already has; a new one gets `options` or the defaults. `undo` collects the steps that put
 // a changed config back if a later step fails.
-async function bindSession({ root, credentialFile, connectionsFolder, executable, detect, options = {}, names, node, cli, undo }, selected) {
+async function bindSession({ root, credentialFile, connectionsFolder, executable, detect, options = {}, names, node, cli, undo, starting }, selected) {
   const registry = await exists(path.join(connectionsFolder, 'connections.json')) ? await readConnections(connectionsFolder) : { connections: [] };
   // A lane already on the list keeps its own folder, wherever it was added from (`connect` takes any folder).
   const prior = registry.connections.find(row => row.binding.sessionId === selected.sessionId);
@@ -634,12 +634,14 @@ async function bindSession({ root, credentialFile, connectionsFolder, executable
   const kept = names?.[selected.sessionId];
   const name = options.name || prior?.name || (NAME.test(kept ?? '') && !registry.connections.some(row => row.name === kept) ? kept : `${projectName(selected.cwd)}-${hash(selected.sessionId).slice(0, 8)}`);
   if (prior) { if (prior.name !== name) fail('existing connection differs; no binding replaced'); await loadConnection(prior); }
+  // `pots lane new`: the lane is noted as being opened before it is listed, so nothing takes it for stopped while its window comes up.
+  if (starting) await markStarting(state);
   const added = prior ? undefined : await registerConnection(connectionsFolder, name, state);
   const launcherFolder = path.join(root, 'launchers', name), launchSettings = { node, cli, state };
   let launcherPlan;
   try { launcherPlan = await planLauncher(launcherFolder, launchSettings, LAUNCH_SCRIPT, root, state, Boolean(prior)); }
   // A lane whose launcher cannot be planned must not stay on the list as a row nobody can start: take only its row off again.
-  catch (e) { if (added) await closeConnection(connectionsFolder, name, { remember: false }).catch(() => {}); throw e; }
+  catch (e) { await clearStarting(state).catch(() => {}); if (added) await closeConnection(connectionsFolder, name, { remember: false }).catch(() => {}); throw e; }
   if (launcherPlan.remove) undo?.push(() => launcherPlan.remove());
   const quote = value => "'" + value.replaceAll("'", "''") + "'";
   return { bound, launcherFolder, launcherPlan, retired: added?.retiredFinishedLanes ?? [],
@@ -1063,7 +1065,7 @@ export async function syncSessions({ connectionsFolder, credentialFile, env, hom
 // without `lock` this takes it itself and a busy lock is an EEXIST error. Returns the lane's registry row.
 export async function connectNewSession({ root, connectionsFolder, credentialFile, executable, detect, name, sessionFile, lock }) {
   const file = await fs.realpath(sessionFile), identity = await sessionIdentity(file);
-  const context = { root, credentialFile, connectionsFolder, executable, detect, options: { name }, node: process.execPath, cli: path.join(runtimeTarget(root), 'bridge.mjs') };
+  const context = { root, credentialFile, connectionsFolder, executable, detect, options: { name }, node: process.execPath, cli: path.join(runtimeTarget(root), 'bridge.mjs'), starting: true };
   const lockFile = path.join(root, 'setup.lock'), own = lock ? null : await acquireLock(lockFile);
   try { const bound = await bindSession(context, { file, ...identity }); return { ...bound.row, retired: bound.retired }; }
   finally { if (own) { await own.close(); await unlinkRetry(lockFile); } }

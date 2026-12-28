@@ -2,7 +2,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
-import { acquireLock, plain, readJson, same, unlinkRetry, writeJson } from './control.mjs';
+import { acquireLock, clearStarting, plain, readJson, same, unlinkRetry, writeJson } from './control.mjs';
 import { withoutControllerSecret, LANE_WRITE_REFUSED } from './controller.mjs';
 import { NAME, BAD_LANE_NAME, closeConnection, readConnections, savedLaneState } from './connections.mjs';
 import { connectNewSession, discoverSessions, inside } from './autosetup.mjs';
@@ -218,7 +218,7 @@ const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
 export async function newLane(argv, deps, host) {
   const flags = parseFlags(argv);
   if (!flags) { deps.stderr(LANE_NEW_MESSAGES.USAGE_NEW); return 2; }
-  const env = deps.env ?? process.env, left = []; let acted = false;
+  const env = deps.env ?? process.env, left = []; let acted = false, opening;
   try {
     if (host.insideLane()) throw stop(LANE_WRITE_REFUSED);
     const found = await readStarterSettings(host.root), { settings } = found;
@@ -295,10 +295,12 @@ export async function newLane(argv, deps, host) {
       sessionFile = picked[0].file;
       left.push(`the new OMP session ${picked[0].sessionId} (OMP keeps it; it is not on the lane list)`);
       row = await connectNewSession({ root: host.root, connectionsFolder: registry, credentialFile: path.join(host.root, 'credentials', 'controller.json'), executable: omp, detect: deps.detect, name: flags.name, sessionFile, lock });
+      opening = row.stateFolder;
       left.push(`the lane's saved state ${row.stateFolder}, its launcher ${path.dirname(row.launcher)} and its starter files ${starterFolder(row.stateFolder)}`);
       try { await writeStarterFiles({ row, name: flags.name, work, chosen, followUps, rules: found.rules, roles: read.roles, task, credit: billing?.use === true }); }
       catch (error) {
         // The record is written last, so a lane without it is not started with the rules and is not a lane Pi on the Side can run as started here.
+        await clearStarting(row.stateFolder).catch(() => {});
         const off = await closeConnection(registry, flags.name).then(() => true, () => false);
         left.push(off ? `lane ${flags.name} was taken off the list again, but its saved state keeps the name, so use another lane name` : `lane ${flags.name} may still be on your list without its starter files (that could not be confirmed); do not use it, and use another lane name; ask Pi on the Side to close it later with pots lane close ${flags.name} (it may refuse if it is your only lane)`);
         throw error;
@@ -335,6 +337,9 @@ export async function newLane(argv, deps, host) {
     const text = error?.stop ? error.message : host.describe(error);
     deps.stderr(acted && !/Nothing was left behind|Left behind:/.test(text) ? `${text} ${undone(left)}` : text);
     return error?.stop ? error.code : 1;
+  } finally {
+    // Whatever happened, this command is no longer opening the lane (the lane's own window keeps its own note).
+    if (opening) await clearStarting(opening).catch(() => {});
   }
 }
 // After a failure that came after the lane folder was published, nothing in it is deleted (a link swapped into it could make that delete somebody else's file), so the message names what stays.

@@ -1,6 +1,6 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import {acquireLock,isStaleLock,plain,readJson,Store,unlinkRetry,writeJson,same} from './control.mjs';
+import {acquireLock,isStaleLock,plain,readJson,startingPid,Store,unlinkRetry,writeJson,same} from './control.mjs';
 import {loadSetup,exists,CHECKOUT,MESSAGES} from './setup.mjs';
 import {CONTROLLER_RECORD_NOT_FILE} from './controller.mjs';
 import {starterFolder} from './lane-advisor.mjs';
@@ -81,8 +81,8 @@ async function acquire(lock,tries=100,delayMs=50){
   await sleep(delayMs);
  }
 }
-// A lane is running while its supervisor lock names a live process. Anything that cannot be read counts as running,
-// so a lane is never taken off the list on a guess. `newest` is the last time any of its files changed.
+// A lane is running while its supervisor lock names a live process, or while a command is opening it (`starting`). Anything that cannot be read
+// counts as running, so a lane is never taken off the list on a guess. `newest` is the last time any of its files changed.
 async function laneState(row,now){
  let newest=0;
  const touch=async file=>{try{newest=Math.max(newest,(await fs.lstat(file)).mtimeMs);return true;}catch(e){if(e.code==='ENOENT')return false;throw e;}};
@@ -90,6 +90,7 @@ async function laneState(row,now){
   const lock=path.join(row.root,`supervisor-${row.binding.sessionId}.lock`);
   const locked=await touch(lock);
   if(locked&&!await isStaleLock(lock))return {running:true};
+  if(await startingPid(row.root)!==null)return {running:true,starting:true};
   // config.json is left out: an install or upgrade rewrites it, which is not the lane doing anything.
   for(const name of ['control/lane-events.jsonl','plans','receipts'])await touch(path.join(row.root,name));
   const list=name=>fs.readdir(path.join(row.root,name)).catch(e=>{if(e.code==='ENOENT')return [];throw e;});
@@ -170,7 +171,9 @@ export async function closeConnection(rootArg,name,{write=writeJson,remember=tru
   const old=await readConnections(root,{tries:1}),row=old.connections.find(r=>r.name===name);
   if(!row)throw say('There is no lane with that name on the list. Next: run pots lane list to see the lane names. Nothing was changed.');
   if(old.connections.length===1)throw say('That is the only lane on the list, and the list cannot be empty, so it was not closed. Nothing was changed.');
-  if((await laneState(row,Date.now())).running)throw say(`Lane ${name} is running, so it was not closed. Next: close its OMP window, then run this command again. Nothing was changed.`);
+  const state=await laneState(row,Date.now());
+  if(state.starting)throw say(`Lane ${name} is starting, so it was not closed. Next: wait a minute, then run this command again. Nothing was changed.`);
+  if(state.running)throw say(`Lane ${name} is running, so it was not closed. Next: close its OMP window, then run this command again. Nothing was changed.`);
   const next={version:1,connections:old.connections.filter(r=>r!==row)};
   await publish(root,old,next,write,remember);
   // `pots lane restore` finds a lane again only through the launcher record Setup saved, so only promise it when that record exists.
@@ -225,10 +228,10 @@ export async function laneOverview(rootArg){
  for(const row of registry.connections){
   const s=await laneState(row,now);
   // A running lane that stopped on a model error, waits for an answer to a question, or has a message nobody answered says so instead of "running".
-  const notice=s.running?await runningLaneNotice(await readLaneEvents(row.root,row.binding.sessionId).catch(()=>[]),row.binding.sessionFile,now,row.name,row.root):null;
+  const notice=s.running&&!s.starting?await runningLaneNotice(await readLaneEvents(row.root,row.binding.sessionId).catch(()=>[]),row.binding.sessionFile,now,row.name,row.root):null;
   let clause='';
   try{clause=commandClause(await commandSummary(new Store({sessionId:row.binding.sessionId,cwd:row.binding.cwd,root:row.root})));}catch{/* a lane whose command files cannot be read says nothing about commands here */}
-  const base=s.running?withRecovery(notice?notice.text:await keptOpen(row.root),await readRecovery(row.root,now),now):s.quiet?'finished':'stopped less than 2 hours ago';
+  const base=s.starting?'starting; check again in a minute':s.running?withRecovery(notice?notice.text:await keptOpen(row.root),await readRecovery(row.root,now),now):s.quiet?'finished':'stopped less than 2 hours ago';
   lanes.push({name:row.name,state:clause?`${base}; ${clause}`:base});
  }
  const listed=new Set(registry.connections.map(row=>row.name));

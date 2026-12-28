@@ -620,6 +620,7 @@ export class Supervisor {
       await this.lock.close().catch(() => {}); this.lock = null; await unlinkRetry(file);
       throw error;
     }
+    await unlinkRetry(startingFile(this.store.config.root)); // the lane is up: a note that it was being opened is done with
     this.trace('supervisor_open', {});
     try {
       // No stale-lock reclamation and no replay of any persisted in-flight step.
@@ -1291,6 +1292,21 @@ export async function isStaleLock(file, { now = Date.now, alive = pidAlive, upti
     return !await ownerRunning(pid, await lastSeen(path.dirname(file), pid, stat.mtimeMs), { alive, started, now });
   }
   return beforeStart || old;
+}
+// A lane being opened is not yet running: its bridge writes the supervisor lock only once OMP is up. The command that opens it
+// (`pots lane new`, `pots start`, `pots lane restore`) leaves this note; the bridge removes it when it opens. A note whose program
+// is gone, or older than STARTING_MS, says nothing.
+export const STARTING_MS = 5 * 60 * 1000;
+const startingFile = root => path.join(root, 'control', 'starting.json');
+export const markStarting = root => writeJson(startingFile(root), { version: 1, pid: process.pid, up: os.uptime() });
+// The process that is opening the lane, or null when nothing is.
+export async function startingPid(root) {
+  const file = startingFile(root), note = await readJson(file).catch(() => null);
+  return note && !await isStaleLock(file, { heldMs: STARTING_MS }) ? note.pid : null;
+}
+// Takes back this process's own note only.
+export async function clearStarting(root) {
+  if ((await readJson(startingFile(root)).catch(() => null))?.pid === process.pid) await unlinkRetry(startingFile(root));
 }
 // An update that could not confirm its version pointer keeps its lock and marks it, so a later update cannot take it over as a dead owner's.
 export async function keepLock(handle) {
