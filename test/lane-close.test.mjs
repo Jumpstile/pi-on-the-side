@@ -406,18 +406,37 @@ test('pots lane auto-close turns the option on and off and sets the wait', async
   assert.match((await w.run(['lane', 'auto-close', 'off'])).out, /is off/);
 });
 
+// The stand-in OMP takes the wrapper's request as the bridge does: its supervisor closes and it writes the mark. The wrapper asks
+// again under a new number on every poll until a poll sees OMP closing, so the mark is written only after that. Without this the
+// 20 ms test polls race the mark (the product polls every 30 seconds).
+const closingOmp = () => {
+  let leaving = false, seen = false;
+  return {
+    supervisorClosed() { seen ||= leaving; return leaving; },
+    async take(root) {
+      for (let i = 0; i < 500; i++) {
+        const settled = seen, asked = await fs.readFile(path.join(root, 'control', AUTO_CLOSE_REQUEST), 'utf8').then(JSON.parse, () => null);
+        if (asked && settled) { await writeJson(path.join(root, 'control', AUTO_CLOSE_MARK), { version: 1, nonce: asked.nonce, at: Date.now() }); return true; }
+        leaving ||= Boolean(asked);
+        await new Promise(resolve => setTimeout(resolve, 10));
+      }
+      return false;
+    },
+  };
+};
+
 test('a lane closed by itself leaves the list, says how to come back, keeps a task sent to it, and is restored', async t => {
   const w = await cliWorld(t), lane = w.lanes.alpha, { store } = await loadSetup(lane.state);
   await saveRows(lane.session, [{ type: 'session', version: 3, id: lane.sessionId, cwd: path.join(w.base, 'project') }, ...FINISHED]);
   const old = new Date(Date.now() - 7200000);
   await writeAutoClose(w.root, { enabled: true, minutes: 15 });
-  const request = path.join(lane.state, 'control', AUTO_CLOSE_REQUEST);
+  const omp = closingOmp();
   // Reading tools of an assistant answer the same before and after the close.
   const reader = createServer({ stateRoot: w.registry }), ask = (method, params, id) => reader.handle(JSON.stringify({ jsonrpc: '2.0', ...(id ? { id } : {}), method, params }));
   await ask('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'fixture', version: '1' } }, 1); await ask('notifications/initialized');
   const read = async (name, args) => JSON.parse((await ask('tools/call', { name, arguments: { ...args, connection: 'alpha' } }, 2)).result.content[0].text);
   let done, listed;
-  // The fake OMP accepts the wrapper's request the way the bridge does: it writes the mark and ends.
+  // The fake OMP accepts the wrapper's request and ends.
   const launch = async ({ onSpawn }) => {
     onSpawn(30, async () => false);
     await new Promise(resolve => setTimeout(resolve, 20));
@@ -425,18 +444,13 @@ test('a lane closed by itself leaves the list, says how to come back, keeps a ta
     await store.save({ ...await store.receipt(done), outcomes: [], taskSuccess: 'unverified', automaticReplay: false }); // as OMP writes it
     listed = await read('bridge_receipt', { id: done });
     later = 3600000; // an hour with nothing to do
-    for (let i = 0; i < 200; i++) {
-      const asked = await fs.readFile(request, 'utf8').then(JSON.parse, () => null);
-      if (asked) { await writeJson(path.join(lane.state, 'control', AUTO_CLOSE_MARK), { version: 1, nonce: asked.nonce, at: Date.now() }); return 0; }
-      await new Promise(resolve => setTimeout(resolve, 10));
-    }
-    return 1;
+    return await omp.take(lane.state) ? 0 : 1;
   };
   let later = 0;
   const clock = () => Date.now() + later;
   const closed = await w.run(['start', lane.state, '--confirm-offline', '--no-update'], { launch, closePollMs: 20, now: clock,
     closeChecks: { wrapper: 20, services: async () => null, programs: async () => lanePrograms([]),
-      diagnostic: async () => ({ observedAt: clock(), parentPid: 30, pid: 31, autoClose: 1, programs: [], console: [10, 20, 30, 31], idle: true, pendingMessages: false, activeState: null, supervisorClosed: false }) } });
+      diagnostic: async () => ({ observedAt: clock(), parentPid: 30, pid: 31, autoClose: 1, programs: [], console: [10, 20, 30, 31], idle: true, pendingMessages: false, activeState: null, supervisorClosed: omp.supervisorClosed() }) } });
   assert.equal(closed.code, 0, closed.err);
   assert.match(closed.err, /Lane alpha had finished.*OMP was closed.*pots lane restore alpha/);
   // An automatic close does not push out the kept copies of the list.
@@ -476,7 +490,7 @@ test('a task that arrives while the lane closes opens the lane again and keeps i
   const w = await cliWorld(t), lane = w.lanes.alpha, { store } = await loadSetup(lane.state);
   await saveRows(lane.session, [{ type: 'session', version: 3, id: lane.sessionId, cwd: path.join(w.base, 'project') }, ...FINISHED]);
   await writeAutoClose(w.root, { enabled: true, minutes: 15 });
-  const old = new Date(Date.now() - 7200000), request = path.join(lane.state, 'control', AUTO_CLOSE_REQUEST), launches = [];
+  const old = new Date(Date.now() - 7200000), omp = closingOmp(), launches = [];
   let later = 0; const clock = () => Date.now() + later;
   const launch = async ({ onSpawn, args, env }) => {
     launches.push({ args, env });
@@ -484,16 +498,13 @@ test('a task that arrives while the lane closes opens the lane again and keeps i
     if (launches.length > 1) return 0;
     await new Promise(resolve => setTimeout(resolve, 20));
     await ran(store, 'completed'); await fs.utimes(lane.session, old, old); later = 3600000;
-    for (let i = 0; i < 200; i++) {
-      const asked = await fs.readFile(request, 'utf8').then(JSON.parse, () => null);
-      if (asked) { await writeJson(path.join(lane.state, 'control', AUTO_CLOSE_MARK), { version: 1, nonce: asked.nonce, at: Date.now() }); await store.enqueue({ ...plan(lane.sessionId), expiresAt: clock() + 3600000 }); return 0; }
-      await new Promise(resolve => setTimeout(resolve, 10));
-    }
-    return 1;
+    if (!await omp.take(lane.state)) return 1;
+    await store.enqueue({ ...plan(lane.sessionId), expiresAt: clock() + 3600000 });
+    return 0;
   };
   const done = await w.run(['start', lane.state, '--confirm-offline', '--no-update'], { launch, closePollMs: 20, now: clock,
     closeChecks: { wrapper: 20, services: async () => null, programs: async () => lanePrograms([]),
-      diagnostic: async () => ({ observedAt: clock(), parentPid: 30, pid: 31, autoClose: 1, programs: [], console: onConsole(), idle: true, pendingMessages: false, activeState: null, supervisorClosed: false }) } });
+      diagnostic: async () => ({ observedAt: clock(), parentPid: 30, pid: 31, autoClose: 1, programs: [], console: onConsole(), idle: true, pendingMessages: false, activeState: null, supervisorClosed: omp.supervisorClosed() }) } });
   assert.equal(launches.length, 2, done.err);
   assert.ok(launches[0].args.includes('--resume') && launches[1].args.includes('--restore'));
   assert.equal(launches[0].env.OMP_BRIDGE_AUTO_CLOSE, '1');

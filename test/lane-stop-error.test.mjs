@@ -309,6 +309,8 @@ async function longTool(t, inner = 'omp.exe') {
     { id: pid + 2, parent: pid + 1, born: 12, name: 'node.exe', cpu: run.toolCpu }]));
   const watch = createLaneWatch({ root: f.state, sessionId: f.sessionId, sessionFile: f.session, now: () => clock.t,
     readEvents: async () => [{ ...busy, time: begin, pid }], sampleCpu: child => laneChildCpu(child, { exec }),
+    // Only the test's own ticks run: the watcher's real 5 s poll would land between two stand-in minutes and date a change early.
+    setTimer: () => ({ unref() {} }), clearTimer: () => {},
     settings: validateWatchSettings({ workGraceMs: 30 * MINUTE }), recover: async action => { calls.push(action); return { ok: false }; } });
   watch.setChildPid(pid); await watch.start(); t.after(() => watch.stop());
   run.until = async minute => {
