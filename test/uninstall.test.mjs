@@ -1130,6 +1130,19 @@ test('keeping the settings also copies the choices and lane watcher settings of 
   assert.equal(await fs.readFile(path.join(own, 'control', 'lane-watch.json'), 'utf8'), 'edited watcher settings', 'the lane folder itself is left as it is');
 });
 
+test('deleting saved settings never goes through a link and keeps a changed file, naming both', async t => {
+  const f = await fixture(t), folder = path.join(f.base, 'Pi on the Side saved settings'), live = path.join(f.base, 'live');
+  await fs.mkdir(folder); await fs.mkdir(live); await fs.writeFile(path.join(live, 'handoff.md'), 'my live notes');
+  await fs.symlink(live, path.join(folder, 'coordinator-resume'), 'junction');
+  await fs.writeFile(path.join(folder, 'lane-watch.json'), 'edited since it was saved');
+  await fs.writeFile(path.join(folder, 'saved-settings.json'), JSON.stringify({ version: 1, type: 'pi-on-the-side-saved-settings', root: f.root,
+    files: ['coordinator-resume/handoff.md', 'lane-watch.json'], hashes: { 'lane-watch.json': hash(Buffer.from('as saved')) } }));
+  const result = await uninstall(f.root, { confirmOffline: true, settings: 'remove' }, f.deps);
+  assert.equal(await fs.readFile(path.join(live, 'handoff.md'), 'utf8'), 'my live notes', 'nothing is deleted through the link');
+  assert.equal(await fs.readFile(path.join(folder, 'lane-watch.json'), 'utf8'), 'edited since it was saved');
+  assert.match(uiSentence(result, 'remove'), /lane-watch\.json/);
+});
+
 test('a permanent removal also deletes the logs, queue and records of a lane that keeps its own folder, and nothing else in it', async t => {
   const f = await fixture(t), own = path.join(f.base, 'my-lane-state');
   for (const dir of ['control', 'plans', 'receipts']) await fs.mkdir(path.join(own, dir), { recursive: true });

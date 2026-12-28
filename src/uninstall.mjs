@@ -576,18 +576,25 @@ export async function savedSettings(parent){
 }
 // Whether a saved folder was saved for one of these install folders. One saved for another folder belongs to that install and is left alone.
 const savedFor=roots=>saved=>typeof saved.root==='string'&&roots.some(root=>same(saved.root,root));
-// Deletes only the files the list names; a folder that holds anything else stays, and this throws.
+// Deletes only the files the list names, each only as the plain file Setup saved there: nothing is deleted through a link, and a file that
+// differs from the saved copy (where the list records its content) stays. Whatever stays is named in `kept` and the list stays with it.
+// A folder that holds anything else stays too, and this throws.
 export async function removeSaved(saved){
- for(const name of [...saved.files,SAVED_MANIFEST])await fs.rm(path.join(saved.folder,name),{force:true});
- for(const dir of ['coordinator-resume','lane-starter'])await fs.rmdir(path.join(saved.folder,dir)).catch(()=>{});
+ const kept=[];
+ for(const name of saved.files){const file=path.join(saved.folder,name);
+  try{if(await absent(file))continue;await plain(file);if(saved.hashes?.[name]&&hash(await fs.readFile(file))!==saved.hashes[name])throw Error('changed');await fs.unlink(file);}
+  catch{kept.push(file);}}
+ if(kept.length)throw Object.assign(Error('uninstall refused: unverified install file'),{kept});
+ await fs.rm(path.join(saved.folder,SAVED_MANIFEST),{force:true});
+ for(const dir of ['coordinator-resume','lane-starter'].map(name=>path.join(saved.folder,name)))if(await plain(dir,true).then(()=>true,()=>false))await fs.rmdir(dir).catch(()=>{});
  await fs.rmdir(saved.folder);
 }
 // Handoff copies that the permanent removal of 1.0.22 and earlier left next to the install folder. No record shows that Setup made them, so they are only removed on a yes.
 const handoffCopies=async parent=>(await listed(parent)).filter(e=>e.isFile()&&/^Pi on the Side handoff( \(\d+\))?\.md$/.test(e.name)).map(e=>path.join(parent,e.name));
 async function saveSettings(root,permissions){
  let folder;for(;;){folder=await freeSaved(path.dirname(root));try{await fs.mkdir(folder);break;}catch(e){if(e.code!=='EEXIST')throw e;}}
- const files=[],read=async file=>{try{await plain(file);return await fs.readFile(file);}catch(e){if(e.code==='ENOENT')return null;throw e;}};
- const put=async(name,bytes)=>{if(bytes===null)return;files.push(name);await fs.mkdir(path.dirname(path.join(folder,name)),{recursive:true});await fs.writeFile(path.join(folder,name),bytes,{flag:'wx',mode:0o600});};
+ const files=[],hashes={},read=async file=>{try{await plain(file);return await fs.readFile(file);}catch(e){if(e.code==='ENOENT')return null;throw e;}};
+ const put=async(name,bytes)=>{if(bytes===null)return;files.push(name);hashes[name]=hash(bytes);await fs.mkdir(path.dirname(path.join(folder,name)),{recursive:true});await fs.writeFile(path.join(folder,name),bytes,{flag:'wx',mode:0o600});};
  const parsed=async file=>{try{return JSON.parse(await fs.readFile(path.join(root,file),'utf8'));}catch{return null;}};
  try{
   await permissions.protect(folder,true);
@@ -602,9 +609,9 @@ async function saveSettings(root,permissions){
   if(watch)await put('lane-watch.json',await read(watch));
   if(!await absent(path.join(root,'coordinator-resume','control','wakeups-off')))coordinatorWakeups=false;else if(!await absent(path.join(root,'coordinator-resume','control','wakeups-on')))coordinatorWakeups=true;
   const names=Object.fromEntries(rows.map(row=>[row?.binding?.sessionId,row?.name]).filter(([id,name])=>id&&name));
-  await fs.writeFile(path.join(folder,SAVED_MANIFEST),JSON.stringify({version:1,type:SAVED_TYPE,root,savedAt:Date.now(),clients,coordinatorWakeups,names,files},null,2)+'\n',{flag:'wx',mode:0o600});
+  await fs.writeFile(path.join(folder,SAVED_MANIFEST),JSON.stringify({version:1,type:SAVED_TYPE,root,savedAt:Date.now(),clients,coordinatorWakeups,names,files,hashes},null,2)+'\n',{flag:'wx',mode:0o600});
  }catch(e){await fs.rm(folder,{recursive:true,force:true}).catch(()=>{});throw e;}
- return {folder,files};
+ return {folder,files,hashes};
 }
 // Lanes that keep their state outside the install folder (`connect` takes any folder). Their logs, queue, receipts and records go like
 // those of any other lane. Only a folder whose config.json names itself and the listed session is touched, and in it only files the product writes.
@@ -674,11 +681,12 @@ export function uninstallNotes(result,choice){
   if(task?.state==='kept')kept.push(`the scheduled task ${task.name}, which is not as Pi on the Side made it`);
   if(task?.state==='unasked')todo.push(`The scheduled task ${task.name} is not as Pi on the Side made it, so it was left. Delete it in Task Scheduler if you do not need it.`);
  }
- if(choice==='remove')removed.push(`your settings${notes}`);
+ if(choice==='remove')removed.push(`your settings${notes}${result.unverified?.length?' (except the files named below)':''}`);
  if(result.deleted?.length)removed.push(...result.deleted);
  if(saved.length)kept.push(`your settings${notes}, saved in ${saved.join(', ')} (pots install will ask whether to use them)`);
  if(copied.length){if(extras.asked||extras.edited)kept.push(`copies of the files you changed, in ${copied.join(', ')}`);else todo.push(`Copies of files you changed are in ${copied.join(', ')}. Delete them if you do not want them.`);}
  if(result.left?.length)todo.push(`These could not be deleted, so delete them yourself: ${result.left.join(', ')}.`);
+ if(result.unverified?.length)todo.push(`These saved settings files were left, because they are not the copies Pi on the Side saved (changed since, or reached through a link): ${result.unverified.join(', ')}. Delete them yourself if you do not need them; where a folder is a link, delete the link itself, not what it points to.`);
  if(result.otherSaved?.length)todo.push(`Settings saved for another install folder are still in ${result.otherSaved.join(', ')}. Delete them if you do not need them.`);
  if(changed.length){if(extras.asked)kept.push(`files you changed: ${changed.join(', ')}`);else todo.push(`These files were kept because they were changed after Setup wrote them. Delete them if you do not want them: ${changed.join(', ')}.`);}
  const older=[...extras.empty??[],...extras.folders??[],...extras.outsideCopies??[],...extras.profile??[]];
@@ -1005,7 +1013,7 @@ async function uninstallAll(root,options,deps,paused){
  if(options.settings==='remove'&&gone){
   final.left=[];final.otherSaved=[];
   for(const parent of new Set(unique.map(r=>path.dirname(r))))for(const saved of await savedSettings(parent))
-   if(savedFor(unique)(saved))await removeSaved(saved).catch(()=>final.left.push(saved.folder));else final.otherSaved.push(saved.folder);
+   if(savedFor(unique)(saved))await removeSaved(saved).catch(e=>e.kept?(final.unverified??=[]).push(...e.kept):final.left.push(saved.folder));else final.otherSaved.push(saved.folder);
  }
  if(options.settings&&gone){
   final.left??=[];final.deleted=[];final.copies=copies.map(item=>item.path);
@@ -1019,7 +1027,9 @@ async function uninstallAll(root,options,deps,paused){
   // What another install took over is only named while it is still there (with --all that install removes it itself).
   for(const part of results)if(part.takenOver){const still=[];for(const file of part.takenOver)if(!await absent(file))still.push(file);part.takenOver=still;}
   // Saved settings must not go on claiming an OMP profile folder that was just removed.
-  if(final.deleted.some(isProfile))for(const part of results)if(part.savedTo){const file=path.join(part.savedTo,'lane-starter','credit.json');await json(file).then(({ompProfileFolder,...rest})=>writeJson(file,rest)).catch(()=>{});}
+  if(final.deleted.some(isProfile))for(const part of results)if(part.savedTo){const file=path.join(part.savedTo,'lane-starter','credit.json'),list=path.join(part.savedTo,SAVED_MANIFEST);
+   // The list records the new content too, so a later removal still knows the file as the saved copy.
+   await json(file).then(async({ompProfileFolder,...rest})=>{await writeJson(file,rest);const saved=await json(list);if(saved.hashes){saved.hashes['lane-starter/credit.json']=hash(await fs.readFile(file));await writeJson(list,saved);}}).catch(()=>{});}
   final.extras={...(options.leftovers==='remove'?{outside:[],empty:[],folders:[],outsideCopies:[],profile:[]}:{outside:extras.outside,empty:extras.empty,folders:extras.folders,outsideCopies:extras.outsideCopies,profile:extras.profile}),profileKept:extras.profileKept,asked:Boolean(options.leftovers),edited:options.edited==='remove'};
   const plan=extras.advisorLine;
   if(plan)final.advisorLine={file:plan.file,name:plan.name,line:plan.line,state:options.advisorLine==='restore'?(await plan.putBack(plan)?'restored':'failed'):options.advisorLine?'kept':'unasked'};
