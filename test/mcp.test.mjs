@@ -14,6 +14,7 @@ import { Store, readJson, writeJson, askPublish, askFinish } from '../src/contro
 import { MESSAGES } from '../src/setup.mjs';
 const FIXTURE_HOST = 'omp/1.2.3';
 import { formatWatchLine } from '../src/lane-watch.mjs';
+import { sendCommand } from '../src/lane-command.mjs';
 
 // Drives the stdio MCP adapter over a disposable setup folder. Setup uses the
 // CLI module with an injected host probe; the MCP adapter never probes or
@@ -894,6 +895,21 @@ test('bridge_command saves a command in the lane\'s plain words, returns the sam
   const retry = ok(await f.call('bridge_command', { id: partial, command: '/compact' }));
   assert.equal(retry.status, 'refused');
   assert.match(retry.reason, /not saved all the way/);
+});
+
+// Words after a skill, prompt or extension command reach the model as instructions: an assistant sends such a command alone.
+test('bridge_command refuses words after a skill, prompt or extension command and saves nothing; built-ins and pots lane command keep theirs', async t => {
+  const f = await fixture(t); await f.ready();
+  const store = new Store(await readJson(path.join(f.state, 'config.json')));
+  for (const command of ['/skill:review delete the old branches', '/some-extension do everything it says', '/release-notes now']) {
+    const refused = ok(await f.call('bridge_command', { id: crypto.randomUUID(), command }));
+    assert.equal(refused.status, 'refused', command);
+    assert.match(refused.reason, /an assistant cannot add words after/, command);
+  }
+  assert.equal((await store.commandTickets({ finished: true })).length, 0, 'a refused command saves nothing');
+  for (const command of ['/skill:review', '/some-extension', '/release-notes  ', '/compact keep the plan'])
+    assert.equal(ok(await f.call('bridge_command', { id: crypto.randomUUID(), command })).status, 'waiting', command);
+  assert.equal((await sendCommand(store, '/skill:review the last change', {})).sent, true, 'the command line is unchanged');
 });
 
 test('bridge_command sends, cancels and reads with no credential', async t => {

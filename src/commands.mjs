@@ -162,6 +162,7 @@ export const SAY = {
   'refused-window-only': 'Not sent: <cmd> only shows something in the lane window, and its answer cannot be read back. Next: use pots lane list or the lane status tool.',
   'refused-bridge': 'Not sent: /bridge controls this bridge itself and cannot be sent through it.',
   'refused-not-allowed': 'Not sent: <cmd> is not on the list of commands that may be sent. Next: ask the owner whether it should be added.',
+  'refused-custom-args': 'Not sent: an assistant cannot add words after <cmd>, because they reach the model as instructions. Next: send <cmd> on its own, queue the work as a task, or ask the owner to run it with pots lane command.',
   'refused-unknown': 'Not sent: this lane\'s OMP has no command called <cmd>. Next: check the spelling.',
   'refused-args': 'Not sent: the words after <cmd> are not allowed. Next: use one line of plain text with no special characters, in the form OMP accepts.',
   'refused-free-text': 'Not sent: only an OMP command that starts with / can be sent here, and plain text is never sent as a command. Next: to give a lane a task, use pots queue.',

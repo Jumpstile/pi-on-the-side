@@ -58,7 +58,7 @@
     },
     {
       "name": "bridge_command",
-      "description": "Send one OMP command that starts with a slash (for example /compact) to a lane, check one by its id, or cancel one that has not started. Accepted are a fixed list of built-in commands and the skill, prompt and extension commands the lane's own OMP lists (those run only when typing is switched on for the lane); plain text is never sent as a command. It is saved at once even when the lane is busy and runs in order."
+      "description": "Send one OMP command that starts with a slash (for example /compact) to a lane, check one by its id, or cancel one that has not started. Accepted are a fixed list of built-in commands and the skill, prompt and extension commands the lane's own OMP lists (only with no words after them, and only when typing is switched on for the lane); plain text is never sent as a command. It is saved at once even when the lane is busy and runs in order."
     },
     {
       "name": "bridge_ask_read",
