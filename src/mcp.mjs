@@ -13,7 +13,7 @@ import { readNewWatchLines, WATCH_ERRORS } from './lane-watch.mjs';
 
 // Optional local stdio MCP adapter over the same validated core. Trust boundary:
 // the client (a desktop assistant) may only read explicitly registered setups'
-// receipts, add finite one-prompt plans, send commands from the fixed allow-list of OMP commands (never as text for the model) and
+// receipts, add finite one-prompt plans, send OMP commands (the fixed built-in list, and the lane's own skill, prompt and extension commands; never as text for the model) and
 // cancel future steps and commands that have not started. It cannot pick
 // an unregistered session, path, continuation, deadline, review, recovery or launch. Nothing
 // here listens on a network or starts OMP. Any assistant on this PC may
@@ -61,7 +61,7 @@ export const TOOLS = Object.freeze([
     description: "Cancel future bridge steps before they start. This cannot stop work OMP has accepted; use OMP's own controls for that.",
     inputSchema: closed({ id: ID }, ['id']), annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false } },
   { name: 'bridge_command', title: 'Send an OMP command to a lane',
-    description: 'Send one OMP command that starts with a slash (for example "/compact") to the selected lane, check one by its id, or cancel one that has not started. Only commands on the fixed allow-list are accepted; anything else is refused with the reason, and plain text is never sent as a command. The command is saved at once even when the lane is busy, runs in the order sent, and the reply carries its status: waiting, running, done, refused, failed, cancelled or timed out, with a plain reason. Provide a fresh id; sending the same id and command again returns the same ticket.',
+    description: 'Send one OMP command that starts with a slash (for example "/compact") to the selected lane, check one by its id, or cancel one that has not started. Accepted are a fixed list of built-in OMP commands and the skill, prompt and extension commands that the lane\'s own OMP lists; anything else is refused with the reason, and plain text is never sent as a command. A command OMP offers no call for, which includes every skill, prompt and extension command, runs only when the owner has switched typing on for that lane. The command is saved at once even when the lane is busy, runs in the order sent, and the reply carries its status: waiting, running, done, refused, failed, cancelled or timed out, with a plain reason. Provide a fresh id; sending the same id and command again returns the same ticket.',
     inputSchema: closed({ id: ID, command: { type: 'string', minLength: 2, maxLength: 4096, pattern: '^/', description: 'One line, for example "/compact" or "/effort high". No control characters.' },
       cancel: { type: 'boolean', const: true, description: 'Cancel the command with this id if it has not started.' } }, ['id']),
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false } },
