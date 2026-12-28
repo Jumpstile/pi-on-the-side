@@ -1155,6 +1155,56 @@ test('adapter: prior END requires exact submitted text before replacement work i
   assert.equal(current.reason, 'end_not_matched_to_message'); assert.equal(current.automaticReplay, false);
   assert.equal(h.sent.length, 2);
 });
+test('adapter: a turn typed while delivery is unconfirmed does not end the task, which still ends on its own run', async t => {
+  const realNow = Date.now; let offset = 0;
+  t.mock.method(Date, 'now', () => realNow() + offset);
+  const h = await harness(t, known());
+  const [firstId, nextId] = [crypto.randomUUID(), crypto.randomUUID()].sort();
+  const plan = id => ({ version: 1, id, sessionId, expiresAt: Date.now() + 60000, steps: [{ prompt: 'Inspect the synthetic fixture only.', continueAfterEnd: false }] });
+  await h.store.enqueue(plan(firstId)); await h.store.enqueue(plan(nextId));
+  // OMP refuses the send but keeps the message for later: nothing reaches the saved session yet.
+  h.pi.sendUserMessage = async text => { h.sent.push(text); throw new Error('busy'); };
+  h.tick();
+  assert.equal((await reach(h.store, firstId, 'submitted', h.notes)).reason, 'delivery_unconfirmed');
+  const until = async done => {
+    for (const end = Date.now() + SETTLE_MS; Date.now() < end; await new Promise(resolve => setTimeout(resolve, 10))) {
+      const row = await h.store.receipt(firstId).catch(() => undefined);
+      if (row && done(row)) return row;
+    }
+    assert.fail('the receipt did not change');
+  };
+  const session = h.ctx.sessionManager.getSessionFile(), write = message => fs.appendFile(session, JSON.stringify({ type: 'message', message }) + '\n');
+  const reply = (at, stopReason, text) => ({ role: 'assistant', timestamp: at, provider: 'synthetic', model: 'fixture', stopReason, content: [{ type: 'text', text }] });
+  const typed = { role: 'user', content: [{ type: 'text', text: 'what changed?' }] };
+  const steps = [reply(1800000000001, 'toolUse', 'looking'), reply(1800000000002, 'stop', 'nothing')];
+  const own = { role: 'user', content: [{ type: 'text', text: h.sent[0] }] }, result = reply(1800000000003, 'stop', 'task reply');
+  const phase = async (step, started) => {
+    h.handlers.get('agent_start')({});
+    await until(row => row.reason === undefined || row.state !== 'submitted'); // the start was taken in
+    await write(step);
+    h.handlers.get('message_end')({ message: structuredClone(step) });
+    await started?.();
+  };
+  // Somebody types a turn into the lane window, in two phases, before OMP gets to the task.
+  h.handlers.get('input')({ source: 'interactive', text: 'what changed?' });
+  await write(typed);
+  await phase(steps[0]);
+  h.handlers.get('agent_end')({ messages: [typed, steps[0]], willContinue: true });
+  const after = await until(row => row.reason === 'delivery_unconfirmed' || row.state !== 'submitted');
+  assert.deepEqual([after.state, after.reason], ['submitted', 'delivery_unconfirmed'], 'after a typed turn the task still waits for its own run');
+  h.tick();
+  assert.equal(h.sent.length, 1, 'the next task waits');
+  // OMP reports a START eagerly: the task's own can arrive before the END of the turn ahead of it.
+  await phase(steps[1], async () => { h.handlers.get('agent_start')({}); await write(own); });
+  h.handlers.get('agent_end')({ messages: [typed, ...steps], willContinue: false });
+  await write(result);
+  h.handlers.get('message_end')({ message: structuredClone(result) });
+  // The typed turn sits between the send and the task's message, so the saved session cannot confirm it: an end, not a guess.
+  h.handlers.get('agent_end')({ messages: [typed, ...steps, own, result], willContinue: false });
+  assert.equal((await reach(h.store, firstId, 'failed', h.notes)).reason, 'message_not_confirmed_in_transcript');
+  offset = 6000; h.tick();
+  await reach(h.store, nextId, 'submitted', h.notes);
+});
 test('adapter: END arriving before send returns stays bound to the captured submitting step', async t => {
   const h = await harness(t, known()), id = crypto.randomUUID();
   await h.store.enqueue({ version: 1, id, sessionId, expiresAt: Date.now() + 60000,

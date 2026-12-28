@@ -1433,6 +1433,22 @@ export function createBridge(detect: () => Promise<string | null>, testHooks?: {
         invalidateEndClaim(phases!.at(-1));
         return;
       }
+      // While delivery is unconfirmed, a run that holds none of the task's message was started by something else (a turn typed in
+      // the window, say). It claims nothing of this submission, and the supervisor lets only that run go.
+      if (!owns && active.unconfirmed && expected.marker && userTexts.length &&
+          !messages.some(message => message?.role === 'user' && JSON.stringify(message.content)?.includes(expected.marker!))) {
+        recordCorrelation({phase:'agent_end',eventOrder,startOrder,runEpoch:epoch,runPresent:runOpen,tokenRejection:'other_run',lineage:'unavailable'});
+        if (currentRunToken && typeof currentRunToken === 'object') currentRunToken.valid = false;
+        const successor = stagedStart; // the task's own START, when it came ahead of this END
+        resetRunState();
+        void owned!.ended(undefined, willContinue, {sessionId:expected.sessionId,planId:expected.planId,step:expected.step,otherRun:true}).catch(report);
+        if (successor?.expected) {
+          epoch = successor.token.epoch; startOrder = successor.startOrder; runOpen = true;
+          currentRunToken = successor.token; currentRunExpected = successor.expected;
+          void owned!.started(successor.token, successor.expected).catch(report);
+        }
+        return;
+      }
       Object.assign(signature, {endpointStamp,compactionId:elision?.compactionId});
       const claim = {signature,sessionId:expected.sessionId,planId:expected.planId,step:expected.step,
         owned,settings,ctx,token:currentRunToken,quarantined:!owns};

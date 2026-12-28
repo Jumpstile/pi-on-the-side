@@ -722,6 +722,7 @@ export class Supervisor {
     const step = row.nextStep;
     this.active.submissionInvoked = false;
     this.active.prematureStart = false; this.active.startSeen = false; this.active.continued = false; // per step: an earlier step's continuation is not this step's
+    this.active.unconfirmed = undefined;
     row.state = 'submitting'; row.updatedAt = this.store.now(); delete row.reason;
     row.outcomes.push({ step, submission: 'not_seen', terminalObservation: 'not_seen' });
     await this.store.save(row);
@@ -776,6 +777,8 @@ export class Supervisor {
     // time limit settle it, and nothing is sent again. The saved-session check at the run's end is the proof of delivery.
     if (sendError && !sending.startSeen) row.reason = 'delivery_unconfirmed';
     row.state = 'submitted'; row.updatedAt = this.store.now();
+    // A send that did not return proves nothing, and the run whose START was seen may be another's: see ended().
+    if (sendError) sending.unconfirmed = row.updatedAt;
     await this.store.save(row);
   }
   started(token, expected) {
@@ -847,6 +850,17 @@ export class Supervisor {
       target.row.state === 'submitted' && target.submittedStep === expected.step;
     if (!targetMatches) {
       this.trace('run_correlation', {phase:'supervisor_end',tokenRejection:'submission_target_mismatch',step:Number.isSafeInteger(expected?.step) ? expected.step : -1});
+      return;
+    }
+    // Delivery is still unproven and this run held none of the task's message (a turn typed in the lane window): OMP may still take
+    // the task, so its reservation stays and only this run is let go.
+    if (expected.otherRun && target.unconfirmed) {
+      this.run = null;
+      this.trace('run_correlation', {phase:'supervisor_end',tokenRejection:'other_run',step:expected.step});
+      if (target.row.reason !== 'delivery_unconfirmed') {
+        target.row.reason = 'delivery_unconfirmed'; target.row.updatedAt = target.unconfirmed; // unconfirmed since then
+        await this.store.save(target.row);
+      }
       return;
     }
     const runPresent = this.run !== null;
@@ -1040,7 +1054,7 @@ const TRACE_REASONS = new Set(['native-busy-or-pending','settle-wait','current-a
 const TRACE_ADMISSION_FAILURES = new Set(['invalid_proof','file_identity_mismatch','file_truncated','fence_changed','malformed_json','branch_switch','ambiguous_compaction','user_count','user_content_shape','user_text_mismatch','probe_error','transcript_changed','append_integrity_mismatch','admission_aborted','admission_checkpoint_failed','admission_proof_persist_failed','native_snapshot_invalid','native_duplicate_id','native_parent_invalid','native_leaf_mismatch','native_branch_mismatch','native_header_invalid','native_owner_changed','native_continuation_conflict','native_prefix_changed','native_anchor_missing','native_boundary','native_user_count','native_user_mismatch','native_user_identity_changed','native_event_order','native_compaction_unconfirmed','native_endpoint_mismatch','native_anchor_moved','native_changed_after_proof','native_changed_at_commit','native_changed_before_accept','native_compaction_disk_mismatch','native_content_changed','native_depth','native_endpoint_disk_mismatch','native_endpoint_moved','native_entries_invalid','native_entry_shape','native_file_changed','native_file_changed_at_open','native_file_error','native_message_after_endpoint','native_partial_row','native_prompt_mismatch','native_prompt_reason','native_proof_reused','native_row_count','native_row_invalid','native_row_length','native_row_mismatch','native_session_changed','native_short_read']);
 const TRACE_CORRELATION_PHASES = new Set(['agent_start','message_end','agent_end','supervisor_start','supervisor_end','admission_start','admission_result']);
 const TRACE_CONTINUATIONS = new Set(['false','true','unreadable']);
-const TRACE_TOKEN_REJECTIONS = new Set(['none','run_missing','overlap','unexpected_state','token_mismatch','continuation_unreadable','continuation_true','supervisor_shutdown','terminal_stop_missing','identity_invalid','replayed_identity','native_identifier_mismatch','history_capacity','supervisor_missing','submission_target_mismatch','submission_marker_unconfirmed','conflicting_claimed_submission','no_submitted_target','claimed_submission','prior_submission']);
+const TRACE_TOKEN_REJECTIONS = new Set(['none','other_run','run_missing','overlap','unexpected_state','token_mismatch','continuation_unreadable','continuation_true','supervisor_shutdown','terminal_stop_missing','identity_invalid','replayed_identity','native_identifier_mismatch','history_capacity','supervisor_missing','submission_target_mismatch','submission_marker_unconfirmed','conflicting_claimed_submission','no_submitted_target','claimed_submission','prior_submission']);
 const TRACE_LINEAGES = new Set(['native_response_id','same_run_message_end','run_local_fenced','unavailable','exact_user_record_observed','unproven','claimed_submission','prior_submission','compaction_elided']);
 const TRACE_TERMINAL_SIGNAL_REASONS = new Set(['non_boolean_field']);
 function traceFields(input) {
