@@ -677,7 +677,9 @@ async function stoppedInstall(t, how, hangAssistants = false, transientQuery = f
   const module = pathToFileURL(path.join(import.meta.dirname, '..', 'src', 'autosetup.mjs')).href, uninstall = pathToFileURL(path.join(import.meta.dirname, '..', 'src', 'uninstall.mjs')).href;
   const script = `import fs from 'node:fs'; import { autoSetup } from ${JSON.stringify(module)}; import { registerInstallation } from ${JSON.stringify(uninstall)};
     const rows = new Map(), registry = { read: async id => rows.get(id) ?? null, write: async (id, entry) => rows.set(id, { root: entry.InstallLocation, command: entry.UninstallString }) };
-    const tasks = { query: async () => ${transientQuery ? "{ throw new Error('schtasks failed'); }" : `fs.existsSync(${JSON.stringify(taskFile)}) ? 'x' : null`},
+    // A transient query fails the first time (before the task step); the stop then arrives while the task step asks again.
+    let asked = false;
+    const tasks = { query: async () => ${transientQuery ? `{ if (!asked) { asked = true; throw new Error('schtasks failed'); } ${how}; await new Promise(() => {}); }` : `fs.existsSync(${JSON.stringify(taskFile)}) ? 'x' : null`},
       register: async () => { fs.writeFileSync(${JSON.stringify(taskFile)}, 'x'); ${how}; await new Promise(() => {}); },
       remove: async () => { fs.rmSync(${JSON.stringify(taskFile)}); return 'removed'; }, stop: async () => {}, start: async () => {} };
     const deps = { platform: 'win32', env: { PI_CODING_AGENT_DIR: ${JSON.stringify(f.agent)}, LOCALAPPDATA: ${JSON.stringify(f.base)}, PATH: ${JSON.stringify(bin)} }, home: ${JSON.stringify(f.base)},
@@ -758,6 +760,20 @@ const savedSession = async (f, name) => {
   await fs.writeFile(path.join(f.sessions, name + '.jsonl'), JSON.stringify({ type: 'session', version: 3, id: sessionId, cwd }) + '\n');
   return sessionId;
 };
+
+test('a wake-up task the person changed is not replaced, stopped or removed by a repeat install or by turning wake-ups off, and they are told', async t => {
+  const f = await fixture(t), fake = await withClaude(f);
+  await f.run({});
+  const [name, made] = [...fake.tasks][0], changed = made.replace('<Interval>PT5M</Interval>', '<Interval>PT30M</Interval>');
+  assert.notEqual(changed, made);
+  fake.tasks.set(name, changed); fake.calls.length = 0;
+  for (const choice of [{}, { coordinatorWakeups: false }]) {
+    const again = await f.run(choice);
+    assert.equal(fake.tasks.get(name), changed, 'the changed task is as the person left it');
+    assert.match(resultMessage(again), new RegExp(`The scheduled task ${name} \\(in Task Scheduler Library\\) was changed since Setup made it, so it was left as it is`));
+  }
+  assert.deepEqual(fake.calls, [], 'not registered, stopped, started or removed');
+});
 
 test('wake-ups switched off stay off: a session saved later and a later plain install do not turn them back on', async t => {
   const f = await fixture(t), fake = await withClaude(f);

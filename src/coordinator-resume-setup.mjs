@@ -47,6 +47,27 @@ function resumeTaskXml({ root, script, account }) {
     '<Enabled>true</Enabled><Hidden>false</Hidden><RunOnlyIfIdle>false</RunOnlyIfIdle><WakeToRun>false</WakeToRun><ExecutionTimeLimit>PT0S</ExecutionTimeLimit><Priority>7</Priority></Settings>\n' +
     '<Actions Context="Author"><Exec><Command>wscript.exe</Command><Arguments>//B //NoLogo "' + xmlText(script) + '"</Arguments></Exec></Actions>\n</Task>\n';
 }
+// Task Scheduler gives a task back in its own words: sections move, values left at their default are dropped, the account becomes a SID,
+// an address and idle settings are added, and letters the console cannot show come back garbled. So what is compared is every trigger,
+// action and other value, in any order; only the account's spelling is not.
+const TASK_DEFAULTS = new Set(['Enabled=true', 'RunLevel=LeastPrivilege', 'MultipleInstancesPolicy=IgnoreNew', 'AllowHardTerminate=true', 'AllowStartOnDemand=true',
+  'RunOnlyIfNetworkAvailable=false', 'Hidden=false', 'RunOnlyIfIdle=false', 'WakeToRun=false', 'Priority=7', 'StopAtDurationEnd=false']);
+function taskValues(xml) {
+  const at = [], values = [], entity = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" };
+  for (const [, close, name, empty, text] of String(xml).matchAll(/<(\/?)([A-Za-z][A-Za-z0-9]*)[^>]*?(\/?)>([^<]*)/g)) {
+    if (close) { at.pop(); continue; }
+    const here = [...at.slice(1), name].join('/');
+    if (at.at(-1) === 'Triggers' || at.at(-1) === 'Actions') values.push(here);
+    if (empty) continue;
+    at.push(name);
+    const value = text.trim().replace(/&(amp|lt|gt|quot|apos);/g, (_, key) => entity[key]);
+    if (!value || TASK_DEFAULTS.has(name + '=' + value) || at.includes('IdleSettings') || here === 'RegistrationInfo/URI') continue;
+    values.push(here + '=' + (name === 'UserId' ? '*' : value.replace(/[^\x20-\x7e]+/g, '?')));
+  }
+  return values.sort().join('\n');
+}
+// True while the scheduled task is still exactly what Setup makes for this install folder.
+export const unchangedTask = (xml, root) => taskValues(xml) === taskValues(resumeTaskXml({ root, script: path.join(root, 'coordinator-resume', 'Run-Resume.vbs'), account: 'owner' }));
 async function readOwnership(directory, root, adopt, wanted = {}) {
   const file = path.join(directory, 'ownership.json');
   if (!await exists(file)) return { version: 1, files: {}, external: [] };
@@ -175,8 +196,16 @@ const gone = async file => { try { await fs.lstat(file); return false; } catch {
 // Puts the scheduled task in place and (re)starts the watchdog on the code that was just installed. Throws when any step fails.
 export async function applyResumeTask({ root, task, tasks, pollMs = RESUME_LIMITS.pollMs, sleep = ms => new Promise(resolve => setTimeout(resolve, ms)) }) {
   const name = resumeTaskName(root), mark = resumeTaskMark(root);
-  if (!task) return { status: await tasks.remove(name, mark) };
   const control = path.join(root, 'coordinator-resume', 'control'), marker = path.join(control, 'disabled'), lock = path.join(control, 'watchdog.lock');
+  // A task somebody changed (its schedule, its action, switched off) or one Setup did not make is theirs: it is not stopped, replaced or
+  // removed. Uninstall asks about it. Setup's own empty "please stop" note, made because the settings changed, goes so the task can run.
+  const found = await tasks.query(name);
+  if (found !== null && !unchangedTask(found, root)) {
+    const note = task && await fs.lstat(marker).catch(() => null);
+    if (note?.isFile() && note.size === 0) await fs.unlink(marker).catch(() => {});
+    return { status: 'task-changed', name };
+  }
+  if (!task) return { status: await tasks.remove(name, mark) };
   // An empty marker is Setup's own "please stop" note; a marker with words in it is the owner's own Disable-Resume and is left alone.
   // A folder or a link with that name is neither: it is not Setup's to delete, and it keeps the watchdog off.
   const seen = await fs.lstat(marker).catch(() => null), owner = Boolean(seen?.isFile() && seen.size > 0);

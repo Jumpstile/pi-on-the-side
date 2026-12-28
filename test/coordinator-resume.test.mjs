@@ -483,7 +483,7 @@ test('Disable-Resume after a cut-off install keeps wake-ups off through the next
   await runResumeWatchdog(['--config', path.join(base, 'coordinator-resume', 'config.json'), '--disable']);
   assert.match(await fs.readFile(marker, 'utf8'), /disabled/);
   const started = [];
-  const tasks = { stop: async () => {}, register: async () => {}, start: async name => started.push(name) };
+  const tasks = { query: async () => null, stop: async () => {}, register: async () => {}, start: async name => started.push(name) };
   const result = await applyResumeTask({ root: base, task: { xml: '<Task/>' }, tasks, pollMs: 1, sleep: async () => {} });
   assert.equal(result.status, 'disabled-by-owner');
   assert.deepEqual(started, [], 'the wake-up task is not started');
@@ -497,7 +497,7 @@ test('Disable-Resume run while an install is registering its task is not undone 
   await fs.mkdir(path.dirname(marker), { recursive: true });
   await fs.writeFile(marker, '', { flag: 'wx' }); // empty, so the install treats it as its own
   const started = [];
-  const tasks = { stop: async () => {}, start: async name => started.push(name),
+  const tasks = { query: async () => null, stop: async () => {}, start: async name => started.push(name),
     register: async () => { await runResumeWatchdog(['--config', path.join(base, 'coordinator-resume', 'config.json'), '--disable']); } };
   const result = await applyResumeTask({ root: base, task: { xml: '<Task/>' }, tasks, pollMs: 1, sleep: async () => {} });
   assert.equal(result.status, 'disabled-by-owner');

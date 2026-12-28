@@ -971,7 +971,7 @@ async function installOnce(options, deps) {
     const dropped = await dropUnavailableConnections(connectionsFolder).catch(() => []);
     // The scheduled task and the watchdog on the code just installed. A failure never undoes the install, but it is printed and logged.
     halt();
-    let wakeProblem, ownerOff = false, oddMarker = false;
+    let wakeProblem, ownerOff = false, oddMarker = false, changedTask;
     if (deps.tasks && !resume.leftAsIs) {
       if (resume.task) {
         // Undo of this step: the "please stop" note it may make (an empty `disabled` file Setup makes itself) is removed, and so is the task if this run made it.
@@ -979,11 +979,12 @@ async function installOnce(options, deps) {
         const marker = path.join(root, 'coordinator-resume', 'control', 'disabled'), hadMarker = await exists(marker), hadTask = await deps.tasks.query(resume.task.name).then(found => found !== null, () => true);
         undo.push(async () => { if (!hadTask) await deps.tasks.remove(resume.task.name, resume.task.mark); if (!hadMarker && (await fs.stat(marker).catch(() => ({ size: 1 }))).size === 0) await fs.unlink(marker).catch(() => {}); });
       }
-      try { const { status } = await applyResumeTask({ root, task: resume.task, tasks: deps.tasks, pollMs: coordinatorResume.pollMs }); ownerOff = status === 'disabled-by-owner'; oddMarker = status === 'marker-not-a-file'; }
+      try { const { status, name } = await applyResumeTask({ root, task: resume.task, tasks: deps.tasks, pollMs: coordinatorResume.pollMs }); ownerOff = status === 'disabled-by-owner'; oddMarker = status === 'marker-not-a-file'; if (status === 'task-changed') changedTask = name; }
       catch { wakeProblem = resume.task ? 'Wake-ups are NOT working: Windows would not set up the scheduled task that keeps the watchdog running. Next: run pots doctor.' : 'Wake-ups are turned off, but Windows would not remove the scheduled task, so the watchdog may still run. Next: run pots install again.'; await logProblem(root, wakeProblem, deps.now ?? Date.now); }
     }
     // Plain words for the two cases where the wake-up state is not what the person might expect.
-    const wakeNote = ownerOff ? `Wake-ups are switched off by the owner marker (you used Disable-Resume): ${path.join(root, 'coordinator-resume', 'control', 'disabled')}. To turn them on, delete that file and run pots install.`
+    const wakeNote = changedTask ? `The scheduled task ${changedTask} (in Task Scheduler Library) was changed since Setup made it, so it was left as it is: not stopped, replaced or removed. ${resume.task ? 'Next: if you want the standard wake-up task back, delete it in Task Scheduler, then run pots install again.' : 'You asked for wake-ups to be off, but it may still start assistants. Next: if you no longer want it, delete it in Task Scheduler.'}`
+      : ownerOff ? `Wake-ups are switched off by the owner marker (you used Disable-Resume): ${path.join(root, 'coordinator-resume', 'control', 'disabled')}. To turn them on, delete that file and run pots install.`
       : oddMarker ? `Wake-ups are OFF: ${path.join(root, 'coordinator-resume', 'control', 'disabled')} is a folder or a link, not a file, so the watchdog stays stopped. Setup did not make it and will not delete it. Next: delete or rename it, then run pots install again.`
       : resume.leftAsIs && wakeups === false ? `You asked for wake-ups to be off, but old wake-up files from an earlier version were left as they are, because Setup could not be sure they are unchanged and made by it. Setup did not stop them, so an old scheduled task may still start assistants. Next: to stop it now, run Disable-Resume.cmd in ${path.join(root, 'coordinator-resume')} (if it is there); to remove it, move your changed files away and run pots install --no-coordinator-wakeups again.`
       : resume.leftAsIs ? `Wake-ups were not changed: old wake-up files from an earlier version were left as they are, because Setup could not be sure they are unchanged and made by it. So no scheduled task was set up and the wake-up test did not run, and an old task may still run. Next: move your changed files in ${path.join(root, 'coordinator-resume')} somewhere else and run pots install again; pots doctor shows what works.`
