@@ -221,6 +221,23 @@ test('a lane whose OMP is gone and whose process number another program now has 
   assert.equal(restored.calls.length, 1);
 });
 
+test('a restore that comes while another is removing the left-over lock does not remove the new lock of that one\'s OMP', { skip: process.platform !== 'win32' }, async t => {
+  const w = await world(t), unlink = fs.unlink;
+  await writeLock(w, deadPid());
+  // A restored OMP opens its bridge: it makes the lane's lock, and cannot while another one holds it.
+  let opened = 0, other;
+  const launch = async () => { await fs.writeFile(w.lock, JSON.stringify({ version: 1, pid: process.pid, up: os.uptime(), startedAt: Date.now(), sessionId: w.sessionId }), { flag: 'wx' }); opened++; return 0; };
+  fs.unlink = async file => {
+    // The first restore has judged the lock and is about to remove it: now the second one comes.
+    if (file === w.lock && !other) { other = w.run(['lane', 'restore', 'alpha'], { launch }); await Promise.race([other, new Promise(resolve => setTimeout(resolve, 2000))]); }
+    return unlink.call(fs, file);
+  };
+  t.after(() => { fs.unlink = unlink; });
+  await w.run(['lane', 'restore', 'alpha'], { launch });
+  await other;
+  assert.equal(opened, 1, 'one OMP holds the lane');
+});
+
 // A lane that is running now (its lock names this process) and shows busy.
 async function busyLane(w, { snapshot, session = [] }) {
   await writeLock(w, process.pid);

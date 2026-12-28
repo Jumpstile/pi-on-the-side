@@ -4,7 +4,8 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
 import { spawn } from 'node:child_process';
-import { acquireLock, isStaleLock, STALE_LOCK_MS } from '../src/control.mjs';
+import { once } from 'node:events';
+import { acquireLock, isStaleLock, oneAtATime, removeStaleLock, STALE_LOCK_MS } from '../src/control.mjs';
 
 // A guard file left by a crash is reclaimed; one whose owner may still be working never is.
 async function folder(t) {
@@ -27,6 +28,71 @@ test('a lock whose owner process is gone is taken over and now names this proces
   const handle = await acquireLock(file, { alive: () => false });
   await handle.close();
   assert.equal(JSON.parse(await fs.readFile(file, 'utf8')).pid, process.pid);
+});
+
+test('two runs that both found a lock left over: only one of them gets it', { skip: process.platform !== 'win32' }, async t => {
+  const file = path.join(await folder(t), 'setup.lock'), unlink = fs.unlink, held = [], options = { alive: pid => pid !== 4242 };
+  await fs.writeFile(file, JSON.stringify({ pid: 4242 }));
+  const take = () => acquireLock(file, options).then(handle => { held.push(handle); }, error => assert.equal(error.code, 'EEXIST'));
+  let other;
+  fs.unlink = async target => {
+    // The first run has judged the lock and is about to remove it: now the second one comes.
+    if (target === file && !other) { other = take(); await Promise.race([other, new Promise(resolve => setTimeout(resolve, 1000))]); }
+    return unlink.call(fs, target);
+  };
+  t.after(() => { fs.unlink = unlink; });
+  await take();
+  await other;
+  for (const handle of held) await handle.close();
+  assert.equal(held.length, 1);
+});
+
+test('a run that waited while another removed the left-over lock still gets it', { skip: process.platform !== 'win32' }, async t => {
+  const file = path.join(await folder(t), 'setup.lock');
+  await fs.writeFile(file, JSON.stringify({ pid: 4242 }));
+  let asked = 0, holding, release;
+  const held = new Promise(resolve => { holding = resolve; }), gate = new Promise(resolve => { release = resolve; });
+  // The other run has the turn and is about to remove the lock. It takes none of its own.
+  const other = removeStaleLock(file, async () => { if (++asked === 2) { holding(); await gate; } return true; });
+  await held;
+  const mine = acquireLock(file, { alive: pid => pid !== 4242 });
+  mine.catch(() => {});
+  await new Promise(resolve => setTimeout(resolve, 300));
+  release(); await other;
+  await (await mine).close();
+});
+
+test('a turn held under a name made from the lock\'s path alone, which any account can work out, does not stop the takeover', { skip: process.platform !== 'win32' }, async t => {
+  const file = path.join(await folder(t), 'setup.lock');
+  await fs.writeFile(file, JSON.stringify({ pid: 4242 }));
+  let holding, release;
+  const held = new Promise(resolve => { holding = resolve; });
+  const stranger = oneAtATime(file, () => new Promise(resolve => { release = resolve; holding(); }));
+  await held;
+  t.after(() => release());
+  await (await acquireLock(file, { alive: pid => pid !== 4242 })).close();
+  release(); await stranger;
+});
+
+test('a run killed while it has the turn to remove a left-over lock leaves nothing that stops the next one', { skip: process.platform !== 'win32' }, async t => {
+  const dir = await folder(t), file = path.join(dir, 'setup.lock'), options = { alive: pid => pid !== 4242 };
+  await fs.writeFile(file, JSON.stringify({ pid: 4242 }));
+  // This run takes the turn, starts a program of its own that outlives it, and never gives the turn back.
+  const code = `import { spawn } from 'node:child_process';
+    import { removeStaleLock } from ${JSON.stringify(new URL('../src/control.mjs', import.meta.url).href)};
+    let asked = 0;
+    await removeStaleLock(${JSON.stringify(file)}, () => ++asked === 1 || new Promise(() => {
+      process.stdout.write(String(spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], { stdio: 'ignore', detached: true }).pid));
+    }));`;
+  const holder = spawn(process.execPath, ['--input-type=module', '-e', code], { stdio: ['ignore', 'pipe', 'inherit'] });
+  t.after(() => holder.kill());
+  const own = Number(String((await once(holder.stdout, 'data', { signal: AbortSignal.timeout(30000) }))[0]));
+  t.after(() => { try { process.kill(own); } catch { /* already gone */ } });
+  await assert.rejects(acquireLock(file, options), { code: 'EEXIST' }, 'while that run lives, another gives up after a few seconds');
+  holder.kill(); await once(holder, 'exit');
+  await (await acquireLock(file, options)).close();
+  assert.equal(process.kill(own, 0), true, 'the program it started is still running');
+  assert.deepEqual(await fs.readdir(dir), ['setup.lock']);
 });
 
 test('a lock whose owner is alive is never taken, however it looks', async t => {
@@ -100,6 +166,16 @@ test('a lock that cannot be read just now is never judged left over, however old
   fs.readFile = async (target, ...rest) => { if (target === file) throw Object.assign(new Error('held'), { code: 'EBUSY' }); return readFile.call(fs, target, ...rest); };
   t.after(() => { fs.readFile = readFile; });
   assert.equal(await isStaleLock(file), false);
+});
+
+test('a lock that another run took over while Windows was being asked is left to that run', async t => {
+  const file = path.join(await folder(t), 'setup.lock');
+  await fs.writeFile(file, JSON.stringify({ pid: process.pid, up: hourAgoUptime() }));
+  await age(file, 3600000);
+  const theirs = JSON.stringify({ pid: process.pid, up: os.uptime() });
+  const started = async () => { await fs.unlink(file); await fs.writeFile(file, theirs); return Date.now(); };
+  await assert.rejects(acquireLock(file, { started }), { code: 'EEXIST' });
+  assert.equal(await fs.readFile(file, 'utf8'), theirs);
 });
 
 test('a lane lock is kept while the lane\'s own bridge reports from that number, whatever the lock\'s time says', async t => {

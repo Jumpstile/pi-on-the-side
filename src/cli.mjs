@@ -5,7 +5,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
-import { config, initialize, isStaleLock, planStepText, readJson, Store, plain, unlinkRetry, writeJson, QUEUE_LIMIT_MS } from './control.mjs';
+import { config, initialize, isStaleLock, planStepText, readJson, removeStaleLock, Store, plain, unlinkRetry, writeJson, QUEUE_LIMIT_MS } from './control.mjs';
 import { hasReplySince, hasSavedUserTurn, LANE_ERRORS, laneBriefs, laneSessionRunning, lanesStatus, NOT_RUNNING_NOTE, NOT_RUNNING_WARNING, planBusy, readDiagnostic, requireModelProven, startLaneTask, switchModel, unstartedPlans, UNSTARTED_TEXT } from './lane-status.mjs';
 import { ADVISOR_LOOK_MS, advisorNext, advisorStateFor, advisorStep, readAdvisorModel, readAdvisorState, readAdvisorView, readStarterRecord, writeAdvisorState } from './lane-advisor.mjs';
 import { followUpText, newLane, openLaneWindow, starterArgs, defaultRun } from './lane-new.mjs';
@@ -470,7 +470,7 @@ async function freeForRestore(root, deps, readOnly = false) {
   const own = await readJson(lockFile).then(lock => lock?.sessionId === settings.sessionId, () => false);
   if (!own || !await isStaleLock(lockFile)) throw new Error(MESSAGES.locked);
   if (readOnly) return;
-  if (!await unlinkRetry(lockFile)) throw new Error(MESSAGES.locked);
+  if (!await removeStaleLock(lockFile)) throw new Error(MESSAGES.locked);
 }
 
 // Before Pi on the Side starts a lane it looks for a newer Node of the same major version (at most once an hour; offline is skipped silently).

@@ -517,6 +517,27 @@ test('coordinator reader: a lock left behind by a crashed reader does not hide t
   }
 });
 
+test('coordinator reader: two readers that found a crashed reader\'s lock show the GONE line once', { skip: process.platform !== 'win32' }, async t => {
+  const f = await lane(t), watch = f.make({ watcherPid: 111 }), pause = ms => new Promise(resolve => setTimeout(resolve, ms));
+  await watch.start(); await f.emit('idle'); f.clock.t += 11000; await watch.tick();
+  const control = path.join(f.root, 'control'), lockFile = path.join(control, 'lane-watch-gone.lock'), cursor = path.join(control, WATCH_FILES.cursor);
+  await fs.writeFile(lockFile, JSON.stringify({ pid: process.pid, up: os.uptime() }));
+  await fs.utimes(lockFile, new Date(Date.now() - 120000), new Date(Date.now() - 120000));
+  const read = () => readNewWatchLines([{ name: 'alpha', loaded: f.loaded }], { alive: () => false, now: () => T0 + 30000 });
+  const { unlink, rename } = fs;
+  let other, release, paused, first = true;
+  const gate = new Promise(resolve => { release = resolve; }), holding = new Promise(resolve => { paused = resolve; });
+  // The reader that saves its place first is paused just before: it still holds the lane.
+  fs.rename = async (from, to) => { if (String(to) === cursor && first) { first = false; paused(); await gate; } return rename.call(fs, from, to); };
+  // One reader is about to remove the old lock: now the other one comes.
+  fs.unlink = async file => { if (file === lockFile && !other) { other = read(); await Promise.race([holding, pause(500)]); } return unlink.call(fs, file); };
+  t.after(() => Object.assign(fs, { unlink, rename }));
+  const one = read();
+  await Promise.race([one, pause(2000)]); release();
+  const shown = [...(await one).lines, ...(await other).lines].filter(line => line.includes(' GONE '));
+  assert.equal(shown.length, 1);
+});
+
 test('coordinator reader: at most max lines per call, oldest first; the rest follows on the next call and nothing is skipped', async t => {
   const f = await lane(t);
   const watch = f.make(); await watch.start();

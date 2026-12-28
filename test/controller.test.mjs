@@ -6,7 +6,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { spawn, execFile } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
-import { Store, initialize, readJson, writeJson } from '../src/control.mjs';
+import { Store, initialize, readJson, removeStaleLock, writeJson } from '../src/control.mjs';
 import { createCredential, acquireController, handoffController, withWriter, controllerStatus, controllerText, LANE_WRITE_REFUSED } from '../src/controller.mjs';
 import { main } from '../src/cli.mjs';
 import { createServer } from '../src/mcp.mjs';
@@ -110,6 +110,38 @@ test('a write lock older than 60 seconds is cleared and the write goes through; 
   await assert.rejects(writeAs(f.store, () => assert.fail()), /controller write busy/);
   await fs.utimes(lock, new Date(old), new Date(old));
   assert.equal(await writeAs(f.store), 'done');
+});
+
+test('a writer that waited while another removed a crashed write lock still writes', { skip: process.platform !== 'win32' }, async t => {
+  const f = await fixture(t), lock = lockOf(f);
+  await fs.writeFile(lock, JSON.stringify({ pid: 1, at: Date.now() - 61000 }));
+  let asked = 0, holding, release;
+  const held = new Promise(resolve => { holding = resolve; }), gate = new Promise(resolve => { release = resolve; });
+  const other = removeStaleLock(lock, async () => { if (++asked === 2) { holding(); await gate; } return true; });
+  await held;
+  const mine = writeAs(f.store);
+  mine.catch(() => {});
+  await new Promise(resolve => setTimeout(resolve, 300));
+  release(); await other;
+  assert.equal(await mine, 'done');
+});
+
+test('of writers that found a write lock a crash left behind, only one writes at a time', { skip: process.platform !== 'win32' }, async t => {
+  const f = await fixture(t), lock = lockOf(f), { unlink, rename } = fs, others = [];
+  await fs.writeFile(lock, JSON.stringify({ pid: 1, at: Date.now() - 61000 }));
+  const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
+  let inside = 0, most = 0, release, met = false;
+  const gate = new Promise(resolve => { release = resolve; });
+  const write = () => writeAs(f.store, async () => { most = Math.max(most, ++inside); await gate; inside--; }).catch(error => assert.match(error.message, /controller write busy/));
+  // The first writer is about to move or remove the old lock: a second one comes; then the first goes on; then a third comes.
+  const meet = async real => { met = true; others.push(write()); await pause(500); await real(); others.push(write()); await pause(500); };
+  fs.rename = async (from, to) => from === lock && !met ? meet(() => rename.call(fs, from, to)) : rename.call(fs, from, to);
+  fs.unlink = async file => file === lock && !met ? meet(() => unlink.call(fs, file)) : unlink.call(fs, file);
+  t.after(() => Object.assign(fs, { unlink, rename }));
+  const first = write();
+  await pause(2000); release();
+  await Promise.all([first, ...others]);
+  assert.equal(most, 1);
 });
 
 test('bridge_status answers when one lane has a damaged owner file and another a folder where the lock goes (that lane is named as unusable, the rest are shown)', async t => {

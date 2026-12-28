@@ -1,10 +1,9 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import net from 'node:net';
 import crypto from 'node:crypto';
 import { spawn, execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { plain, readJson, unlinkRetry, writeJson } from './control.mjs';
+import { oneAtATime, plain, readJson, unlinkRetry, writeJson } from './control.mjs';
 import { exists } from './setup.mjs';
 import { resolveResumeExecutable } from './clients.mjs';
 export { resolveResumeExecutable };
@@ -193,19 +192,6 @@ async function lockIsDead(lock, owner, logFile, pollMs, sleep) {
     return now.mtimeMs === stat.mtimeMs && await fs.readFile(owner, 'utf8').catch(() => '') === note ? note : null;
   } catch { return null; }
 }
-// Windows can let two processes rename one folder and tell both that it worked, so only one start at a time may move a dead lock. A named
-// pipe can have one owner and Windows frees it when that process ends, so nothing is left behind after a crash.
-async function oneAtATime(lock, run) {
-  if (process.platform !== 'win32') return run();
-  const name = `\\\\.\\pipe\\pots-watchdog-${crypto.createHash('sha256').update(lock.toLowerCase()).digest('hex')}`;
-  for (let tries = 0; tries < 200; tries++) {
-    const server = net.createServer(socket => socket.destroy());
-    if (await new Promise(resolve => { server.once('error', () => resolve(false)); server.listen(name, () => resolve(true)); })) {
-      try { return await run(); } finally { await new Promise(resolve => server.close(resolve)); }
-    }
-    await new Promise(resolve => setTimeout(resolve, 25));
-  }
-}
 // Two starts can judge the same lock dead, and one may finish taking it while the other is still looking. So a dead lock is moved aside in
 // one step (only one start can move it), and what was moved is checked against the note that was judged dead. A lock that carries any
 // other note is a live start's new lock: it is put back and never removed. A lock that was proven dead is left aside, not deleted, unless it
@@ -285,7 +271,8 @@ export async function createResumeWatchdog(configFile, dependencies = {}) {
         const judged = judgedBefore ? null : await lockIsDead(lock, owner, path.join(control, 'launches.jsonl'), config.pollMs, deps.sleep);
         judgedBefore = true;
         if (judged === null) throw Object.assign(new Error(`the watchdog lock is held: ${lock}`), { code: 'EEXIST' });
-        await oneAtATime(lock, () => takeDeadLock(lock, judged, token));
+        // Windows can let two processes rename one folder and tell both that it worked, so only one start at a time may move a dead lock.
+        await oneAtATime(lock, () => takeDeadLock(lock, judged, token), judged); // the note holds a random word only this account can read
       }
     }
   } finally { await fs.rm(fresh, { recursive: true, force: true }); }

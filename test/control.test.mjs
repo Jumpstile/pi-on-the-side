@@ -6,7 +6,7 @@ import { spawnSync } from 'node:child_process';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { config, initialize, plan, plain, QUEUE_LIMIT_MS, Store, Supervisor, writeJson } from '../src/control.mjs';
+import { config, initialize, plan, plain, QUEUE_LIMIT_MS, removeStaleLock, Store, Supervisor, writeJson } from '../src/control.mjs';
 import { fence, reconcileAdmission } from '../src/transcript.mjs';
 import { admitted } from './admitted-helper.mjs';
 
@@ -154,6 +154,35 @@ test('the command lock is removed even when Windows holds it for a moment', { sk
   try { assert.equal((await s.store.updateCommandReceipt(id, 'dispatching', 'admitted')).state, 'dispatching'); }
   finally { fs.unlink = unlink; }
   await assert.rejects(fs.stat(s.store.commandLock(id)), { code: 'ENOENT' });
+});
+test('a writer that waited while another removed a crashed command lock still changes the record', { skip: process.platform !== 'win32' }, async t => {
+  const s = await setup(t), id = crypto.randomUUID(), lock = s.store.commandLock(id);
+  await s.store.requestCommand(id, '/model gamma');
+  await fs.writeFile(lock, ''); await fs.utimes(lock, new Date(Date.now() - 120000), new Date(Date.now() - 120000));
+  let asked = 0, changes = 0, holding, release;
+  const held = new Promise(resolve => { holding = resolve; }), gate = new Promise(resolve => { release = resolve; });
+  const other = removeStaleLock(lock, async () => { if (++asked === 2) { holding(); await gate; } return true; });
+  await held;
+  const mine = s.store.editCommandReceipt(id, () => { changes++; return null; });
+  await new Promise(resolve => setTimeout(resolve, 300));
+  release(); await other; await mine;
+  assert.equal(changes, 1);
+});
+test('two writers that found a command lock a crash left behind: the second never writes while the first holds it', { skip: process.platform !== 'win32' }, async t => {
+  const s = await setup(t), id = crypto.randomUUID(), second = new Store(s.store.config, () => now), lock = s.store.commandLock(id), { unlink, rename } = fs;
+  await s.store.requestCommand(id, '/model gamma');
+  await fs.writeFile(lock, ''); await fs.utimes(lock, new Date(Date.now() - 120000), new Date(Date.now() - 120000));
+  let release, other, holds = false, overlap = false;
+  const gate = new Promise(resolve => { release = resolve; });
+  // Only the second writer saves: it is paused there, while it holds the lock.
+  fs.rename = async (from, to) => { if (String(to) === s.store.commandFile(id, true)) { holds = true; await gate; holds = false; } return rename.call(fs, from, to); };
+  fs.unlink = async file => {
+    if (String(file) === lock && !other) { other = second.editCommandReceipt(id, prior => prior); await new Promise(resolve => setTimeout(resolve, 300)); }
+    return unlink.call(fs, file);
+  };
+  try { await s.store.editCommandReceipt(id, () => { overlap ||= holds; return null; }); release(); await other; }
+  finally { Object.assign(fs, { unlink, rename }); }
+  assert.equal(overlap, false);
 });
 test('stopping the lane removes its supervisor lock even when Windows holds it for a moment, so the lane can start again', { skip: process.platform !== 'win32' }, async t => {
   const s = await setup(t), unlink = fs.unlink; let held = 2;

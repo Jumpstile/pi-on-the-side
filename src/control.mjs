@@ -2,6 +2,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import os from 'node:os';
+import net from 'node:net';
 import { execFile } from 'node:child_process';
 import { COMMAND_EXPIRY_MS, COMMAND_HOLD_MS, COMMAND_IN_TASK, FINISHED_KEPT_MS, INFLIGHT_MS, MAX_OPEN_COMMANDS, isFinishedView, isReason, parseCommand, startsWithCommand, ticketView } from './commands.mjs';
 
@@ -445,9 +446,8 @@ export class Store {
       try { lock = await fs.open(this.commandLock(id), 'wx', 0o600); }
       catch (error) {
         if (error.code !== 'EEXIST') throw error;
-        const old = again && await fs.lstat(this.commandLock(id)).then(stat => Date.now() - stat.mtimeMs > COMMAND_LOCK_MS, () => false);
-        if (!old) return this.commandReceipt(id);
-        await unlinkRetry(this.commandLock(id));
+        if (!again) return this.commandReceipt(id);
+        await removeStaleLock(this.commandLock(id), () => fs.lstat(this.commandLock(id)).then(stat => Date.now() - stat.mtimeMs > COMMAND_LOCK_MS, () => false));
       }
     }
     try {
@@ -1268,6 +1268,28 @@ export async function keepLock(handle) {
   }
 }
 export const isKeptLock = file => fs.readFile(file, 'utf8').then(text => { try { return JSON.parse(text)?.kept === true; } catch { return false; } }, () => false);
+// Only one run at a time removes or moves one left-over lock, so a run that judged the same old file cannot remove the lock another has just
+// taken. The turn is a named pipe (Pi on the Side is for Windows): it has one owner and Windows frees it when that process ends, so a crash
+// leaves nothing behind. A run that gets no turn in about 5 seconds does nothing. Any account on the PC can make a pipe of any name, so the
+// name includes `key`, something about the old lock that another account cannot read, or the turn could be held against us.
+export async function oneAtATime(lock, run, key = '') {
+  if (process.platform !== 'win32') return run();
+  const name = `\\\\.\\pipe\\pots-lock-${crypto.createHash('sha256').update(`${lock.toLowerCase()}\0${key}`).digest('hex')}`;
+  for (let tries = 0; tries < 200; tries++) {
+    const server = net.createServer(socket => socket.destroy());
+    if (await new Promise(resolve => { server.once('error', () => resolve(false)); server.listen(name, () => resolve(true)); })) {
+      try { return await run(); } finally { await new Promise(resolve => server.close(resolve)); }
+    }
+    await new Promise(resolve => setTimeout(resolve, 25));
+  }
+}
+// Removes a lock that `left` calls left over. True only when this call removed it. The file is noted before it is judged, and only that very
+// file is removed, in its own turn, after being judged again.
+export async function removeStaleLock(file, left = () => isStaleLock(file)) {
+  const which = () => fs.lstat(file, { bigint: true }).then(stat => `${stat.ino} ${stat.mtimeNs}`, () => null);
+  const judged = await which();
+  return judged !== null && await left() && await oneAtATime(file, async () => await which() === judged && await left() && await unlinkRetry(file), judged) === true;
+}
 // Creates the guard file exclusively and records the owner. A stale leftover is removed once; EEXIST means a live owner.
 export async function acquireLock(file, options) {
   for (let again = true; ; again = false) {
@@ -1277,8 +1299,9 @@ export async function acquireLock(file, options) {
       await handle.writeFile(handle.written);
       return handle;
     } catch (error) {
-      if (error.code !== 'EEXIST' || !again || !await isStaleLock(file, options)) throw error;
-      await fs.unlink(file).catch(() => {});
+      if (error.code !== 'EEXIST' || !again) throw error;
+      // Whatever became of the old lock (this run or another removed it, or it stays), the next try to make the file decides.
+      await removeStaleLock(file, () => isStaleLock(file, options));
     }
   }
 }

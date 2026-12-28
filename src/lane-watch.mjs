@@ -2,7 +2,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { acquireLock, commandRunning, ownerRunning, pidAlive, plain, readJson, unlinkRetry, writeJson } from './control.mjs';
+import { acquireLock, commandRunning, ownerRunning, pidAlive, plain, readJson, removeStaleLock, unlinkRetry, writeJson } from './control.mjs';
 import { laneNotice, MAX_RECOVERIES, NO_REPLY_MS, noticeWords, readDiagnostic, readLaneEvents, readSessionTail, RECOVER_GAP_MS, RECOVERY_FILE, STOP_WAIT_MS } from './lane-status.mjs';
 
 // Lane watcher: tells a coordinator, within seconds and with zero network and
@@ -593,7 +593,7 @@ export async function readNewWatchLines(rows, { peek = false, now = Date.now, al
     if (!peek) {
       const lockFile = path.join(directory, 'lane-watch-gone.lock');
       // A live reader holds it for a moment; one a minute older, or a minute ahead of the clock (the clock was set back), is a crashed reader's.
-      if (await fs.lstat(lockFile).then(stat => Math.abs(Date.now() - stat.mtimeMs) > 60000, () => false)) await unlinkRetry(lockFile);
+      await removeStaleLock(lockFile, () => fs.lstat(lockFile).then(stat => Math.abs(Date.now() - stat.mtimeMs) > 60000, () => false));
       let busy = false;
       for (let tries = 0; !locked && tries < 40; tries++) {
         try { locks.push({ lockFile, lock: await acquireLock(lockFile) }); locked = true; busy = false; }

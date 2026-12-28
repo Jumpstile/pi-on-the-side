@@ -4,6 +4,7 @@
 
 - Fixed: a lane whose OMP is gone is no longer shown as running, and `pots lane restore` no longer refuses it as locked, just because Windows has since given its process number to another program. Pi on the Side now also checks when the program with that number started; when Windows cannot say, it treats the lane as running, as before. The same check covers Pi on the Side's other lock files, a lane's waiting question and the watcher's `GONE` line, and a lock that cannot be read for a moment is no longer treated as left over.
 - Fixed: `pots lane state` and your assistant's lane tools no longer call a lane idle when no OMP bridge runs it, for example after its window was closed or OMP crashed. They say it is not running, as `pots lane list` does, `pots lane state` says how to bring it back, and `bridge_status` calls its left-behind lock `left over`.
+- Fixed: two commands that found the same left-over lock at the same moment could both take it over, so two updates or setups could run at once, a second `pots lane restore` could remove the running lane's new lock, and a watcher line could be shown twice. Only one of them takes it over now.
 
 ## 1.0.27
 

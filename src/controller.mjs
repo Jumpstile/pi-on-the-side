@@ -1,7 +1,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { plain, readJson, unlinkRetry, writeJson, COMMAND_LOCK_MS } from './control.mjs';
+import { plain, readJson, removeStaleLock, unlinkRetry, writeJson, COMMAND_LOCK_MS } from './control.mjs';
 
 // The private controller credential file is named by OMP_BRIDGE_CONTROLLER. A program that runs OMP, or anything OMP runs, is given an
 // environment without it, so no lane (and no tool a lane uses) can learn where the file is. Windows names are not case sensitive.
@@ -84,13 +84,8 @@ async function locked(store, operation) {
     catch (e) {
       if (e.code !== 'EEXIST') throw e;
       try { await plain(file); } catch (error) { if (/^linked /.test(error.message)) fail(CONTROLLER_RECORD_NOT_FILE); if (error.code !== 'ENOENT') throw error; }
-      if (!again || !await lockIsStale(file)) fail('controller write busy; offline review required if interrupted');
-      // Move the stale lock aside first: of two writers that found the same one, only one rename can succeed. If what was moved turns out
-      // to be a live lock that a faster writer had just made, put it back and report busy.
-      const aside = `${file}.${crypto.randomUUID()}.stale`;
-      try { await fs.rename(file, aside); } catch (error) { if (error.code === 'ENOENT') continue; throw error; }
-      if (!await lockIsStale(aside)) { await fs.link(aside, file).catch(() => {}); await unlinkRetry(aside); fail('controller write busy; offline review required if interrupted'); }
-      await unlinkRetry(aside);
+      if (!again) fail('controller write busy; offline review required if interrupted');
+      await removeStaleLock(file, () => lockIsStale(file));
     }
   }
   try { await handle.writeFile(JSON.stringify({ pid: process.pid, at: Date.now() })); } catch { /* an empty lock is judged by its file time */ }
