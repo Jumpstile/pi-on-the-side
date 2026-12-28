@@ -921,10 +921,12 @@ test('after an upgrade, a lane whose newer watcher cannot start goes on being wa
   // The owner turned the watcher off since this lane started: the newer one does not start.
   await fs.writeFile(path.join(f.root, 'control', WATCH_FILES.settings), '{"version":1,"enabled":false}\n');
   await followed.check();
+  await followed.check(); // it tries again every minute
   assert.ok(due, 'the watcher this lane has goes on');
   await f.emit('idle'); f.clock.t += 9000;
   const run = due; due = undefined; run();
   while (!due) await new Promise(resolve => setTimeout(resolve, 10));
   assert.ok(kinds(await f.log()).includes('IDLE'), (await f.log()).join('\n'));
+  assert.equal(kinds(await f.log()).filter(kind => kind === 'START').length, 1, 'retrying starts no new watcher and writes no new START line');
   await followed.stop({ exitCode: 0 });
 });

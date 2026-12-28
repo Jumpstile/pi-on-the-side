@@ -505,6 +505,21 @@ test('Disable-Resume run while an install is registering its task is not undone 
   assert.match(await fs.readFile(marker, 'utf8'), /disabled/, 'the owner\'s marker stays');
 });
 
+test('a changed wake-up task is left alone; only Setup\'s own empty stop note is taken back, so the task can still run', async t => {
+  const base = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'pots-resume-changed-')));
+  t.after(() => fs.rm(base, { recursive: true, force: true }));
+  const marker = path.join(base, 'coordinator-resume', 'control', 'disabled');
+  await fs.mkdir(path.dirname(marker), { recursive: true });
+  const calls = [], tasks = { query: async () => '<Task><Settings><Enabled>false</Enabled></Settings></Task>',
+    register: async () => calls.push('register'), start: async () => calls.push('start'), stop: async () => calls.push('stop') };
+  for (const [note, stays] of [['', false], ['POTS coordinator resume disabled.\r\n', true]]) {
+    await fs.writeFile(marker, note);
+    assert.equal((await applyResumeTask({ root: base, task: { xml: '<Task/>' }, tasks, pollMs: 1, sleep: async () => {} })).status, 'task-changed');
+    assert.equal(await fs.stat(marker).then(() => true, () => false), stays, stays ? 'your own Disable-Resume stays' : 'the stop note Setup made goes');
+  }
+  assert.deepEqual(calls, []);
+});
+
 test('CLI disable does not steal an active watchdog lock and rejects nonplain marker shapes', async t => {
   const f = await fixture(t), w = await f.open();
   await runResumeWatchdog(['--config', f.configFile, '--disable']);

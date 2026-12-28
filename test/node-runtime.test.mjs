@@ -181,6 +181,11 @@ test('install uses the download; with no network it keeps the system entry; a ne
   assert.deepEqual(await folders(root), ['node-24.23.0', 'node-24.24.0']);
   // The uninstall command runs on the system Node, not on a copy inside the folder it removes.
   assert.ok([...rows.values()][0].command.startsWith('"' + source + '"'));
+  // A lane start can fetch a newer Node by itself and then repeats the install: that copy is recorded, so uninstall can remove it.
+  hours(2); site = fakeSite(['24.25.0', '24.24.0', '24.23.0']);
+  assert.equal(await refreshCopy(options(root, source, site, { permissions: deps.permissions })), true);
+  await autoSetup({ root, clients: 'claude' }, deps);
+  assert.ok(JSON.parse(await fs.readFile(path.join(root, 'uninstall-record.json'), 'utf8')).node['node-24.25.0']);
   // Uninstall: something that is not Pi on the Side's own in the node folder stops it; with only its own folders and time stamp, they are removed with the install.
   const host = { read: async () => null, remove: async () => ({ gone: true }) };
   const udeps = { platform: 'win32', registry, processes: async () => [], permissions: deps.permissions, recover: uninstallDefaults.recover, integration: host, audit: async () => [], tasks: undefined };
