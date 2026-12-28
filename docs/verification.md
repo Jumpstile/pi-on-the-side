@@ -5,7 +5,7 @@ What was checked for this version and what was not. Older run records were remov
 ## Checked by the automated tests (disposable folders and fake scheduled tasks; no real install, registry, GitHub or network)
 
 - A full run on Windows on 2026-12-27 (Node 26.15.1), on the final program code of 1.0.27, of every file in `test/` (62 test files, one process per file): 1411 tests, 1411 passed, 0 failed, 0 skipped, in throwaway profile folders that held no `.omp`, `.claude` or `.codex` afterwards. `npm run check` passed. The run inherited the `PSModulePath` PowerShell 7 hands down, left in place.
-- For 1.0.28, a full run on Windows finished on 2026-12-28 (Node 26.15.1) of every file in `test/` (62 test files, one process per file): 1432 tests, 1432 passed, 0 failed, 0 skipped. `npm run check` passed, and the throwaway profile held no `.omp`, `.claude` or `.codex` afterwards. This run also inherited PowerShell 7's `PSModulePath`. **It is not a run of the final code:** it was made before the last fix (a task that waits for a second background job) and the version change. For that fix only the two test files it concerns were run again: `native-lineage` 126 of 126 and `bridge-adapter` 189 of 189 passed.
+- For 1.0.28, a full run on Windows on 2026-12-28 (Node 26.15.1), on its final program code (commit `f4aebde`), of every file in `test/` (62 test files, one process per file, three groups side by side): 1448 tests, 1448 passed, 0 failed, 0 skipped. `npm run check` passed, and the throwaway profile folders held no `.omp`, `.claude` or `.codex` afterwards. No `PSModulePath` was set in the environment the run inherited.
 - The install and upgrade path, the `pots` commands, uninstall (keeping or removing your settings, ownership checks, locks, scheduled task), the Claude Code, Claude Desktop and Codex registrations, the lane watcher, the wake-up watchdog (quota, dedupe, event list, lock takeover), the self-test, the MCP adapter and the update bundle.
 
 ## Checked once on a real Windows PC (throwaway scheduled tasks, removed afterward)
@@ -55,7 +55,7 @@ Throwaway profiles on a real PC: real OMP 19.8.14 and the real Windows process l
 
 ## Not checked
 
-- The 1.0.28 fixes on a real install: `pots lane list`, `pots lane state` and `pots lane restore` of a lane an OMP really left behind, two commands taking over one left-over lock, and a real OMP waiting for a second background job in one task.
+- The 1.0.28 fixes on a real install: `pots lane list`, `pots lane state` and `pots lane restore` of a lane an OMP really left behind, two commands taking over one left-over lock, and a real OMP waiting for a second background job in one task. The other 1.0.28 fixes were likewise not tried with a live OMP, a live assistant app or a real install.
 - This version with a real model or account.
 - An install, upgrade, rollback or uninstall of this version on a real PC, and the new words for a lane waiting on an unfinished step on a real lane (automated tests only).
 - Closing finished lanes with a real assistant app, and after a lane has worked for hours.
