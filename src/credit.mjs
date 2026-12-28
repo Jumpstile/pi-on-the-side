@@ -42,13 +42,16 @@ export async function readCreditSetting(root) {
 }
 export const readCreditFirst = async root => { const setting = await readCreditSetting(root); return setting.bad ? null : setting.on; };
 
-// The plain log, one line per lane start: "2026-12-20 10:42 lane-name | credit available". The last line of a lane wins.
+// The plain log, one line per lane start: "2026-12-20 10:42 lane-name | API key accepted". The last line of a lane wins.
 const LOG_LINE = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2} (\S+) \| (.*?)\s*$/;
 export const creditLogFile = root => path.join(root, 'credit-log.txt');
 const stamp = date => { const p = n => String(n).padStart(2, '0'); return `${date.getFullYear()}-${p(date.getMonth() + 1)}-${p(date.getDate())} ${p(date.getHours())}:${p(date.getMinutes())}`; };
 export const appendCreditLog = (root, lane, note, date = new Date()) => fs.appendFile(creditLogFile(root), `${stamp(date)} ${lane} | ${note}\n`, { mode: 0o600 }).then(() => true, () => false);
 // A line that begins so records a window that did not open: it says nothing about what the lane started on, so a restore looks past it.
 export const NOT_STARTED = 'not started';
+// The log line of a lane started on the saved key; versions up to 1.0.27 wrote it as `credit available`.
+const KEY_ACCEPTED = 'API key accepted';
+export const startedOnKey = note => note === KEY_ACCEPTED || note === 'credit available';
 export async function lastCreditNote(root, lane) {
   const lines = (await fs.readFile(creditLogFile(root), 'utf8').catch(() => '')).split(/\r?\n/);
   for (let i = lines.length - 1; i >= 0; i--) { const row = LOG_LINE.exec(lines[i]); if (row?.[1] === lane && !row[2].startsWith(NOT_STARTED)) return row[2]; }
@@ -89,7 +92,8 @@ export async function checkCredit({ model, run = runPowerShell, env = process.en
   if (kind === 'NOKEY') return fall('no API key is saved; run pots credit setup', 'no saved API key; plan login');
   if (kind === 'NOREPLY') return fall('the credit check could not reach Anthropic', 'credit check could not reach Anthropic; plan login');
   if (kind === 'UNREADABLE') return fall('the credit check gave an answer that could not be read', 'credit check error; plan login (unreadable answer)');
-  if (kind === 'OK') return { use: true, line: 'API credit first (credit available)', note: 'credit available' };
+  // HTTP 200 only shows that the API took the request: not which balance paid for it, or that any credit is left.
+  if (kind === 'OK') return { use: true, line: 'your API key (Anthropic accepted it, which does not show your credit balance; this lane is billed to your API account and can incur charges)', note: KEY_ACCEPTED };
   if (kind === 'EMPTY') return fall('your API credit is empty', `credit empty; plan login (HTTP ${status})`);
   if (kind === 'REJECTED') return fall('Anthropic did not accept the saved API key', `API key not accepted; plan login (HTTP ${status})`);
   return fall(`the credit check failed: HTTP ${status}`, `credit check error; plan login (HTTP ${status}: ${redact(body)})`);

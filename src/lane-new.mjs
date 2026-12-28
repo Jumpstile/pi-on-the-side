@@ -120,8 +120,8 @@ async function rememberLanesFolder(root, lanesFolder) {
 }
 
 // ---- Models --------------------------------------------------------------------------------------------------------------
-export const defaultRun = (executable, args, { cwd, input, timeout = 20000 } = {}) => new Promise((resolve, reject) => {
-  const child = spawn(executable, args, { cwd, windowsHide: true, shell: false, env: withoutControllerSecret(process.env), stdio: ['pipe', 'pipe', 'pipe'] });
+export const defaultRun = (executable, args, { cwd, input, timeout = 20000, env = process.env } = {}) => new Promise((resolve, reject) => {
+  const child = spawn(executable, args, { cwd, windowsHide: true, shell: false, env: withoutControllerSecret(env), stdio: ['pipe', 'pipe', 'pipe'] });
   const out = [], err = []; let size = 0, finished = false;
   const done = (fn, value) => { if (finished) return; finished = true; clearTimeout(timer); fn(value); };
   const timer = setTimeout(() => { child.kill(); done(reject, new Error('timed out')); }, timeout);
@@ -261,8 +261,8 @@ export async function newLane(argv, deps, host) {
     const plan = await creditPlan({ root: host.root, flags, chosen, platform: deps.platform ?? process.platform });
     if (flags.dryRun) {
       deps.stdout(['Dry run: nothing was created and no model was called.', `Lane ${flags.name} would start in ${work} (${source ? `a copy of ${source}` : 'empty'}).`, `  Writer:  ${chosen.writer}`, `  Advisor: ${shownAdvisor}`, ...await pinNote(),
-        ...(plan ? [plan.skip ? `  Billing: ${plan.skip.line}` : '  Credit first: on (the credit is checked when the lane starts)'] : []), `  Limits:  ${limitWords}`,
-        `Starting it makes one short model call on ${chosen.writer} to create the session, then sends your task.`].join('\n'));
+        ...(plan ? [plan.skip ? `  Billing: ${plan.skip.line}` : '  Credit first: on (your saved key is tried with one small request when the lane starts; that does not show your credit balance)'] : []), `  Limits:  ${limitWords}`,
+        `Starting it makes one short model call on ${chosen.writer} to create the session${plan ? ' (on your normal login)' : ''}, then sends your task.`].join('\n'));
       return 0;
     }
     // The one tiny credit request is made here, before the lock, so a network wait never sits under it.
@@ -281,10 +281,12 @@ export async function newLane(argv, deps, host) {
       const noAdvisor = path.join(host.root, `create-${crypto.randomBytes(6).toString('hex')}.yml`);
       await fs.writeFile(noAdvisor, overlayText(flags.name, { mode: 'off', chosen: '' }), { flag: 'wx', mode: 0o600 });
       let created;
-      try { created = await run(omp, ['--print', `--config=${noAdvisor}`, `--cwd=${work}`, `--model=${chosen.writer}`, `--session-id=${sessionId}`, '--no-title'], { cwd: work, input: 'Reply with exactly the word ready.', timeout: 120000 }).catch(error => ({ code: -1, timedOut: error?.message === 'timed out' })); }
+      // With credit-first on, this call runs on the normal login, as a lane that falls back does: never on a key or profile the shell happens to have.
+      const turnEnv = plan ? planEnv(env) : env, turnRun = (executable, args, options) => run(executable, args, { ...options, env: turnEnv });
+      try { created = await turnRun(omp, ['--print', `--config=${noAdvisor}`, `--cwd=${work}`, `--model=${chosen.writer}`, `--session-id=${sessionId}`, '--no-title'], { cwd: work, input: 'Reply with exactly the word ready.', timeout: 120000 }).catch(error => ({ code: -1, timedOut: error?.message === 'timed out' })); }
       finally { await unlinkRetry(noAdvisor); }
-      // The folder OMP itself reports follows the caller's OMP_PROFILE and PI_CODING_AGENT_DIR; the old guess is used only when OMP cannot say.
-      const agent = (await findAgentFolder({ env, home: deps.home, run, executable: omp }).catch(() => ({}))).folder || env.PI_CODING_AGENT_DIR || path.join(deps.home, '.omp/agent');
+      // The folder OMP itself reports follows that call's OMP_PROFILE and PI_CODING_AGENT_DIR; the old guess is used only when OMP cannot say.
+      const agent = (await findAgentFolder({ env: turnEnv, home: deps.home, run: turnRun, executable: omp }).catch(() => ({}))).folder || env.PI_CODING_AGENT_DIR || path.join(deps.home, '.omp/agent');
       const sessions = (await discoverSessions([path.join(agent, 'sessions')]).catch(() => [])), byId = sessions.filter(item => item.sessionId === sessionId);
       const byFolder = sessions.filter(item => same(item.cwd, work) && item.time >= began), picked = byId.length ? byId : byFolder;
       // The OMP call must have worked, and the session must be provably this run's: the id asked for, or the one session in the folder made a moment ago.
@@ -329,7 +331,7 @@ export async function newLane(argv, deps, host) {
     const started = await (deps.laneStartTask ?? startLaneTask)({ store, model: chosen.writer, enqueue: () => host.queue(store, first), env: host.writeEnv,
       tries: deps.modelTries, retryDelayMs: deps.modelRetryMs, modelWaitMs: deps.modelWaitMs, modelPollMs: deps.modelPollMs });
     if (!started.started) { deps.stderr(`Lane ${flags.name} was set up and its window opened, but OMP did not confirm the writer model ${chosen.writer}, so the task was not sent. Next: when the window shows OMP waiting, send it with: pots lane send ${flags.name} "${first}"`); return 1; }
-    deps.stdout([`Lane ${flags.name} started and is working on your task.`, ...(row.retired?.length ? [`  The lane list was full, so ${row.retired.length === 1 ? 'one idle lane was' : `${row.retired.length} idle lanes were`} taken off it. Saved sessions were not touched. Bring one back with: pots lane restore <lane-name>`] : []), `  Folder:  ${work}`, `  Writer:  ${chosen.writer}`, `  Advisor: ${shownAdvisor}`, ...(billing ? [`  Billing: ${billing.line}`] : []), ...await pinNote(),
+    deps.stdout([`Lane ${flags.name} started and is working on your task.`, ...(row.retired?.length ? [`  The lane list was full, so ${row.retired.length === 1 ? 'one idle lane was' : `${row.retired.length} idle lanes were`} taken off it. Saved sessions were not touched. Bring one back with: pots lane restore <lane-name>`] : []), `  Folder:  ${work}`, `  Writer:  ${chosen.writer}`, `  Advisor: ${shownAdvisor}`, ...(billing ? [`  Billing: ${billing.line}`, '  Session: created with one short call on your normal login'] : []), ...await pinNote(),
       ...(flags.details ? [`  State folder: ${row.stateFolder}`, `  Session file: ${sessionFile}`, `  Rules file:   ${path.join(starterFolder(row.stateFolder), 'rules.md')}`, `  OMP arguments: ${(await starterArgs(row.stateFolder)).join(' ')}`] : []),
       ...(savedFolder ? [`  Saved ${lanesFolder} as your lanes folder for next time.`] : flags.folder && !settings.lanesFolder ? [`  ${lanesFolder} was not saved as your lanes folder (the settings file changed or could not be read). Add --folder next time.`] : []), `Watch it with: pots lane state ${flags.name}`].join('\n'));
     return 0;

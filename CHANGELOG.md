@@ -19,6 +19,7 @@
 - Fixed: removing saved settings could delete files outside the saved folder through a link, or files you had changed. Only the unchanged files Setup saved there are deleted now; the others are named.
 - Fixed: uninstall said it was complete when some records of a lane kept outside the install folder could not be deleted. It now names those folders.
 - Fixed: uninstall, and a failed install, could delete a copy of Node in the install folder that Pi on the Side had not put there or that had been changed. Only its own, unchanged downloads are removed now.
+- Fixed: credit-first said your API credit was available when Anthropic had only accepted the key. It now says so and warns that the key can incur charges, and the short call that creates a new lane's session uses your normal login.
 
 ## 1.0.27
 

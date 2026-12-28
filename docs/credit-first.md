@@ -1,6 +1,6 @@
 # Using your API credit first (optional, Windows)
 
-Some Claude plans include a monthly API credit. Credit-first lets new lanes use that credit first, and your normal Claude login when the credit is empty. It is off until you turn it on, and Pi on the Side works the same without it.
+Some Claude plans include a monthly API credit. Credit-first gives new lanes your saved API key first, so that the credit is used, and your normal Claude login when Anthropic answers that the credit is empty. A key Anthropic accepts does not show your balance, and requests made with it can incur API charges. It is off until you turn it on, and Pi on the Side works the same without it.
 
 This page covers the setup helper, `pots credit setup`. How a lane uses the credit is in [Use your API credit first](lane-starter.md#use-your-api-credit-first-windows). Both are Windows only. On any other system every `pots credit` command says it is not available and changes nothing.
 
@@ -26,7 +26,7 @@ It needs a normal PowerShell window where you can type. It asks one plain questi
 
 1. **Do you have an Anthropic API credit?** Answer `n` (or press Enter) and it stops with nothing changed. If the setting was already on, it offers to turn it off instead.
 2. **The key.** If a key is already saved it asks whether to keep it. Otherwise you paste the key; you will not see it as you type. It goes straight into the Windows credential store.
-3. **One tiny test.** It sends one very small request with the saved key (a few words, so it uses a very small part of your credit) and tells you plainly what happened: the key works, the credit is empty, the key was not accepted, Anthropic could not be reached, or Anthropic gave an unexpected answer.
+3. **One tiny test.** It sends one very small request with the saved key (a few words, billed to your API account) and tells you plainly what happened: Anthropic accepted the key (which does not show your credit balance), the credit is empty, the key was not accepted, Anthropic could not be reached, or Anthropic gave an unexpected answer.
 4. **The `api` profile.** Lanes that use the credit run in an OMP profile named `api` that has no saved login. A saved login in that profile could be used instead of your key, and then the credit would never be used. Your normal profile is not touched. Setup checks that `api` holds no login and tells you how to fix it if it does.
 5. **Turn it on?** The last question. The state is printed at the end.
 

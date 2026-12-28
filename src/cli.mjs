@@ -9,7 +9,7 @@ import { clearStarting, config, initialize, isStaleLock, markStarting, planStepT
 import { hasReplySince, hasSavedUserTurn, LANE_ERRORS, laneBriefs, laneSessionRunning, lanesStatus, NOT_RUNNING_NOTE, NOT_RUNNING_WARNING, planBusy, readDiagnostic, requireModelProven, startLaneTask, switchModel, unstartedPlans, UNSTARTED_TEXT } from './lane-status.mjs';
 import { ADVISOR_LOOK_MS, advisorNext, advisorStateFor, advisorStep, readAdvisorModel, readAdvisorState, readAdvisorView, readStarterRecord, writeAdvisorState } from './lane-advisor.mjs';
 import { followUpText, newLane, openLaneWindow, starterArgs, defaultRun } from './lane-new.mjs';
-import { appendCreditLog, CREDIT_PROFILE, lastCreditNote, planEnv } from './credit.mjs';
+import { appendCreditLog, CREDIT_PROFILE, lastCreditNote, planEnv, startedOnKey } from './credit.mjs';
 import { advisorRows, applyFix, checkAdvisor, previewText, ROSTER_MESSAGES } from './advisor-roster.mjs';
 import { validateSavedSession } from './transcript.mjs';
 import { detectHost } from './host.mjs';
@@ -531,7 +531,7 @@ async function start(target, confirm, deps, { restore = false, limits: given = [
   const autoClose = Boolean(deps.managed) && (await readAutoClose(installRoot(deps))).enabled;
   const environment = { OMP_BRIDGE_CONFIG: current.configFile, ...(restore ? { OMP_BRIDGE_RESTORED: '1' } : {}), OMP_BRIDGE_AUTO_CLOSE: autoClose ? '1' : undefined };
   // A lane that was set up for the API credit is restored on the normal login: no api profile and no key (docs/lane-starter.md, "Use your API credit first").
-  const onCredit = Boolean(restore && laneName && await lastCreditNote(installRoot(deps), laneName) === 'credit available');
+  const onCredit = Boolean(restore && laneName && startedOnKey(await lastCreditNote(installRoot(deps), laneName)));
   if (!confirm) {
     deps.stdout(JSON.stringify({ started: false, foreground: true, sessionId: settings.sessionId, sessionFile: launch.sessionFile,
       cwd: settings.cwd, executable: launch.executable, extension: EXTENSION, args, environment, host,
@@ -579,7 +579,7 @@ async function start(target, confirm, deps, { restore = false, limits: given = [
     try {
       const home = installRoot(deps), { connections } = await readConnections(path.join(home, 'connections'));
       const name = connections.find(row => path.relative(row.root, settings.root) === '')?.name;
-      return name && await lastCreditNote(home, name) === 'credit available' ? name : null;
+      return name && startedOnKey(await lastCreditNote(home, name)) ? name : null;
     } catch { return ''; }
   };
   const creditName = await creditLane();

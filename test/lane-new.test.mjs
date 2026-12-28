@@ -39,7 +39,7 @@ async function world(t) {
     if (args[0] === 'config' && args[1] === 'path') return { code: 0, stdout: (w.agentFolder ?? agent) + '\n', stderr: '' };
     if (args[0] === 'config') return { code: 0, stdout: JSON.stringify({ key: 'modelRoles', value: roles }), stderr: '' };
     const config = args.find(arg => arg.startsWith('--config='));
-    if (config) w.creationConfig = await fs.readFile(config.slice(9), 'utf8'); // read while the call runs: the file is removed after it
+    if (config) { w.creationConfig = await fs.readFile(config.slice(9), 'utf8'); w.creationEnv = options.env; } // read while the call runs: the file is removed after it
     const id = args.find(arg => arg.startsWith('--session-id=')).slice(13), cwd = args.find(arg => arg.startsWith('--cwd=')).slice(6);
     if (w.bootstrap) return w.bootstrap({ id, cwd, sessions });
     if (w.failSession) return { code: 1, stdout: '', stderr: 'network down\nAuthorization: Bearer abc123\npassword=hunter2\napi key abc123 rejected' };
@@ -505,11 +505,12 @@ const clean = env => assert.ok(!('OMP_PROFILE' in env) && !('ANTHROPIC_API_KEY' 
 test('credit available: the lane window gets the credit, the log says so, the check uses the cheapest Anthropic model, and the advisor-off lane still gets its roles', async t => {
   const w = await creditWorld(t), made = await w.start('docs-fix', ['--advisor', 'anthropic/claude-b'], bothSet(w));
   assert.equal(made.code, 0, made.err);
-  assert.match(made.out, /\n  Advisor: anthropic\/claude-b\n  Billing: API credit first \(credit available\)\n/);
+  assert.match(made.out, /\n  Advisor: anthropic\/claude-b\n  Billing: your API key \(Anthropic accepted it, which does not show your credit balance; [^\n]*can incur charges\)\n  Session: created with one short call on your normal login\n/);
+  clean(w.creationEnv);
   assert.equal(w.seen.length, 1, 'one tiny request');
   assert.equal(w.seen[0].env.POTS_CREDIT_MODEL, 'claude-a');
   assert.equal(w.opened[0].credit, true);
-  assert.match(await w.log(), /^\d{4}-\d{2}-\d{2} \d{2}:\d{2} docs-fix \| credit available\n$/);
+  assert.match(await w.log(), /^\d{4}-\d{2}-\d{2} \d{2}:\d{2} docs-fix \| API key accepted\n$/);
   assert.equal((await w.start('quiet', ['--no-advisor'])).code, 0);
   const quiet = JSON.parse(await w.registryBytes()).connections.find(row => row.name === 'quiet'), folder = path.join(w.root, 'lane-starter', 'lanes', path.basename(quiet.root));
   assert.match(await fs.readFile(path.join(folder, 'omp-overlay.yml'), 'utf8'), /^advisor:\n  enabled: false\nmodelRoles:\n  default: "anthropic\/claude-a"\n/m);
@@ -538,7 +539,7 @@ test('a listed Anthropic model without a usable id or price is not taken for the
   w.moreModels = [{ provider: 'anthropic', kind: 'chat', selector: 'anthropic/unnamed', cost: { input: 0 } }, { provider: 'anthropic', kind: 'chat', id: 'unpriced', selector: 'anthropic/unpriced', cost: { input: null } }];
   const made = await w.start('docs-fix');
   assert.equal(made.code, 0, made.err);
-  assert.match(made.out, /\n  Billing: API credit first \(credit available\)\n/);
+  assert.match(made.out, /\n  Billing: your API key \(Anthropic accepted it/);
   assert.equal(w.seen[0].env.POTS_CREDIT_MODEL, 'claude-a');
 });
 
@@ -547,8 +548,8 @@ test('a lane window that cannot be opened is reported as not started, with the w
   const made = await w.start('docs-fix', [], shut);
   assert.equal(made.code, 3);
   assert.match(made.err, /^Lane docs-fix was set up, but its window could not be opened, so it is not running and the task was not sent\. The window reads your saved API key first;[\s\S]*pots lane restore docs-fix there/);
-  assert.match(await w.log(), /docs-fix \| credit available\n.* docs-fix \| not started: the window could not be opened\n$/);
-  assert.equal(await lastCreditNote(w.root, 'docs-fix'), 'credit available', 'a restore still starts it on the normal login');
+  assert.match(await w.log(), /docs-fix \| API key accepted\n.* docs-fix \| not started: the window could not be opened\n$/);
+  assert.equal(await lastCreditNote(w.root, 'docs-fix'), 'API key accepted', 'a restore still starts it on the normal login');
   const plain = await creditWorld(t, false), other = await plain.start('docs-fix', [], shut);
   assert.equal(other.code, 3);
   assert.match(other.err, /its window could not be opened, so it is not running and the task was not sent\. Next: open a PowerShell window yourself/);
@@ -576,7 +577,7 @@ test('a writer or advisor that is not an Anthropic model, --no-credit-first, an 
 test('--dry-run makes no credit check and writes nothing; --settings shows the setting', async t => {
   const w = await creditWorld(t), before = await w.tree(w.base);
   const shown = await w.start('docs-fix', ['--dry-run']);
-  assert.match(shown.out, /\n  Credit first: on \(the credit is checked when the lane starts\)\n  Limits:/);
+  assert.match(shown.out, /\n  Credit first: on \(your saved key is tried with one small request when the lane starts; that does not show your credit balance\)\n  Limits:/);
   assert.equal(w.seen.length, 0); assert.deepEqual(await w.tree(w.base), before);
   assert.match((await w.run(['--settings'])).out, /\n  Credit first:  on\n/);
 });
