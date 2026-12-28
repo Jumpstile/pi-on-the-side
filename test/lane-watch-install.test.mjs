@@ -77,8 +77,9 @@ test('installer: generated coordinator instructions carry the reminder text and 
     assert.match(text, /Each scheduled reminder does this: refresh bridge_coordinator_heartbeat for each relevant lane, then call bridge_lane_watch_lines/);
     assert.match(text, /If it returns no lines, schedule the next reminder if none is pending, reply with nothing and stop\./);
     assert.doesNotMatch(text, /do ONLY/);
+    assert.match(text, /When no lane is running, cancel a repeating reminder\./, 'a left-over reminder would keep the watchdog off');
   }
-  assert.match(claude, /Pi on the Side check: refresh bridge_coordinator_heartbeat for each relevant lane, then call bridge_lane_watch_lines\. No lines: say nothing and stop\..* Cancel it when no lane is running\./);
+  assert.match(claude, /Pi on the Side check: refresh bridge_coordinator_heartbeat for each relevant lane, then call bridge_lane_watch_lines\. No lines: say nothing and stop\./);
   assert.match(chatgpt, /cloud cannot call bridge_lane_watch_lines or reach this PC/);
   assert.equal(claude.includes('cloud cannot call'), false);
   // Pre-watcher instruction files (what earlier versions generated) are recognised, not treated as owner edits.

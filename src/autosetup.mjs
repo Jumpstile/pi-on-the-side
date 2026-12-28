@@ -98,13 +98,15 @@ const WATCH_TEXT = WATCH_TEXT_V4.replace('the exact watch-lines command shown by
   .replace('plus about 15 seconds, plus your own run time.', 'plus about 15 seconds for a finished turn, plus your own run time.')
   // A reminder that did "ONLY" the line check let the heartbeat run out, and a one-time reminder was never scheduled again.
   .replace('Make each scheduled reminder do ONLY this: call', 'Each scheduled reminder does this: refresh bridge_coordinator_heartbeat for each relevant lane, then call')
-  .replace('If it returns no lines, reply', 'If it returns no lines, schedule the next reminder if none is pending, reply');
+  .replace('If it returns no lines, reply', 'If it returns no lines, schedule the next reminder if none is pending, reply')
+  // Every reminder refreshes the heartbeat, so a repeating one left running after the work would keep the watchdog off.
+  .replace('continue the wake-up protocol above.', 'continue the wake-up protocol above. When no lane is running, cancel a repeating reminder.');
 const EARLIER_CLIENT_TEXT = {
   'claude-skill.md': '\nSchedule the shortest repeating reminder your Claude client allows, with this prompt: "Pi on the Side check: call bridge_lane_watch_lines. No lines: say nothing and stop. Lines: follow the coordinator protocol."',
   'chatgpt-custom-instructions.txt': '\nChatGPT reaches this PC only through its local desktop connection. A ChatGPT scheduled task that runs in the cloud cannot call bridge_lane_watch_lines or reach this PC; use this reminder only in a session that has the local connection open, or use the opt-in CLI resume described in the Pi on the Side docs.',
 };
 const WATCH_CLIENT_TEXT = { ...EARLIER_CLIENT_TEXT,
-  'claude-skill.md': EARLIER_CLIENT_TEXT['claude-skill.md'].replace('check: call', 'check: refresh bridge_coordinator_heartbeat for each relevant lane, then call') + ' Cancel it when no lane is running.',
+  'claude-skill.md': EARLIER_CLIENT_TEXT['claude-skill.md'].replace('check: call', 'check: refresh bridge_coordinator_heartbeat for each relevant lane, then call'),
 };
 
 async function installCoordinatorInstructions(root, clients, wakeupsEnabled, permissions, backup) {

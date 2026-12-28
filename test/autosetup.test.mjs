@@ -945,7 +945,7 @@ test('an unreadable old wake-up record with wake-ups on says so, skips the self-
 // Every build before this one wrote the reminder as a check that did nothing else.
 const earlierReminder = text => text.replace('Each scheduled reminder does this: refresh bridge_coordinator_heartbeat for each relevant lane, then call', 'Make each scheduled reminder do ONLY this: call')
   .replace('schedule the next reminder if none is pending, ', '')
-  .replace('check: refresh bridge_coordinator_heartbeat for each relevant lane, then call', 'check: call').replace(' Cancel it when no lane is running.', '');
+  .replace('check: refresh bridge_coordinator_heartbeat for each relevant lane, then call', 'check: call').replace(' When no lane is running, cancel a repeating reminder.', '');
 
 test('the coordinator text of the earlier 0.2.23 build is upgraded in place to the one that names EXPIRED, not kept as an edited file', async t => {
   const f = await fixture(t); await f.run({});
