@@ -5,7 +5,7 @@ What was checked for this version and what was not. Older run records were remov
 ## Checked by the automated tests (disposable folders and fake scheduled tasks; no real install, registry, GitHub or network)
 
 - A full run on Windows on 2026-12-27 (Node 26.15.1), on the final program code of this version, of every file in `test/` (62 test files, one process per file): 1411 tests, 1411 passed, 0 failed, 0 skipped, in throwaway profile folders that held no `.omp`, `.claude` or `.codex` afterwards. `npm run check` passed. The run inherited the `PSModulePath` PowerShell 7 hands down, left in place.
-- For the unreleased fix for a reused process number, a full run on Windows on 2026-12-27 (Node 26.15.1) of every file in `test/` (62 test files, one process per file): 1418 tests, 1417 passed, 1 failed, 0 skipped. The failure was a test whose stand-in for a lane's store had no clock; the test was corrected and its file run again (81 of 81). `npm run check` passed, and the throwaway profile held no `.omp`, `.claude` or `.codex` afterwards. This run also inherited PowerShell 7's `PSModulePath`.
+- For the unreleased fixes (a process number Windows has reused is not taken for a running lane, and an idle lane that no bridge runs is said to be not running), a full run on Windows on 2026-12-27 (Node 26.15.1), on the final program and test code, of every file in `test/` (62 test files, one process per file): 1421 tests, 1421 passed, 0 failed, 0 skipped. `npm run check` passed, and the throwaway profile held no `.omp`, `.claude` or `.codex` afterwards. This run also inherited PowerShell 7's `PSModulePath`. A run just before it had 2 failures: two tests in `test/pots.test.mjs` expected `idle` from lanes that no bridge was running; the tests were corrected.
 - The install and upgrade path, the `pots` commands, uninstall (keeping or removing your settings, ownership checks, locks, scheduled task), the Claude Code, Claude Desktop and Codex registrations, the lane watcher, the wake-up watchdog (quota, dedupe, event list, lock takeover), the self-test, the MCP adapter and the update bundle.
 
 ## Checked once on a real Windows PC (throwaway scheduled tasks, removed afterwards)
@@ -55,7 +55,7 @@ Throwaway profiles on a real PC: real OMP 19.8.14 and the real Windows process l
 
 ## Not checked
 
-- The unreleased fix for a reused process number on a real install: `pots lane list`, `pots lane state` and `pots lane restore` of a lane an OMP really left behind.
+- The two unreleased fixes on a real install: `pots lane list`, `pots lane state` and `pots lane restore` of a lane an OMP really left behind.
 - This version with a real model or account.
 - An install, upgrade, rollback or uninstall of this version on a real PC, and the new words for a lane waiting on an unfinished step on a real lane (automated tests only).
 - Closing finished lanes with a real assistant app, and after a lane has worked for hours.

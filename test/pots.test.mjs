@@ -871,9 +871,16 @@ test('pots lane send queues into a lane by name, and pots queue also works when 
   assert.match((await w.pots(['lane', 'send', 'nolane', 'x'])).err, /There is no lane called nolane/);
 });
 
+// A lane is idle only while an OMP runs it: give each lane the lock its running bridge would hold.
+async function running(lanes) {
+  const { loadSetup } = await import('../src/setup.mjs');
+  for (const lane of lanes) await fs.writeFile((await loadSetup(lane.root)).lockFile, '{}');
+}
+
 test('pots lane state prints one short line per lane named, and says so for a name that is not on the list', async t => {
   const w = await world(t, 2), root = path.dirname(path.dirname(w.managed));
   const { connections } = JSON.parse(await fs.readFile(path.join(root, 'connections', 'connections.json'), 'utf8')), [a, b] = connections.map(row => row.name);
+  await running(connections);
   const shown = await w.pots(['lane', 'state', a, 'nolane']);
   assert.equal(shown.code, 0);
   assert.deepEqual(shown.out.split('\n'), [`${a}: idle; model unknown; last plan none; last event none`, 'nolane: not on the lane list']);
@@ -887,6 +894,7 @@ test('pots lane state shows the advisor model that really answered, and nothing 
   await fs.mkdir(folder);
   const reply = (provider, model) => JSON.stringify({ type: 'message', message: { role: 'assistant', provider, model, content: [] } }) + '\n';
   await fs.writeFile(path.join(folder, '__advisor.test-advisor.jsonl'), reply('test', 'advisor-b'));
+  await running(connections);
   const shown = await w.pots(['lane', 'state', a, b]);
   assert.deepEqual(shown.out.split('\n'), [`${a}: idle; model unknown; last plan none; last event none; advisor test/advisor-b`, `${b}: idle; model unknown; last plan none; last event none`]);
 });
